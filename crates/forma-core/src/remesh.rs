@@ -286,7 +286,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
 
     // Taubin smoothing passes (volume-preserving)
     let taubin_lambda: f64 = 0.2863;
-    let taubin_mu: f64 = -0.3436;
+    let taubin_mu: f64 = -0.3008;
     let taubin_passes: usize = 2;
     let nv = out.verts.len();
     let mut nbrs: Vec<Vec<usize>> = vec![Vec::with_capacity(6); nv];
@@ -317,25 +317,32 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     out.ensure_outward_winding();
     // Exact 1-step surface-normal volume calibration (matches input volume with 0 topology change!)
     let target_vol = mesh.signed_volume().abs();
-    let cur_vol = out.signed_volume().abs();
     let vol_cal_gain: f64 = 0.9641;
-    if target_vol > 1e-6 && cur_vol > 1e-6 {
-        let mut area_sum = 0.0f64;
+    let vol_cal_gain2: f64 = 0.9641;
+    if target_vol > 1e-6 {
         let mut v_norm = vec![Vec3::ZERO; out.verts.len()];
-        for fi in 0..out.faces.len() {
-            let fa = out.face_area(fi);
-            let fn_ = out.face_normal(fi) * fa;
-            area_sum += fa;
-            for &vi in &out.faces[fi].verts {
-                v_norm[vi] += fn_;
+        for &gain in &[vol_cal_gain, vol_cal_gain2] {
+            let cur_vol = out.signed_volume().abs();
+            if cur_vol < 1e-6 || (target_vol - cur_vol).abs() / target_vol < 1e-4 {
+                break;
             }
-        }
-        if area_sum > 1e-6 {
-            let delta = ((target_vol - cur_vol) / area_sum * vol_cal_gain).clamp(-h * 0.45, h * 0.45);
-            for (vi, v) in out.verts.iter_mut().enumerate() {
-                let l = v_norm[vi].len();
-                if l > 1e-12 {
-                    *v += (v_norm[vi] / l) * delta;
+            for n in &mut v_norm { *n = Vec3::ZERO; }
+            let mut area_sum = 0.0f64;
+            for fi in 0..out.faces.len() {
+                let fa = out.face_area(fi);
+                let fn_ = out.face_normal(fi) * fa;
+                area_sum += fa;
+                for &vi in &out.faces[fi].verts {
+                    v_norm[vi] += fn_;
+                }
+            }
+            if area_sum > 1e-6 {
+                let delta = ((target_vol - cur_vol) / area_sum * gain).clamp(-h * 0.45, h * 0.45);
+                for (vi, v) in out.verts.iter_mut().enumerate() {
+                    let l = v_norm[vi].len();
+                    if l > 1e-12 {
+                        *v += (v_norm[vi] / l) * delta;
+                    }
                 }
             }
         }

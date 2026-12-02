@@ -1072,11 +1072,14 @@ pub fn decimate_mesh(
         let p0 = verts[t[0]];
         let p1 = verts[t[1]];
         let p2 = verts[t[2]];
-        let n = (p1 - p0).cross(p2 - p0).normalized();
-        if n.len_sq() > 1e-12 {
+        let cr = (p1 - p0).cross(p2 - p0);
+        let area2 = cr.len();
+        if area2 > 1e-12 {
+            let n = cr / area2;
+            let w_sqrt = (area2 * 0.5).sqrt().max(1e-4);
             let d = -n.dot(p0);
             for &vi in t {
-                quadrics[vi].add_plane(n.x, n.y, n.z, d);
+                quadrics[vi].add_plane(n.x * w_sqrt, n.y * w_sqrt, n.z * w_sqrt, d * w_sqrt);
             }
         }
         for &vi in t {
@@ -1106,19 +1109,51 @@ pub fn decimate_mesh(
         }
     }
 
+    let qem_aabb_pad: f64 = 0.25;
+    let qem_det_eps: f64 = 1e-8;
     let eval_edge = |u: usize, v: usize, verts: &[Vec3], quadrics: &[Quadric]| -> (f64, Vec3) {
         let q = quadrics[u].add(&quadrics[v]);
         let pu = verts[u];
         let pv = verts[v];
         let pm = (pu + pv) * 0.5;
-        let cands = [(q.eval(pu), pu), (q.eval(pv), pv), (q.eval(pm), pm)];
-        let mut best = cands[2];
-        for c in cands {
-            if c.0 < best.0 {
-                best = c;
+        let mut best = (q.eval(pm), pm);
+        let eu = q.eval(pu);
+        if eu < best.0 { best = (eu, pu); }
+        let ev = q.eval(pv);
+        if ev < best.0 { best = (ev, pv); }
+
+        // Exact Garland-Heckbert 3x3 symmetric QEM optimal point: A * x = -b
+        let a00 = q.0[0]; let a01 = q.0[1]; let a02 = q.0[2]; let b0 = -q.0[3];
+        let a11 = q.0[4]; let a12 = q.0[5]; let b1 = -q.0[6];
+        let a22 = q.0[7]; let b2 = -q.0[8];
+        let c00 = a11 * a22 - a12 * a12;
+        let c01 = a02 * a12 - a01 * a22;
+        let c02 = a01 * a12 - a02 * a11;
+        let det = a00 * c00 + a01 * c01 + a02 * c02;
+        if det.abs() > qem_det_eps {
+            let inv_d = 1.0 / det;
+            let c11 = a00 * a22 - a02 * a02;
+            let c12 = a01 * a02 - a00 * a12;
+            let c22 = a00 * a11 - a01 * a01;
+            let opt = Vec3::new(
+                (c00 * b0 + c01 * b1 + c02 * b2) * inv_d,
+                (c01 * b0 + c11 * b1 + c12 * b2) * inv_d,
+                (c02 * b0 + c12 * b1 + c22 * b2) * inv_d,
+            );
+            let elen = (pu - pv).len() * qem_aabb_pad;
+            let mn = Vec3::new(pu.x.min(pv.x) - elen, pu.y.min(pv.y) - elen, pu.z.min(pv.z) - elen);
+            let mx = Vec3::new(pu.x.max(pv.x) + elen, pu.y.max(pv.y) + elen, pu.z.max(pv.z) + elen);
+            if opt.x.is_finite() && opt.y.is_finite() && opt.z.is_finite()
+                && opt.x >= mn.x && opt.x <= mx.x
+                && opt.y >= mn.y && opt.y <= mx.y
+                && opt.z >= mn.z && opt.z <= mx.z
+            {
+                let eo = q.eval(opt);
+                if eo < best.0 {
+                    best = (eo, opt);
+                }
             }
         }
-        // Slight edge-length tie-breaker so tiny sliver edges collapse first on flat planes
         let len_pen = (pu - pv).len_sq() * 1e-10;
         (best.0 + len_pen, best.1)
     };

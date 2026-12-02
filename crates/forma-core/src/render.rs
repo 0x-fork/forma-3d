@@ -401,9 +401,50 @@ fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
     }
 }
 
+const fn rev_bits(val: u32, n: u8) -> u16 {
+    let mut rev = 0u32;
+    let mut i = 0u8;
+    while i < n {
+        if (val >> (n - 1 - i)) & 1 != 0 {
+            rev |= 1 << i;
+        }
+        i += 1;
+    }
+    rev as u16
+}
+
+const FIXED_LIT_LUT: [(u16, u8); 288] = {
+    let mut t = [(0u16, 0u8); 288];
+    let mut s = 0usize;
+    while s < 288 {
+        let (code, bits) = if s <= 143 {
+            (0x30 + s as u32, 8u8)
+        } else if s <= 255 {
+            (0x190 + (s - 144) as u32, 9u8)
+        } else if s <= 279 {
+            ((s - 256) as u32, 7u8)
+        } else {
+            (0xC0 + (s - 280) as u32, 8u8)
+        };
+        t[s] = (rev_bits(code, bits), bits);
+        s += 1;
+    }
+    t
+};
+
+const FIXED_DIST5_LUT: [u16; 32] = {
+    let mut t = [0u16; 32];
+    let mut d = 0usize;
+    while d < 32 {
+        t[d] = rev_bits(d as u32, 5);
+        d += 1;
+    }
+    t
+};
+
 struct BitWriter {
     out: Vec<u8>,
-    bitbuf: u32,
+    bitbuf: u64,
     bitcnt: u8,
 }
 
@@ -415,37 +456,28 @@ impl BitWriter {
             bitcnt: 0,
         }
     }
-    #[inline]
+    #[inline(always)]
     fn write_bits_lsb(&mut self, val: u32, n: u8) {
-        self.bitbuf |= val << self.bitcnt;
+        self.bitbuf |= (val as u64) << self.bitcnt;
         self.bitcnt += n;
-        while self.bitcnt >= 8 {
-            self.out.push((self.bitbuf & 0xFF) as u8);
-            self.bitbuf >>= 8;
-            self.bitcnt -= 8;
+        if self.bitcnt >= 32 {
+            self.out.extend_from_slice(&(self.bitbuf as u32).to_le_bytes());
+            self.bitbuf >>= 32;
+            self.bitcnt -= 32;
         }
     }
-    #[inline]
+    #[inline(always)]
     fn write_bits_msb(&mut self, val: u32, n: u8) {
-        let mut rev = 0u32;
-        for i in 0..n {
-            if (val >> (n - 1 - i)) & 1 != 0 {
-                rev |= 1 << i;
-            }
-        }
-        self.write_bits_lsb(rev, n);
-    }
-    #[inline]
-    fn write_fixed_lit(&mut self, sym: u16) {
-        if sym <= 143 {
-            self.write_bits_msb(0x30 + sym as u32, 8);
-        } else if sym <= 255 {
-            self.write_bits_msb(0x190 + (sym - 144) as u32, 9);
-        } else if sym <= 279 {
-            self.write_bits_msb((sym - 256) as u32, 7);
+        if n == 5 && val < 32 {
+            self.write_bits_lsb(FIXED_DIST5_LUT[val as usize] as u32, 5);
         } else {
-            self.write_bits_msb(0xC0 + (sym - 280) as u32, 8);
+            self.write_bits_lsb(rev_bits(val, n) as u32, n);
         }
+    }
+    #[inline(always)]
+    fn write_fixed_lit(&mut self, sym: u16) {
+        let (code, bits) = FIXED_LIT_LUT[sym as usize];
+        self.write_bits_lsb(code as u32, bits);
     }
     #[inline]
     fn write_match(&mut self, len: usize, dist: usize) {
@@ -484,6 +516,11 @@ impl BitWriter {
         }
     }
     fn finish(mut self) -> Vec<u8> {
+        while self.bitcnt >= 8 {
+            self.out.push((self.bitbuf & 0xFF) as u8);
+            self.bitbuf >>= 8;
+            self.bitcnt -= 8;
+        }
         if self.bitcnt > 0 {
             self.out.push((self.bitbuf & 0xFF) as u8);
         }
@@ -523,13 +560,15 @@ fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
         let mut best_dist = 0usize;
         let max_len = (n - i).min(258);
         if max_len >= 3 {
+            let b0 = raw[i];
             for &dist in &[1usize, 3usize, stride] {
-                if dist <= i && dist <= 32768 {
-                    let mut l = 0usize;
-                    while l < max_len && raw[i + l] == raw[i - dist + l] {
+                if dist <= i && dist <= 32768 && raw[i - dist] == b0 && raw[i - dist + 1] == raw[i + 1] && raw[i - dist + 2] == raw[i + 2] {
+                    let mut l = 3usize;
+                    let src = i - dist;
+                    while l < max_len && raw[i + l] == raw[src + l] {
                         l += 1;
                     }
-                    if l >= 3 && l > best_len {
+                    if l > best_len {
                         best_len = l;
                         best_dist = dist;
                         if best_len == max_len {
