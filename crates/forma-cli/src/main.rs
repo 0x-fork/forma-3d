@@ -6,7 +6,7 @@
 //!   forma version
 
 use forma_core::Scene;
-use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{self, Command};
@@ -77,6 +77,7 @@ fn main() {
         "spec" => {
             let mut dialect = Dialect::Pipe;
             let mut gbnf = false;
+            let mut topic: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 if (args[i] == "--dialect" || args[i] == "-d") && i + 1 < args.len() {
@@ -85,14 +86,28 @@ fn main() {
                         process::exit(2);
                     });
                     i += 2;
+                } else if (args[i] == "--topic" || args[i] == "-t") && i + 1 < args.len() {
+                    topic = Some(args[i + 1].clone());
+                    i += 2;
                 } else if args[i] == "--gbnf" {
                     gbnf = true;
+                    i += 1;
+                } else if !args[i].starts_with('-') && topic.is_none() {
+                    topic = Some(args[i].clone());
                     i += 1;
                 } else {
                     i += 1;
                 }
             }
-            if gbnf {
+            if let Some(t) = topic {
+                match spec_topic(&t) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        process::exit(2);
+                    }
+                }
+            } else if gbnf {
                 println!("{SPEC_PIPE_GBNF}");
             } else {
                 println!(
@@ -117,6 +132,7 @@ fn main() {
     let mut dialect = Dialect::Pipe;
     let mut strict = false;
     let mut as_json = false;
+    let mut export_scene = false;
     let mut out_path: Option<PathBuf> = None;
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
@@ -183,6 +199,10 @@ fn main() {
                 as_json = true;
                 i += 1;
             }
+            "--scene" => {
+                export_scene = true;
+                i += 1;
+            }
             arg => {
                 in_file = Some(arg.to_string());
                 i += 1;
@@ -214,7 +234,20 @@ fn main() {
     match eval_script(&mut scene, dialect, &src) {
         Ok(obs) => {
             if let Some(ref out) = out_path {
-                if let Err(e) = export_with_blend_bridge(&scene, out) {
+                if export_scene {
+                    match scene.export_scene_glb_bytes(false) {
+                        Ok(bytes) => {
+                            if let Err(e) = std::fs::write(out, bytes) {
+                                eprintln!("ERR: scene export failed: {e}");
+                                process::exit(1);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("ERR: scene export failed: {e}");
+                            process::exit(1);
+                        }
+                    }
+                } else if let Err(e) = export_with_blend_bridge(&scene, out) {
                     eprintln!("ERR: export failed: {e}");
                     process::exit(1);
                 }

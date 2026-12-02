@@ -140,6 +140,16 @@ impl Scene {
         crate::render::write_blueprint_svg(&mesh, title, path).map_err(SceneError::OpFailed)
     }
 
+    /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing).
+    pub fn export_scene_glb_bytes(&self, yup: bool) -> Result<Vec<u8>, SceneError> {
+        let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
+            .parts
+            .iter()
+            .map(|(name, mesh)| (name.as_str(), mesh, [0.0, 0.0, 0.0]))
+            .collect();
+        crate::export::write_scene_glb_bytes(&nodes, yup).map_err(SceneError::OpFailed)
+    }
+
     pub fn part_names(&self) -> Vec<String> {
         self.parts.keys().cloned().collect()
     }

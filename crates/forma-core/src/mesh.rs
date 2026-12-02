@@ -35,6 +35,8 @@ pub struct Face {
     pub op_id: u32,
     #[serde(default)]
     pub mat_id: u16,
+    #[serde(default)]
+    pub uvs: Vec<[f32; 2]>,
 }
 
 impl Face {
@@ -45,6 +47,7 @@ impl Face {
             tags: SmallVec::new(),
             op_id,
             mat_id: 0,
+            uvs: Vec::new(),
         }
     }
 
@@ -89,6 +92,10 @@ pub struct PolyMesh {
     pub faces: Vec<Face>,
     #[serde(default)]
     pub materials: Vec<Material>,
+    #[serde(default)]
+    pub smooth_angle_deg: Option<f64>,
+    #[serde(default)]
+    pub weighted_normals: bool,
     next_lineage: LineageId,
 }
 
@@ -104,8 +111,94 @@ impl PolyMesh {
             verts: Vec::new(),
             faces: Vec::new(),
             materials: Vec::new(),
+            smooth_angle_deg: None,
+            weighted_normals: false,
             next_lineage: 1,
         }
+    }
+
+    /// Compute per-face-corner shading normals respecting `smooth_angle_deg` and `weighted_normals`.
+    /// When `smooth_angle_deg` is `None`, returns exact flat face normals (100% backward compatible).
+    pub fn compute_corner_normals(&self) -> Vec<Vec<Vec3>> {
+        let nf = self.faces.len();
+        let face_n: Vec<Vec3> = (0..nf).map(|fi| self.face_normal(fi)).collect();
+        let Some(angle_deg) = self.smooth_angle_deg else {
+            return (0..nf)
+                .map(|fi| vec![face_n[fi]; self.faces[fi].verts.len()])
+                .collect();
+        };
+
+        let cos_thresh = angle_deg.clamp(0.0, 180.0).to_radians().cos();
+        let face_area: Vec<f64> = if self.weighted_normals {
+            (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect()
+        } else {
+            vec![1.0; nf]
+        };
+
+        let mut v_faces: Vec<Vec<(usize, usize)>> = vec![Vec::new(); self.verts.len()];
+        for (fi, f) in self.faces.iter().enumerate() {
+            for (ci, &vi) in f.verts.iter().enumerate() {
+                if vi < v_faces.len() {
+                    v_faces[vi].push((fi, ci));
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(nf);
+        for (fi, f) in self.faces.iter().enumerate() {
+            let fn0 = face_n[fi];
+            let mut cn = Vec::with_capacity(f.verts.len());
+            for &vi in &f.verts {
+                let mut acc = Vec3::ZERO;
+                if vi < v_faces.len() {
+                    for &(nfi, nci) in &v_faces[vi] {
+                        let fn1 = face_n[nfi];
+                        if fn0.dot(fn1) >= cos_thresh - 1e-6 {
+                            let mut w = face_area[nfi];
+                            // Multiply by corner opening angle at vertex vi for exact angle+area weighting
+                            let nf_verts = &self.faces[nfi].verts;
+                            let k = nf_verts.len();
+                            if k >= 3 {
+                                let p = self.verts[nf_verts[nci]];
+                                let prev = self.verts[nf_verts[(nci + k - 1) % k]];
+                                let next = self.verts[nf_verts[(nci + 1) % k]];
+                                let e1 = (prev - p).normalized();
+                                let e2 = (next - p).normalized();
+                                let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+                                w *= ang;
+                            }
+                            acc += fn1 * w;
+                        }
+                    }
+                }
+                let n = if acc.len_sq() > 1e-14 { acc.normalized() } else { fn0 };
+                cn.push(n);
+            }
+            out.push(cn);
+        }
+        out
+    }
+
+    /// Triangulate face `fi` returning local corner index triples `[ci0, ci1, ci2]` into `faces[fi].verts`.
+    pub fn triangulate_face_corners(&self, fi: usize) -> Vec<[usize; 3]> {
+        let f = &self.faces[fi];
+        let n = f.verts.len();
+        if n < 3 {
+            return Vec::new();
+        }
+        if n == 3 {
+            return vec![[0, 1, 2]];
+        }
+        let mut idx_map: HashMap<usize, usize> = HashMap::with_capacity(n);
+        for (ci, &vi) in f.verts.iter().enumerate() {
+            idx_map.entry(vi).or_insert(ci);
+        }
+        self.triangulate_face(fi)
+            .into_iter()
+            .filter_map(|[a, b, c]| {
+                Some([*idx_map.get(&a)?, *idx_map.get(&b)?, *idx_map.get(&c)?])
+            })
+            .collect()
     }
 
     /// Register a PBR material on this mesh (deduplicating by name/params) and return its material slot index.

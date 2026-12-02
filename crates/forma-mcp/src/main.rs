@@ -8,7 +8,7 @@
 //!   4. `export`   — Export scene or single part to `.glb`, `.obj`, `.stl` (or `.blend` via bridge)
 
 use forma_core::Scene;
-use forma_lang::{eval_script, Dialect, SPEC_PIPE};
+use forma_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "eval",
-            "description": format!("Run transactional Forma-Pipe code (auto-rollback on error); returns compact bbox/vol/manifold diff.\n{SPEC_PIPE}"),
+            "description": format!("Run transactional Forma-Pipe code; returns bbox/vol/manifold diff.\n{SPEC_PIPE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -29,12 +29,17 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Compact bbox, volume, manifold invariants, and semantic face tags.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Scene invariants/tags, or domain spec if topic set.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string" }
+                }
+            }
         },
         {
             "name": "tx",
-            "description": "CoW snapshot control: checkpoint|rollback|undo|reset.",
+            "description": "CoW snapshot: checkpoint|rollback|undo|reset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -46,12 +51,13 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export to .glb/.obj/.stl or 2x2 studio preview .png.",
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg or 4-view .png.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "part": { "type": "string" },
+                    "scene": { "type": "boolean" },
                     "size": { "type": "integer" }
                 },
                 "required": ["path"]
@@ -72,7 +78,16 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 Err(e) => (true, format!("ERR: {e}")),
             }
         }
-        "inspect" => (false, scene.observe(0.0, None).text),
+        "inspect" => {
+            if let Some(topic) = args.get("topic").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                match spec_topic(topic) {
+                    Ok(s) => (false, s.to_string()),
+                    Err(e) => (true, format!("ERR: {e}")),
+                }
+            } else {
+                (false, scene.observe(0.0, None).text)
+            }
+        }
         "tx" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("default");
@@ -110,7 +125,16 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 .extension()
                 .and_then(|s| s.to_str())
                 .map_or(false, |s| s.eq_ignore_ascii_case("png"));
-            if is_png {
+            let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_scene {
+                match scene.export_scene_glb_bytes(false) {
+                    Ok(bytes) => match std::fs::write(&path, &bytes) {
+                        Ok(()) => (false, format!("OK exported multi-node scene '{p}' ({} bytes, parts={})", bytes.len(), scene.part_names().len())),
+                        Err(e) => (true, format!("ERR: {e}")),
+                    },
+                    Err(e) => (true, format!("ERR: {e}")),
+                }
+            } else if is_png {
                 let sz = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
                 let t0 = std::time::Instant::now();
                 match scene.render_preview(&path, part, sz) {

@@ -537,6 +537,26 @@ impl<'a> Parser<'a> {
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(get_num(0, "x", None)?.to_degrees())),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "bezier" => {
+                let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
+                let segs = get_num_any(1, &["segs", "segments"], Some(24.0))? as usize;
+                let pts = forma_core::curves::eval_bezier_3d(&ctrl, segs).map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
+            }
+            "nurbs" | "bspline" => {
+                let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
+                let degree = get_num_any(1, &["degree", "deg"], Some(3.0))? as usize;
+                let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
+                let weights: Option<Vec<f64>> = kw.get("weights").map(|v| match v {
+                    Val::List(items) => items.iter().map(|it| it.as_num(&ctx)).collect::<Result<Vec<_>, _>>(),
+                    _ => Err(format!("{ctx}: weights must be list of numbers")),
+                }).transpose()?;
+                let pts = forma_core::curves::eval_nurbs_3d(&ctrl, weights.as_deref(), degree, segs)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
+            }
             "clearance" => {
                 let ma = pos.first().or_else(|| kw.get("a")).ok_or(format!("{ctx}: missing part a"))?.as_mesh(&ctx)?;
                 let mb = pos.get(1).or_else(|| kw.get("b")).ok_or(format!("{ctx}: missing part b"))?.as_mesh(&ctx)?;
@@ -685,7 +705,21 @@ impl<'a> Parser<'a> {
                     .as_vec2_list(&ctx)?;
                 let z0 = get_num(1, "z0", Some(0.0))?;
                 let z1 = get_num(2, "z1", Some(1.0))?;
-                forma_core::primitives::make_extrude_2d(&pts, z0, z1, op_id).map_err(|e| format!("{ctx}: {e}"))?
+                if let Some(holes_v) = kw.get("holes") {
+                    let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
+                    if let Val::List(items) = holes_v {
+                        for h in items {
+                            holes.push(h.as_vec2_list(&ctx)?);
+                        }
+                    } else {
+                        return Err(format!("{ctx}: holes must be list of 2D polygons"));
+                    }
+                    forma_core::curves::make_extrude_2d_with_holes(&pts, &holes, z0, z1, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    forma_core::primitives::make_extrude_2d(&pts, z0, z1, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                }
             }
             "pipe" | "hollow_cyl" => {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
@@ -752,8 +786,15 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing 3D path"))?
                     .as_vec3_list(&ctx)?;
                 let closed = kw.get("closed").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
-                forma_core::primitives::make_sweep(&prof, &path, closed, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let scale_end = kw.get("scale_end").or_else(|| kw.get("taper")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let twist_deg = kw.get("twist").or_else(|| kw.get("twist_deg")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                if (scale_end - 1.0).abs() > 1e-6 || twist_deg.abs() > 1e-6 {
+                    forma_core::curves::make_sweep_advanced(&prof, &path, scale_end, twist_deg, closed, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    forma_core::primitives::make_sweep(&prof, &path, closed, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                }
             }
             "text3d" | "text" => {
                 let txt = kw
@@ -1037,6 +1078,76 @@ impl<'a> Parser<'a> {
                 let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
                 let target_faces = kw.get("faces").or_else(|| kw.get("target_faces")).map(|v| v.as_num(&ctx)).transpose()?.map(|x| x.max(4.0) as usize);
                 forma_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "smooth" => {
+                let angle = kw.get("angle").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0);
+                let weighted = kw.get("weighted").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                mesh.smooth_angle_deg = Some(angle.clamp(0.0, 180.0));
+                mesh.weighted_normals = weighted;
+                Ok(mesh)
+            }
+            "flat" => {
+                mesh.smooth_angle_deg = None;
+                mesh.weighted_normals = false;
+                Ok(mesh)
+            }
+            "solidify" => {
+                let t = kw.get("t").or_else(|| kw.get("thickness")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing thickness"))?.as_num(&ctx)?;
+                let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(-1.0);
+                let open_top = kw.get("open_top").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                forma_core::deform::solidify_mesh(&mesh, t, offset, open_top, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "deform" => {
+                let mode = kw.get("mode").or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing deform mode (bend|twist|taper|curve|lattice)"))?.as_str(&ctx)?;
+                let axis = kw.get("axis").or_else(|| pos.get(1))
+                    .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
+                match mode.to_lowercase().as_str() {
+                    "curve" => {
+                        let path = kw.get("path").or_else(|| pos.get(1))
+                            .ok_or(format!("{ctx}: deform('curve') missing path=[(x,y,z),...]"))?.as_vec3_list(&ctx)?;
+                        forma_core::deform::deform_curve(&mesh, &path, axis, op_id).map_err(|e| format!("{ctx}: {e}"))
+                    }
+                    "lattice" => {
+                        let pts = kw.get("corners").or_else(|| pos.get(1))
+                            .ok_or(format!("{ctx}: deform('lattice') missing 8 corner points"))?.as_vec3_list(&ctx)?;
+                        if pts.len() != 8 {
+                            return Err(format!("{ctx}: deform('lattice') requires exactly 8 corner points, got {}", pts.len()));
+                        }
+                        let corners: [Vec3; 8] = pts.try_into().unwrap();
+                        forma_core::deform::deform_lattice(&mesh, &corners, op_id).map_err(|e| format!("{ctx}: {e}"))
+                    }
+                    _ => {
+                        let angle = kw.get("angle").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
+                        let factor = kw.get("factor").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
+                        let subdivs = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as usize;
+                        forma_core::deform::deform_simple(&mesh, mode, axis, angle, factor, subdivs, op_id)
+                            .map_err(|e| format!("{ctx}: {e}"))
+                    }
+                }
+            }
+            "unwrap" | "uv" => {
+                let angle = kw.get("angle").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
+                let margin = kw.get("margin").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.01) as f32;
+                let stats = forma_core::uv::unwrap_lscm(&mut mesh, angle, margin).map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.push_note(format!(
+                    "uv: charts={} util={:.1}% stretch={:.3} inv={}",
+                    stats.charts, stats.utilization * 100.0, stats.mean_stretch, stats.inverted_tris
+                ));
+                Ok(mesh)
+            }
+            "remesh" => {
+                let vs = kw.get("voxel_size").or_else(|| kw.get("size")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                forma_core::remesh::remesh_voxel(&mesh, vs, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "bisect" => {
+                let n = kw.get("normal").or_else(|| pos.first())
+                    .map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::Z);
+                let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let clear_inner = kw.get("clear_inner").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                forma_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'")),
         }

@@ -105,10 +105,24 @@ impl Vec3 {
     }
 
     #[inline]
+    pub const fn splat(v: f64) -> Self {
+        Self::new(v, v, v)
+    }
+
+    #[inline]
     pub fn rotate_euler_xyz_deg(self, rx: f64, ry: f64, rz: f64) -> Self {
         self.rotate_x(rx.to_radians())
             .rotate_y(ry.to_radians())
             .rotate_z(rz.to_radians())
+    }
+}
+
+impl std::ops::AddAssign for Vec3 {
+    #[inline]
+    fn add_assign(&mut self, o: Self) {
+        self.x += o.x;
+        self.y += o.y;
+        self.z += o.z;
     }
 }
 

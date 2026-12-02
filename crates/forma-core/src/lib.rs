@@ -10,6 +10,8 @@
 //! - Native binary GLB (glTF 2.0), OBJ, and binary STL export
 
 pub mod boolean;
+pub mod curves;
+pub mod deform;
 pub mod export;
 pub mod import;
 pub mod invariants;
@@ -17,10 +19,12 @@ pub mod math;
 pub mod mesh;
 pub mod ops;
 pub mod primitives;
+pub mod remesh;
 pub mod render;
 pub mod scene;
 pub mod selector;
 pub mod spatial;
+pub mod uv;
 
 pub use invariants::MeshInvariants;
 pub use mesh::{Face, LineageId, Material, PolyMesh};

@@ -35,6 +35,7 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
     let est_tris = mesh.faces.len() * 2;
+    let corner_normals = mesh.compute_corner_normals();
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_tris * 3);
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_tris * 3);
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_tris * 3);
@@ -46,37 +47,53 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
 
+    let use_weld = mesh.smooth_angle_deg.is_some() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
+    let mut vert_cache: std::collections::HashMap<([i32; 3], [i32; 3], [i32; 2]), u32> = if use_weld {
+        std::collections::HashMap::with_capacity(mesh.verts.len() * 2)
+    } else {
+        std::collections::HashMap::new()
+    };
+
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
-        let fnrm = conv(raw_n);
         let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
         let idxs = &mut group_indices[gid];
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            let base = positions.len() as u32;
-            let va = mesh.verts[a];
-            let vb = mesh.verts[b];
-            let vc = mesh.verts[c];
-            let pa = conv(va);
-            let pb = conv(vb);
-            let pc = conv(vc);
-            for p in [pa, pb, pc] {
+        let has_face_uvs = f.uvs.len() == f.verts.len();
+        let cn = &corner_normals[fi];
+
+        for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+            for ci in [ca, cb, cc] {
+                let vi = f.verts[ci];
+                let v = mesh.verts[vi];
+                let p = conv(v);
+                let n = conv(cn[ci]);
+                let uv = if has_face_uvs { f.uvs[ci] } else { triplanar_uv(v, raw_n) };
                 for k in 0..3 {
                     bmin[k] = bmin[k].min(p[k]);
                     bmax[k] = bmax[k].max(p[k]);
                 }
+                if use_weld {
+                    let key = (
+                        [(p[0] * 1e5).round() as i32, (p[1] * 1e5).round() as i32, (p[2] * 1e5).round() as i32],
+                        [(n[0] * 1e4).round() as i32, (n[1] * 1e4).round() as i32, (n[2] * 1e4).round() as i32],
+                        [(uv[0] * 1e5).round() as i32, (uv[1] * 1e5).round() as i32],
+                    );
+                    let idx = *vert_cache.entry(key).or_insert_with(|| {
+                        let id = positions.len() as u32;
+                        positions.push(p);
+                        normals.push(n);
+                        uvs.push(uv);
+                        id
+                    });
+                    idxs.push(idx);
+                } else {
+                    let id = positions.len() as u32;
+                    positions.push(p);
+                    normals.push(n);
+                    uvs.push(uv);
+                    idxs.push(id);
+                }
             }
-            positions.push(pa);
-            positions.push(pb);
-            positions.push(pc);
-            normals.push(fnrm);
-            normals.push(fnrm);
-            normals.push(fnrm);
-            uvs.push(triplanar_uv(va, raw_n));
-            uvs.push(triplanar_uv(vb, raw_n));
-            uvs.push(triplanar_uv(vc, raw_n));
-            idxs.push(base);
-            idxs.push(base + 1);
-            idxs.push(base + 2);
         }
     }
 
@@ -211,6 +228,179 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
     // BIN Chunk
     out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     out.extend_from_slice(&0x004E4942u32.to_le_bytes()); // "BIN\0"
+    out.extend_from_slice(&bin);
+    Ok(out)
+}
+
+/// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing.
+/// Multiple nodes referencing the same `Arc<PolyMesh>` share a single glTF mesh buffer.
+pub fn write_scene_glb_bytes(
+    nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
+    yup: bool,
+) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    if nodes.is_empty() {
+        return Err("cannot export empty scene to GLB".into());
+    }
+    let conv = |p: Vec3| -> [f32; 3] {
+        if yup { [p.x as f32, p.z as f32, (-p.y) as f32] } else { p.to_f32_array() }
+    };
+
+    let mut bin: Vec<u8> = Vec::new();
+    let mut bviews: Vec<serde_json::Value> = Vec::new();
+    let mut accessors: Vec<serde_json::Value> = Vec::new();
+    let mut gltf_materials: Vec<serde_json::Value> = Vec::new();
+    let mut mat_dedup: HashMap<String, usize> = HashMap::new();
+    let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
+    let mut mesh_ptr_map: HashMap<usize, usize> = HashMap::new();
+    let mut gltf_nodes: Vec<serde_json::Value> = Vec::new();
+
+    for &(node_name, arc_mesh, trans) in nodes {
+        let ptr = std::sync::Arc::as_ptr(arc_mesh) as usize;
+        let mesh_idx = if let Some(&existing) = mesh_ptr_map.get(&ptr) {
+            existing
+        } else {
+            let mesh = arc_mesh.as_ref();
+            let has_mats = !mesh.materials.is_empty();
+            let num_groups = if has_mats { mesh.materials.len() } else { 1 };
+            let corner_normals = mesh.compute_corner_normals();
+            let mut positions: Vec<[f32; 3]> = Vec::new();
+            let mut normals: Vec<[f32; 3]> = Vec::new();
+            let mut uvs: Vec<[f32; 2]> = Vec::new();
+            let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+
+            for (fi, f) in mesh.faces.iter().enumerate() {
+                let raw_n = mesh.face_normal(fi);
+                let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
+                let has_uvs = f.uvs.len() == f.verts.len();
+                let cn = &corner_normals[fi];
+                for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+                    for ci in [ca, cb, cc] {
+                        let vi = f.verts[ci];
+                        let v = mesh.verts[vi];
+                        let p = conv(v);
+                        let n = conv(cn[ci]);
+                        let uv = if has_uvs { f.uvs[ci] } else { triplanar_uv(v, raw_n) };
+                        for k in 0..3 {
+                            bmin[k] = bmin[k].min(p[k]);
+                            bmax[k] = bmax[k].max(p[k]);
+                        }
+                        let id = positions.len() as u32;
+                        positions.push(p);
+                        normals.push(n);
+                        uvs.push(uv);
+                        group_indices[gid].push(id);
+                    }
+                }
+            }
+            if positions.is_empty() {
+                continue;
+            }
+
+            while bin.len() % 4 != 0 { bin.push(0); }
+            let pos_off = bin.len();
+            for p in &positions { for c in p { bin.extend_from_slice(&c.to_le_bytes()); } }
+            let pos_bv = bviews.len();
+            bviews.push(serde_json::json!({"buffer":0,"byteOffset":pos_off,"byteLength":positions.len()*12,"target":34962}));
+            let pos_acc = accessors.len();
+            accessors.push(serde_json::json!({"bufferView":pos_bv,"componentType":5126,"count":positions.len(),"type":"VEC3","min":bmin,"max":bmax}));
+
+            let nrm_off = bin.len();
+            for n in &normals { for c in n { bin.extend_from_slice(&c.to_le_bytes()); } }
+            let nrm_bv = bviews.len();
+            bviews.push(serde_json::json!({"buffer":0,"byteOffset":nrm_off,"byteLength":normals.len()*12,"target":34962}));
+            let nrm_acc = accessors.len();
+            accessors.push(serde_json::json!({"bufferView":nrm_bv,"componentType":5126,"count":normals.len(),"type":"VEC3"}));
+
+            let uv_off = bin.len();
+            for uv in &uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
+            let uv_bv = bviews.len();
+            bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":uvs.len()*8,"target":34962}));
+            let uv_acc = accessors.len();
+            accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":uvs.len(),"type":"VEC2"}));
+
+            let mut prims: Vec<serde_json::Value> = Vec::new();
+            for (gid, idxs) in group_indices.iter().enumerate() {
+                if idxs.is_empty() { continue; }
+                let ioff = bin.len();
+                for &ix in idxs { bin.extend_from_slice(&ix.to_le_bytes()); }
+                let ibv = bviews.len();
+                bviews.push(serde_json::json!({"buffer":0,"byteOffset":ioff,"byteLength":idxs.len()*4,"target":34963}));
+                let iacc = accessors.len();
+                accessors.push(serde_json::json!({"bufferView":ibv,"componentType":5125,"count":idxs.len(),"type":"SCALAR"}));
+
+                let mut prim = serde_json::json!({
+                    "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc},
+                    "indices": iacc
+                });
+                if has_mats {
+                    let mat = &mesh.materials[gid];
+                    let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
+                    let mslot = *mat_dedup.entry(key).or_insert_with(|| {
+                        let idx = gltf_materials.len();
+                        gltf_materials.push(serde_json::json!({
+                            "name": mat.name,
+                            "pbrMetallicRoughness": {
+                                "baseColorFactor": mat.color,
+                                "metallicFactor": mat.metallic,
+                                "roughnessFactor": mat.roughness
+                            }
+                        }));
+                        idx
+                    });
+                    prim["material"] = serde_json::json!(mslot);
+                }
+                prims.push(prim);
+            }
+            let mid = gltf_meshes.len();
+            gltf_meshes.push(serde_json::json!({"name": node_name, "primitives": prims}));
+            mesh_ptr_map.insert(ptr, mid);
+            mid
+        };
+
+        let mut node_obj = serde_json::json!({"name": node_name, "mesh": mesh_idx});
+        if trans[0].abs() > 1e-9 || trans[1].abs() > 1e-9 || trans[2].abs() > 1e-9 {
+            let tv = conv(Vec3::new(trans[0], trans[1], trans[2]));
+            node_obj["translation"] = serde_json::json!(tv);
+        }
+        gltf_nodes.push(node_obj);
+    }
+
+    if gltf_nodes.is_empty() {
+        return Err("scene had no non-empty meshes to export".into());
+    }
+    while bin.len() % 4 != 0 { bin.push(0); }
+
+    let node_indices: Vec<usize> = (0..gltf_nodes.len()).collect();
+    let mut root = serde_json::json!({
+        "asset": {"version": "2.0", "generator": "forma-core 0.4"},
+        "scene": 0,
+        "scenes": [{"nodes": node_indices}],
+        "nodes": gltf_nodes,
+        "meshes": gltf_meshes,
+        "accessors": accessors,
+        "bufferViews": bviews,
+        "buffers": [{"byteLength": bin.len()}]
+    });
+    if !gltf_materials.is_empty() {
+        root["materials"] = serde_json::json!(gltf_materials);
+    }
+
+    let mut json_bytes = root.to_string().into_bytes();
+    while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&0x46546C67u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E4942u32.to_le_bytes());
     out.extend_from_slice(&bin);
     Ok(out)
 }
