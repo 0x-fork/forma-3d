@@ -11,6 +11,7 @@
 
 pub mod boolean;
 pub mod export;
+pub mod import;
 pub mod invariants;
 pub mod math;
 pub mod mesh;

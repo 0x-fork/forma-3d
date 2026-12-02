@@ -55,6 +55,9 @@ pub struct Scene {
     undo_stack: Vec<SceneSnapshot>,
     op_counter: u32,
     pub strict_manifold: bool,
+    pub allow_fs_import: bool,
+    pub max_faces_per_part: usize,
+    pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
 }
 
@@ -73,8 +76,38 @@ impl Scene {
             undo_stack: Vec::new(),
             op_counter: 0,
             strict_manifold: false,
+            allow_fs_import: true,
+            max_faces_per_part: 200_000,
+            assets: BTreeMap::new(),
             query_notes: Vec::new(),
         }
+    }
+
+    /// Attach an in-memory binary asset (e.g. `.glb`, `.obj`, `.stl`) for zero-disk `load("name")` in servers/WASM.
+    pub fn insert_asset(&mut self, name: impl Into<String>, bytes: Vec<u8>) {
+        if self.assets.len() >= 32 {
+            if let Some(first) = self.assets.keys().next().cloned() {
+                self.assets.remove(&first);
+            }
+        }
+        self.assets.insert(name.into(), bytes);
+    }
+
+    /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
+    pub fn load_asset_mesh(&self, path_or_key: &str) -> Result<PolyMesh, String> {
+        if let Some(bytes) = self.assets.get(path_or_key) {
+            let ext = Path::new(path_or_key)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("glb");
+            return crate::import::import_mesh_bytes(bytes, ext);
+        }
+        if !self.allow_fs_import {
+            return Err(format!(
+                "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
+            ));
+        }
+        crate::import::import_mesh(Path::new(path_or_key))
     }
 
     pub fn push_note(&mut self, note: impl Into<String>) {
@@ -136,6 +169,11 @@ impl Scene {
     }
 
     pub fn checkpoint(&mut self, name: &str) {
+        if !self.snapshots.contains_key(name) && self.snapshots.len() >= 64 {
+            if let Some(oldest) = self.snapshots.keys().next().cloned() {
+                self.snapshots.remove(&oldest);
+            }
+        }
         self.snapshots.insert(
             name.to_string(),
             SceneSnapshot {
@@ -171,6 +209,13 @@ impl Scene {
 
     pub fn set_part(&mut self, name: impl Into<String>, mut mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
         let name = name.into();
+        if self.max_faces_per_part > 0 && mesh.faces.len() > self.max_faces_per_part {
+            return Err(SceneError::OpFailed(format!(
+                "part '{name}' has {} faces, exceeding safety budget ({})",
+                mesh.faces.len(),
+                self.max_faces_per_part
+            )));
+        }
         mesh.ensure_outward_winding();
         let inv = MeshInvariants::compute(&mesh);
         if self.strict_manifold && (!inv.watertight || inv.non_manifold_edges > 0) {

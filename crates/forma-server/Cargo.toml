@@ -1,0 +1,15 @@
+[package]
+name = "forma-server"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency headless multi-threaded HTTP microservice for Forma 3D synthesis & runtime asset processing"
+
+[[bin]]
+name = "forma-server"
+path = "src/main.rs"
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+serde_json = "1"

@@ -956,16 +956,24 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
     let bvh_a = TriBvh::build(&tris_a);
     let bvh_b = TriBvh::build(&tris_b);
 
-    // Only spawn an OS thread for very large meshes (>=8,000 tris) where work >> pthread_create cost
+    // Only spawn an OS thread for very large meshes (>=8,000 tris) on native targets (never wasm32).
+    #[cfg(not(target_arch = "wasm32"))]
     let out_tris = if tris_a.len() + tris_b.len() >= 8_000 {
         std::thread::scope(|s| {
             let h_b = s.spawn(|| process_csg_side(&tris_b, &tris_a, &bvh_a, op, false));
             let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
-            let out_b = h_b.join().unwrap();
+            let out_b = h_b.join().unwrap_or_default();
             out_a.extend(out_b);
             out_a
         })
     } else {
+        let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
+        let out_b = process_csg_side(&tris_b, &tris_a, &bvh_a, op, false);
+        out_a.extend(out_b);
+        out_a
+    };
+    #[cfg(target_arch = "wasm32")]
+    let out_tris = {
         let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
         let out_b = process_csg_side(&tris_b, &tris_a, &bvh_a, op, false);
         out_a.extend(out_b);

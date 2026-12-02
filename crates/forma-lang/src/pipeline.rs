@@ -220,14 +220,38 @@ impl Val {
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_STATEMENTS: usize = 256;
+const MAX_BATCH_POINTS: usize = 64;
+
+fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("{ctx}: non-finite numeric result ({v})"))
+    }
+}
+
 struct Parser<'a> {
     toks: Vec<(Tok, usize)>,
     pos: usize,
+    depth: usize,
+    stmts: usize,
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
 }
 
 impl<'a> Parser<'a> {
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(format!("line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH})", self.line()));
+        }
+        Ok(())
+    }
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].0
     }
@@ -257,6 +281,10 @@ impl<'a> Parser<'a> {
             }
             if matches!(self.peek(), Tok::Eof) {
                 break;
+            }
+            self.stmts += 1;
+            if self.stmts > MAX_STATEMENTS {
+                return Err(format!("script exceeds maximum statement limit ({MAX_STATEMENTS})"));
             }
             self.parse_stmt()?;
             while matches!(self.peek(), Tok::Newline) {
@@ -291,20 +319,25 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pipe(&mut self) -> Result<Val, String> {
-        let mut cur = self.parse_add()?;
-        while matches!(self.peek(), Tok::Pipe) {
-            self.bump();
-            let line = self.line();
-            let op_name = match self.bump() {
-                Tok::Ident(s) => s,
-                other => return Err(format!("line {line}: expected op name after '|', got {other:?}")),
-            };
-            let (pos_args, kw_args) = self.parse_call_args()?;
-            let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
-            let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
-            cur = Val::Mesh(next_mesh);
-        }
-        Ok(cur)
+        self.enter()?;
+        let res = (|| {
+            let mut cur = self.parse_add()?;
+            while matches!(self.peek(), Tok::Pipe) {
+                self.bump();
+                let line = self.line();
+                let op_name = match self.bump() {
+                    Tok::Ident(s) => s,
+                    other => return Err(format!("line {line}: expected op name after '|', got {other:?}")),
+                };
+                let (pos_args, kw_args) = self.parse_call_args()?;
+                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
+                let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
+                cur = Val::Mesh(next_mesh);
+            }
+            Ok(cur)
+        })();
+        self.leave();
+        res
     }
 
     fn parse_add(&mut self) -> Result<Val, String> {
@@ -314,7 +347,8 @@ impl<'a> Parser<'a> {
             let rhs = self.parse_mul()?;
             let a = lhs.as_num("arithmetic")?;
             let b = rhs.as_num("arithmetic")?;
-            lhs = Val::Num(if op == Tok::Plus { a + b } else { a - b });
+            let r = if op == Tok::Plus { a + b } else { a - b };
+            lhs = Val::Num(check_finite(r, "arithmetic")?);
         }
         Ok(lhs)
     }
@@ -326,22 +360,26 @@ impl<'a> Parser<'a> {
             let rhs = self.parse_unary()?;
             let a = lhs.as_num("arithmetic")?;
             let b = rhs.as_num("arithmetic")?;
-            lhs = Val::Num(if op == Tok::Star { a * b } else { a / b });
+            let r = if op == Tok::Star { a * b } else { a / b };
+            lhs = Val::Num(check_finite(r, "arithmetic")?);
         }
         Ok(lhs)
     }
 
     fn parse_unary(&mut self) -> Result<Val, String> {
-        if matches!(self.peek(), Tok::Minus) {
+        self.enter()?;
+        let res = if matches!(self.peek(), Tok::Minus) {
             self.bump();
             let v = self.parse_unary()?;
-            return Ok(Val::Num(-v.as_num("unary '-'")?));
-        }
-        if matches!(self.peek(), Tok::Plus) {
+            Ok(Val::Num(-v.as_num("unary '-'")?))
+        } else if matches!(self.peek(), Tok::Plus) {
             self.bump();
-            return self.parse_unary();
-        }
-        self.parse_atom()
+            self.parse_unary()
+        } else {
+            self.parse_atom()
+        };
+        self.leave();
+        res
     }
 
     fn parse_atom(&mut self) -> Result<Val, String> {
@@ -491,11 +529,11 @@ impl<'a> Parser<'a> {
 
         // Math helpers & spatial inspection queries
         match name {
-            "sqrt" => return Ok(Val::Num(get_num(0, "x", None)?.sqrt())),
-            "sin" => return Ok(Val::Num(get_num(0, "x", None)?.sin())),
-            "cos" => return Ok(Val::Num(get_num(0, "x", None)?.cos())),
-            "asin" => return Ok(Val::Num(get_num(0, "x", None)?.asin())),
-            "acos" => return Ok(Val::Num(get_num(0, "x", None)?.acos())),
+            "sqrt" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.sqrt(), "sqrt")?)),
+            "sin" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.sin(), "sin")?)),
+            "cos" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.cos(), "cos")?)),
+            "asin" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.asin(), "asin")?)),
+            "acos" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.acos(), "acos")?)),
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(get_num(0, "x", None)?.to_degrees())),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
@@ -728,6 +766,17 @@ impl<'a> Parser<'a> {
                 forma_core::primitives::make_text_3d(txt, h, d, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
+            "load" | "import" => {
+                let path_or_key = kw
+                    .get("path")
+                    .or_else(|| kw.get("file"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing path/asset string"))?
+                    .as_str(&ctx)?;
+                self.scene
+                    .load_asset_mesh(path_or_key)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
             _ => return Err(format!("{ctx}: unknown function '{name}'")),
         };
 
@@ -739,6 +788,9 @@ impl<'a> Parser<'a> {
         if name != "arc_tube" {
             if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
                 let pts = at.as_vec3_list(&ctx)?;
+                if pts.len() > MAX_BATCH_POINTS {
+                    return Err(format!("{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})", pts.len()));
+                }
                 if pts.len() == 1 {
                     mesh.translate(pts[0]);
                 } else if pts.len() > 1 {
@@ -789,7 +841,11 @@ impl<'a> Parser<'a> {
                 };
                 let other_mesh = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing operand"))?.as_mesh(&ctx)?;
                 let placements = if let Some(at) = kw.get("at") {
-                    at.as_vec3_list(&ctx)?
+                    let pts = at.as_vec3_list(&ctx)?;
+                    if pts.len() > MAX_BATCH_POINTS {
+                        return Err(format!("{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})", pts.len()));
+                    }
+                    pts
                 } else {
                     vec![Vec3::ZERO]
                 };
@@ -977,6 +1033,11 @@ impl<'a> Parser<'a> {
                 let u = kw.get("union").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::ops::array_radial(&mesh, cnt, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
+            "decimate" | "lod" => {
+                let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
+                let target_faces = kw.get("faces").or_else(|| kw.get("target_faces")).map(|v| v.as_num(&ctx)).transpose()?.map(|x| x.max(4.0) as usize);
+                forma_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'")),
         }
     }
@@ -987,6 +1048,8 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
     let mut p = Parser {
         toks,
         pos: 0,
+        depth: 0,
+        stmts: 0,
         scene,
         vars: HashMap::new(),
     };

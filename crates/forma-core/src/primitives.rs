@@ -148,8 +148,8 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
 
 /// Torus centered at origin lying in the XY plane.
 pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usize, op_id: u32) -> PolyMesh {
-    let major_segs = major_segs.max(6);
-    let minor_segs = minor_segs.max(4);
+    let major_segs = major_segs.clamp(6, 48);
+    let minor_segs = minor_segs.clamp(4, 32);
     let mut m = PolyMesh::new();
     let mut rings = Vec::with_capacity(major_segs);
     for i in 0..major_segs {
@@ -267,7 +267,10 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     if points.len() < 2 {
         return Err("tube requires at least 2 path points".into());
     }
-    let ring_segs = ring_segs.max(6);
+    if points.len() > 256 {
+        return Err("tube path exceeds maximum of 256 points".into());
+    }
+    let ring_segs = ring_segs.clamp(6, 36);
     let n = points.len();
     let mut tangents = Vec::with_capacity(n);
     for i in 0..n {
@@ -358,7 +361,7 @@ pub fn make_arc_tube(
     ring_segs: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    let arc_segs = arc_segs.max(4);
+    let arc_segs = arc_segs.clamp(4, 64);
     let mut pts = Vec::with_capacity(arc_segs + 1);
     for i in 0..=arc_segs {
         let t = (start_deg + (end_deg - start_deg) * (i as f64) / (arc_segs as f64)).to_radians();
@@ -725,6 +728,9 @@ pub fn make_sweep(
 pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<PolyMesh, String> {
     if text.trim().is_empty() {
         return Err("text3d requires non-empty text".into());
+    }
+    if text.chars().count() > 64 {
+        return Err("text3d exceeds maximum of 64 characters".into());
     }
     if height <= 1e-5 || depth <= 1e-5 {
         return Err("text3d height and depth must be positive".into());

@@ -5,6 +5,7 @@ members = [
     "crates/forma-lang",
     "crates/forma-cli",
     "crates/forma-mcp",
+    "crates/forma-server",
     "crates/forma-wasm",
 ]
 
