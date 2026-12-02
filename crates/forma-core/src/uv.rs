@@ -317,19 +317,33 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
                 x[2 * fi] = uvs[vi][0];
                 x[2 * fi + 1] = uvs[vi][1];
             }
-            let matvec = |v: &[f64]| -> Vec<f64> {
-                let mut y = vec![0.0f64; nf_dof];
+            // Compact CSR matrix eliminates HashMap hashing inside every PCG iteration!
+            let mut row_ptr = Vec::with_capacity(nf_dof + 1);
+            let mut col_idx = Vec::with_capacity(nf_dof * 8);
+            let mut row_val = Vec::with_capacity(nf_dof * 8);
+            row_ptr.push(0usize);
+            for r in 0..nf_dof {
+                let mut entries: Vec<(usize, f64)> = ata[r].iter().map(|(&c, &v)| (c, v)).collect();
+                entries.sort_unstable_by_key(|&(c, _)| c);
+                for (c, v) in entries {
+                    col_idx.push(c);
+                    row_val.push(v);
+                }
+                row_ptr.push(col_idx.len());
+            }
+            let mut ap = vec![0.0f64; nf_dof];
+            let matvec_into = |v: &[f64], y: &mut [f64]| {
                 for r in 0..nf_dof {
                     let mut s = 0.0;
-                    for (&c, &val) in &ata[r] {
-                        s += val * v[c];
+                    for idx in row_ptr[r]..row_ptr[r + 1] {
+                        s += row_val[idx] * v[col_idx[idx]];
                     }
                     y[r] = s;
                 }
-                y
             };
 
-            let ax0 = matvec(&x);
+            let mut ax0 = vec![0.0f64; nf_dof];
+            matvec_into(&x, &mut ax0);
             let mut r: Vec<f64> = (0..nf_dof).map(|i| atb[i] - ax0[i]).collect();
             let mut z: Vec<f64> = (0..nf_dof).map(|i| r[i] * inv_diag[i]).collect();
             let mut p = z.clone();
@@ -337,8 +351,8 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             let max_iters = (nf_dof * 2).clamp(40, 240);
 
             for _ in 0..max_iters {
-                if rz.abs() < 1e-14 { break; }
-                let ap = matvec(&p);
+                if rz.abs() < 1e-12 { break; }
+                matvec_into(&p, &mut ap);
                 let pap: f64 = p.iter().zip(ap.iter()).map(|(a, b)| a * b).sum();
                 if pap.abs() < 1e-18 { break; }
                 let alpha = rz / pap;
@@ -388,25 +402,63 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         }
     }
 
-    // Orient chart via fine 48-angle rotating-calipers minimum-area bounding box across [0, 90 deg)
+    // Exact 2D Monotone-Chain Convex Hull + Exact Edge-Aligned Rotating Calipers OBB!
+    let mut pts: Vec<[f64; 2]> = uvs.clone();
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-11 && (a[1] - b[1]).abs() < 1e-11);
+    let cross2 = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut hull: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    if pts.len() >= 3 {
+        let mut lower = Vec::new();
+        for &p in &pts {
+            while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+                lower.pop();
+            }
+            lower.push(p);
+        }
+        let mut upper = Vec::new();
+        for &p in pts.iter().rev() {
+            while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+                upper.pop();
+            }
+            upper.push(p);
+        }
+        lower.pop();
+        upper.pop();
+        hull = lower;
+        hull.extend(upper);
+    }
+    let test_pts: &[[f64; 2]] = if hull.len() >= 3 { &hull } else { &uvs };
     let mut best_ang = 0.0f64;
     let mut best_bb_area = f64::INFINITY;
-    for k in 0..48 {
-        let ang = (k as f64) * (std::f64::consts::FRAC_PI_2 / 48.0);
-        let (s, c) = ang.sin_cos();
-        let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &[u, v] in &uvs {
-            let ru = u * c - v * s;
-            let rv = u * s + v * c;
-            min_u = min_u.min(ru); max_u = max_u.max(ru);
-            min_v = min_v.min(rv); max_v = max_v.max(rv);
+    if hull.len() >= 3 {
+        let nh = hull.len();
+        for i in 0..nh {
+            let a = hull[i];
+            let b = hull[(i + 1) % nh];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            if dx * dx + dy * dy < 1e-18 { continue; }
+            let ang = -dy.atan2(dx);
+            let (s, c) = ang.sin_cos();
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &[u, v] in test_pts {
+                let ru = u * c - v * s;
+                let rv = u * s + v * c;
+                min_u = min_u.min(ru); max_u = max_u.max(ru);
+                min_v = min_v.min(rv); max_v = max_v.max(rv);
+            }
+            let area = (max_u - min_u) * (max_v - min_v);
+            if area < best_bb_area {
+                best_bb_area = area;
+                best_ang = ang;
+            }
         }
-        let area = (max_u - min_u) * (max_v - min_v);
-        if area < best_bb_area {
-            best_bb_area = area;
-            best_ang = ang;
-        }
+    } else {
+        best_ang = 0.0;
     }
     let (s, c) = best_ang.sin_cos();
     let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -588,26 +640,50 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
         }
     }
 
-    let mut charts: Vec<Chart> = Vec::with_capacity(chart_face_lists.len() + 8);
-    for fl in chart_face_lists {
+    // Recursive concave/hollow chart bisection: only accepts a split when it strictly reduces
+    // total OBB area (plus margin overhead), turning hollow rims/L-shapes into compact rectangles!
+    let mut charts: Vec<Chart> = Vec::with_capacity(chart_face_lists.len() + 16);
+    let mut pending: VecDeque<(Vec<usize>, usize)> = chart_face_lists.into_iter().map(|fl| (fl, 0)).collect();
+    let split_fill_thresh: f64 = 0.58;
+    let split_min_faces: usize = 6;
+    let split_gain_ratio: f64 = 0.90;
+    let split_max_depth: usize = 2;
+    while let Some((fl, depth)) = pending.pop_front() {
         let ch = solve_chart_lscm(mesh, &fl);
-        let fill = ch.faces.iter().map(|&fi| mesh.face_area(fi)).sum::<f64>() / (ch.w * ch.h).max(1e-9);
-        if fl.len() >= 8 && fill < 0.46 {
-            let split_u = ch.w >= ch.h;
-            let mid = if split_u { ch.w * 0.5 } else { ch.h * 0.5 };
-            let mut a_faces = Vec::new();
-            let mut b_faces = Vec::new();
-            for (lfi, &fi) in ch.faces.iter().enumerate() {
-                let lv = &ch.face_local_verts[lfi];
-                let avg = lv.iter().map(|&v| if split_u { ch.uvs[v][0] } else { ch.uvs[v][1] }).sum::<f64>()
-                    / (lv.len().max(1) as f64);
-                if avg <= mid { a_faces.push(fi); } else { b_faces.push(fi); }
-            }
-            if !a_faces.is_empty() && !b_faces.is_empty() {
+        let ch_bb = (ch.w * ch.h).max(1e-9);
+        let area3: f64 = ch.faces.iter().map(|&fi| mesh.face_area(fi)).sum();
+        let fill = area3 / ch_bb;
+        if depth < split_max_depth && fl.len() >= split_min_faces && fill < split_fill_thresh {
+            let mut best_children: Option<(f64, Vec<Vec<usize>>)> = None;
+            for split_u in [true, false] {
+                let mid = if split_u { ch.w * 0.5 } else { ch.h * 0.5 };
+                let mut a_faces = Vec::new();
+                let mut b_faces = Vec::new();
+                for (lfi, &fi) in ch.faces.iter().enumerate() {
+                    let lv = &ch.face_local_verts[lfi];
+                    let avg = lv.iter().map(|&v| if split_u { ch.uvs[v][0] } else { ch.uvs[v][1] }).sum::<f64>()
+                        / (lv.len().max(1) as f64);
+                    if avg <= mid { a_faces.push(fi); } else { b_faces.push(fi); }
+                }
+                if a_faces.is_empty() || b_faces.is_empty() { continue; }
+                let mut comps = Vec::new();
+                let mut sum_bb = 0.0;
                 for half in [a_faces, b_faces] {
                     for comp in split_connected_components(&half, &face_nbrs) {
-                        charts.push(solve_chart_lscm(mesh, &comp));
+                        let sub = solve_chart_lscm(mesh, &comp);
+                        sum_bb += (sub.w + 0.02 * ch.w.max(ch.h)) * (sub.h + 0.02 * ch.w.max(ch.h));
+                        comps.push(comp);
                     }
+                }
+                if sum_bb < ch_bb * split_gain_ratio {
+                    if best_children.as_ref().map_or(true, |(b, _)| sum_bb < *b) {
+                        best_children = Some((sum_bb, comps));
+                    }
+                }
+            }
+            if let Some((_, comps)) = best_children {
+                for comp in comps {
+                    pending.push_back((comp, depth + 1));
                 }
                 continue;
             }
@@ -626,14 +702,28 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
     while try_pack_maxrects(&sizes, hi, hi * m_frac).is_none() {
         hi *= 1.5;
     }
-    let mut mr_pack = try_pack_maxrects(&sizes, hi, hi * m_frac).unwrap();
+    // Pack with `bin + pad` virtual space so outer edges don't waste an extra full margin,
+    // while keeping strict >= margin separation between every pair of islands!
+    let mut mr_pack = try_pack_maxrects(&sizes, hi + hi * m_frac, hi * m_frac).unwrap();
     let mut best_bin = hi;
-    for _ in 0..14 {
+    for _ in 0..16 {
         let mid = 0.5 * (lo + hi);
-        if let Some(p) = try_pack_maxrects(&sizes, mid, mid * m_frac) {
-            mr_pack = p;
-            best_bin = mid;
-            hi = mid;
+        let pad = mid * m_frac;
+        if let Some(p) = try_pack_maxrects(&sizes, mid + pad, pad) {
+            // Verify all placed islands fit within [0, mid] after removing outer half-pad
+            let ok = p.iter().enumerate().all(|(i, &(x, y, rot))| {
+                let (w, h) = if rot { (sizes[i].1, sizes[i].0) } else { sizes[i] };
+                let nx = x - pad * 0.5;
+                let ny = y - pad * 0.5;
+                nx >= -1e-9 && ny >= -1e-9 && nx + w <= mid + 1e-6 && ny + h <= mid + 1e-6
+            });
+            if ok {
+                mr_pack = p.into_iter().map(|(x, y, rot)| ((x - pad * 0.5).max(0.0), (y - pad * 0.5).max(0.0), rot)).collect();
+                best_bin = mid;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
         } else {
             lo = mid;
         }
