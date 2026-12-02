@@ -176,6 +176,30 @@ fn closest_pts_seg_seg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     (p1 + d1 * s, p2 + d2 * t)
 }
 
+/// A transverse segment can pierce the interior of a face with every vertex
+/// and edge pair still a positive distance apart. Coplanar contact is already
+/// covered by the vertex/face and edge/edge distance tests below.
+fn piercing_point(edges: &[Vec3; 3], face: &[Vec3; 3]) -> Option<Vec3> {
+    let normal = (face[1] - face[0]).cross(face[2] - face[0]);
+    let heights = edges.map(|p| (p - face[0]).dot(normal));
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let (a, b) = (heights[i], heights[j]);
+        if a == b || a.min(b) > 0.0 || a.max(b) < 0.0 {
+            continue;
+        }
+        let p = edges[i].lerp(edges[j], a / (a - b));
+        let inside = (0..3).all(|k| {
+            let edge = face[(k + 1) % 3] - face[k];
+            edge.cross(p - face[k]).dot(normal) >= 0.0
+        });
+        if inside {
+            return Some(p);
+        }
+    }
+    None
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
@@ -236,7 +260,59 @@ fn point_inside_tris(tris: &[FastTri], p: Vec3) -> bool {
     (sum / (4.0 * PI)).abs() > 0.5
 }
 
-/// Exact minimum surface distance & collision check between two meshes.
+fn closest_surfaces(a: &[FastTri], b: &[FastTri], bounds_b: &Aabb) -> (f64, Vec3, Vec3) {
+    let mut best = (f64::INFINITY, Vec3::ZERO, Vec3::ZERO);
+    for ta in a {
+        if aabb_dist_sq(&ta.aabb, bounds_b) >= best.0 {
+            continue;
+        }
+        for tb in b {
+            let lower_bound = aabb_dist_sq(&ta.aabb, &tb.aabb);
+            if lower_bound >= best.0 {
+                continue;
+            }
+            if lower_bound == 0.0 {
+                if let Some(p) = piercing_point(&ta.v, &tb.v).or_else(|| piercing_point(&tb.v, &ta.v)) {
+                    return (0.0, p, p);
+                }
+            }
+            let candidate = tri_tri_closest(&ta.v, &tb.v);
+            if candidate.0 < best.0 {
+                best = candidate;
+                if best.0 == 0.0 {
+                    return best;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// With disjoint surfaces, containment is constant on each connected component.
+/// Sample each used component once, including smaller islands after the first.
+fn has_contained_component(mesh: &PolyMesh, other: &[FastTri], bounds: &Aabb) -> bool {
+    use crate::invariants::{dsu_find, dsu_union};
+    let mut parents: Vec<u32> = (0..mesh.verts.len() as u32).collect();
+    for face in &mesh.faces {
+        for pair in face.verts.windows(2) {
+            dsu_union(&mut parents, pair[0] as u32, pair[1] as u32);
+        }
+    }
+    let mut checked = vec![false; parents.len()];
+    for face in &mesh.faces {
+        let Some(&vertex) = face.verts.first() else { continue };
+        let id = dsu_find(&mut parents, vertex as u32) as usize;
+        if !std::mem::replace(&mut checked[id], true) {
+            let p = mesh.verts[vertex];
+            if bounds.overlaps(&Aabb { min: p, max: p }, 0.0) && point_inside_tris(other, p) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Minimum surface distance with contact and solid containment detection.
 pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let bba = a.aabb();
     let bbb = b.aabb();
@@ -247,61 +323,14 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     ];
     let tris_a = mesh_tris(a);
     let tris_b = mesh_tris(b);
-    if tris_a.is_empty() || tris_b.is_empty() {
-        return ClearanceReport {
-            min_distance: f64::INFINITY,
-            intersecting: false,
-            closest_a: [0.0; 3],
-            closest_b: [0.0; 3],
-            aabb_gap: gap,
-        };
-    }
-
-    let mut best_d2 = f64::INFINITY;
-    let mut best_a = tris_a[0].v[0];
-    let mut best_b = tris_b[0].v[0];
-
-    for ta in &tris_a {
-        if aabb_dist_sq(&ta.aabb, &bbb) >= best_d2 {
-            continue;
-        }
-        for tb in &tris_b {
-            if aabb_dist_sq(&ta.aabb, &tb.aabb) >= best_d2 {
-                continue;
-            }
-            let (d2, pa, pb) = tri_tri_closest(&ta.v, &tb.v);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_a = pa;
-                best_b = pb;
-                if best_d2 < 1e-12 {
-                    break;
-                }
-            }
-        }
-        if best_d2 < 1e-12 {
-            break;
-        }
-    }
-
-    let mut intersecting = best_d2 < 1e-10;
-    if !intersecting && bba.overlaps(&bbb, 1e-6) {
-        // Check complete containment (one mesh entirely inside the other)
-        let pa = tris_a[0].v[0];
-        let pb = tris_b[0].v[0];
-        if (bbb.overlaps(&Aabb { min: pa, max: pa }, 1e-6) && point_inside_tris(&tris_b, pa))
-            || (bba.overlaps(&Aabb { min: pb, max: pb }, 1e-6) && point_inside_tris(&tris_a, pb))
-        {
-            intersecting = true;
-            best_d2 = 0.0;
-        }
-    }
-
+    let (d2, pa, pb) = closest_surfaces(&tris_a, &tris_b, &bbb);
+    let intersecting = d2 < 1e-10 || (d2.is_finite() && bba.overlaps(&bbb, 0.0)
+        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba)));
     ClearanceReport {
-        min_distance: if intersecting { 0.0 } else { best_d2.sqrt() },
+        min_distance: if intersecting { 0.0 } else { d2.sqrt() },
         intersecting,
-        closest_a: best_a.to_array(),
-        closest_b: best_b.to_array(),
+        closest_a: pa.to_array(),
+        closest_b: pb.to_array(),
         aabb_gap: gap,
     }
 }

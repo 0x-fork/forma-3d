@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[inline]
-fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
+pub(crate) fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
     while parent[x as usize] != x {
         let gp = parent[parent[x as usize] as usize];
         parent[x as usize] = gp;
@@ -16,7 +16,7 @@ fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
 }
 
 #[inline]
-fn dsu_union(parent: &mut [u32], a: u32, b: u32) {
+pub(crate) fn dsu_union(parent: &mut [u32], a: u32, b: u32) {
     let ra = dsu_find(parent, a);
     let rb = dsu_find(parent, b);
     if ra != rb {
