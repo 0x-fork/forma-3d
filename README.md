@@ -1,12 +1,12 @@
 # Forma
 
-**A 1.2 MB pure-Rust headless 3D B-rep modeling engine, CLI, and MCP server built for AI agents.**
+**A 1.2 MB pure-Rust rewrite of headless Blender built for AI agents — 3D B-rep modeling engine, CLI, and MCP server.**
 
 <p align="center">
-  <img src="assets/readme_hero.png" alt="Forma Pure-Rust 3D Studio Renders" width="100%" />
+  <img src="assets/readme_hero.png" alt="Forma — Pure-Rust Rewrite of Headless Blender for AI Agents" width="100%" />
 </p>
 
-Forma replaces brittle, token-heavy desktop CAD scripting (`bpy`) with a compact declarative pipe language (`Forma-Pipe`), semantic edge/face selectors, guaranteed-manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
+Forma rewrites headless Blender's 3D modeling, boolean, and studio-preview workflow from scratch in pure Rust—replacing the 953 MB desktop stack and brittle `bpy` scripting with a compact declarative pipe language (`Forma-Pipe`), semantic edge/face selectors, guaranteed-manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
 
 | Metric | Stock Headless Blender 5.3 (`bpy`) | **Forma** | Improvement |
 |---|---:|---:|---:|

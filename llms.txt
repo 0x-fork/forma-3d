@@ -1,6 +1,6 @@
 # Forma
 
-> Headless, pure-Rust 3D B-rep modeling engine, Unix CLI, and minimal-schema MCP server built for AI agents. Single 1.2 MB static binary, zero GPU required, guaranteed-manifold geometry, ~15 ms cold-start eval + export.
+> A 1.2 MB pure-Rust rewrite of headless Blender built for AI agents — 3D B-rep modeling engine, Unix CLI, and minimal-schema MCP server. Single static binary, zero GPU required, guaranteed-manifold geometry, ~16.9 ms cold-start eval + export.
 
 ## Repository Map
 

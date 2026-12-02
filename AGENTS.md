@@ -1,6 +1,6 @@
 # Using Forma with AI Agents
 
-Forma is built so any LLM or coding agent can create, inspect, and export watertight 3D models in milliseconds with minimal token overhead.
+Forma is a 1.2 MB pure-Rust rewrite of headless Blender built so any LLM or coding agent can create, inspect, and export watertight 3D models in milliseconds with minimal token overhead.
 
 ---
 
