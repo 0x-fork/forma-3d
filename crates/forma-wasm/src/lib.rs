@@ -254,7 +254,7 @@ pub extern "C" fn forma_session_export(
                 forma_core::render::render_blueprint_svg_string(&mesh, title)
                     .map(|svg| svg.into_bytes())
             }
-            other => forma_core::export::export_mesh_bytes(&mesh, other),
+            other => scene.export_mesh_bytes(&mesh, other),
         };
         match bytes_res {
             Ok(bytes) => s.set_ok_bytes(bytes),

@@ -3,6 +3,7 @@
 
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
+use crate::units::Unit;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -22,8 +23,16 @@ fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
     }
 }
 
-/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O).
+/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),
+/// treating model coordinates as metres.
 pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
+    write_glb_bytes_with_unit(mesh, yup, Unit::Meter)
+}
+
+/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes. glTF positions are defined in metres,
+/// so vertex positions are scaled from `unit` to metres (normals are unaffected).
+pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Result<Vec<u8>, String> {
+    let k = unit.meters_per_unit();
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
             [p.x as f32, p.z as f32, (-p.y) as f32]
@@ -64,7 +73,7 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
         for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
             for ci in [ca, cb, cc] {
                 let vi = f.verts[ci];
-                let v = mesh.verts[vi];
+                let v = mesh.verts[vi] * k;
                 let p = conv(v);
                 let n = conv(cn[ci]);
                 let uv = if has_face_uvs { f.uvs[ci] } else { triplanar_uv(v, raw_n) };
@@ -240,7 +249,17 @@ pub fn write_scene_glb_bytes(
     nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
     yup: bool,
 ) -> Result<Vec<u8>, String> {
+    write_scene_glb_bytes_with_unit(nodes, yup, Unit::Meter)
+}
+
+/// Multi-node glTF export with positions and node translations scaled from `unit` to metres.
+pub fn write_scene_glb_bytes_with_unit(
+    nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
+    yup: bool,
+    unit: Unit,
+) -> Result<Vec<u8>, String> {
     use std::collections::HashMap;
+    let k = unit.meters_per_unit();
     if nodes.is_empty() {
         return Err("cannot export empty scene to GLB".into());
     }
@@ -281,7 +300,7 @@ pub fn write_scene_glb_bytes(
                 for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
                     for ci in [ca, cb, cc] {
                         let vi = f.verts[ci];
-                        let v = mesh.verts[vi];
+                        let v = mesh.verts[vi] * k;
                         let p = conv(v);
                         let n = conv(cn[ci]);
                         let uv = if has_uvs { f.uvs[ci] } else { triplanar_uv(v, raw_n) };
@@ -364,7 +383,7 @@ pub fn write_scene_glb_bytes(
 
         let mut node_obj = serde_json::json!({"name": node_name, "mesh": mesh_idx});
         if trans[0].abs() > 1e-9 || trans[1].abs() > 1e-9 || trans[2].abs() > 1e-9 {
-            let tv = conv(Vec3::new(trans[0], trans[1], trans[2]));
+            let tv = conv(Vec3::new(trans[0] * k, trans[1] * k, trans[2] * k));
             node_obj["translation"] = serde_json::json!(tv);
         }
         gltf_nodes.push(node_obj);
@@ -411,7 +430,12 @@ pub fn write_scene_glb_bytes(
 /// automatic triplanar or unwrapped `TEXCOORD_0` UVs, and optional per-face PBR `materials`.
 /// Note: `yup = true` emits glTF 2.0 spec-compliant Y-up coordinates (`(x,y,z) -> (x,z,-y)`).
 pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> {
-    let bytes = write_glb_bytes(mesh, yup)?;
+    write_glb_with_unit(mesh, path, yup, Unit::Meter)
+}
+
+/// Write a `.glb` file, scaling positions from `unit` to glTF metres.
+pub fn write_glb_with_unit(mesh: &PolyMesh, path: &Path, yup: bool, unit: Unit) -> Result<(), String> {
+    let bytes = write_glb_bytes_with_unit(mesh, yup, unit)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -480,8 +504,15 @@ pub fn write_stl_binary(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     w.flush().map_err(|e| e.to_string())
 }
 
-/// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
+/// Export a PolyMesh to 3MF bytes, declaring model coordinates as metres.
 pub fn write_3mf_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
+    write_3mf_bytes_with_unit(mesh, Unit::Meter)
+}
+
+/// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
+/// Vertices are written in model units and `model/@unit` declares `unit`, so slicers and CAD
+/// tools interpret the coordinates at the right physical size.
+pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to 3MF".into());
     }
@@ -499,9 +530,10 @@ pub fn write_3mf_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
         r#"</Relationships>"#
     );
     let mut model = String::with_capacity(mesh.verts.len() * 48 + mesh.faces.len() * 40 + 512);
-    model.push_str(
-        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="meter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>"#,
-    );
+    model.push_str(&format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="{}" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>"#,
+        unit.threemf_name()
+    ));
     for v in &mesh.verts {
         model.push_str(&format!(r#"<vertex x="{:.6}" y="{:.6}" z="{:.6}"/>"#, v.x, v.y, v.z));
     }
@@ -580,7 +612,12 @@ pub fn write_3mf_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
 
 /// Export a PolyMesh to 3MF (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
 pub fn write_3mf(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
-    let zip = write_3mf_bytes(mesh)?;
+    write_3mf_with_unit(mesh, path, Unit::Meter)
+}
+
+/// Export a PolyMesh to a 3MF file declaring `unit`.
+pub fn write_3mf_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
+    let zip = write_3mf_bytes_with_unit(mesh, unit)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&zip).map_err(|e| e.to_string())?;
@@ -602,6 +639,36 @@ fn zip_crc32(data: &[u8]) -> u32 {
 /// Export a PolyMesh to faceted ISO 10303-21 STEP (AP214) bytes (watertight planar-face solid;
 /// no analytic cylindrical/NURBS surfaces).
 pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
+    write_step_bytes_with_unit(mesh, Unit::Meter)
+}
+
+/// STEP `#9` LENGTH_UNIT entity (plus helper entities `#14..#17` for non-SI units such as inches).
+/// Metric units use `SI_UNIT` with an SI prefix; imperial units use `CONVERSION_BASED_UNIT`
+/// defined against millimetres.
+fn step_length_unit_entities(unit: Unit) -> String {
+    let si = |prefix: &str| format!("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT({prefix},.METRE.));\n");
+    let imperial = |name: &str, mm: &str| {
+        format!(
+            "#9=(CONVERSION_BASED_UNIT('{name}',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n\
+             #14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({mm}),#16);\n\
+             #15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
+             #16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+        )
+    };
+    match unit {
+        Unit::Meter => si("$"),
+        Unit::Centimeter => si(".CENTI."),
+        Unit::Millimeter => si(".MILLI."),
+        Unit::Micrometer => si(".MICRO."),
+        Unit::Inch => imperial("INCH", "25.4"),
+        Unit::Foot => imperial("FOOT", "304.8"),
+    }
+}
+
+/// Export a PolyMesh to faceted STEP (AP214). Coordinates are written in model units and the
+/// geometric context declares `unit` as its length unit. The 1e-6 m distance accuracy is
+/// converted into model units so it stays physically constant.
+pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to STEP".into());
     }
@@ -621,13 +688,16 @@ pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
          #5=PRODUCT_DEFINITION_FORMATION('','',#4);\n\
          #6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
          #7=PRODUCT_DEFINITION('design','',#5,#6);\n\
-         #8=PRODUCT_DEFINITION_SHAPE('','',#7);\n\
-         #9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n\
-         #10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
-         #11=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
-         #12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#9,'distance_accuracy_value','');\n\
-         #13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n",
+         #8=PRODUCT_DEFINITION_SHAPE('','',#7);\n",
     );
+    s.push_str(&step_length_unit_entities(unit));
+    s.push_str(&format!(
+        "#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
+         #11=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
+         #12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({:.6E}),#9,'distance_accuracy_value','');\n\
+         #13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n",
+        1e-6 / unit.meters_per_unit()
+    ));
 
     let mut next_id = 20usize;
     let mut alloc = || {
@@ -738,40 +808,61 @@ pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
 
 /// Export a PolyMesh to faceted ISO 10303-21 STEP (AP214) planar-face manifold solid (`.step` / `.stp`).
 pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
-    let bytes = write_step_bytes(mesh)?;
+    write_step_with_unit(mesh, path, Unit::Meter)
+}
+
+/// Export a PolyMesh to a faceted STEP file declaring `unit`.
+pub fn write_step_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
+    let bytes = write_step_bytes_with_unit(mesh, unit)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
 }
 
-/// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes.
+/// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes,
+/// treating model coordinates as metres.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
+    export_mesh_bytes_with_unit(mesh, ext, Unit::Meter)
+}
+
+/// Export by extension string into memory bytes for a model authored in `unit`.
+///
+/// - `3mf` / `step` / `stp`: coordinates are kept in model units and the unit is declared in the file.
+/// - `glb`: glTF is defined in metres, so positions are scaled from `unit` to metres.
+/// - `obj` / `stl`: no unit field exists; coordinates are written in model units (slicers read STL as mm).
+pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: Unit) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
-        "glb" => write_glb_bytes(mesh, true),
+        "glb" => write_glb_bytes_with_unit(mesh, true, unit),
         "obj" => write_obj_bytes(mesh),
         "stl" => write_stl_binary_bytes(mesh),
-        "3mf" => write_3mf_bytes(mesh),
-        "step" | "stp" => write_step_bytes(mesh),
+        "3mf" => write_3mf_bytes_with_unit(mesh, unit),
+        "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
         other => Err(format!(
             "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step)"
         )),
     }
 }
 
-/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp).
+/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp), treating model coordinates as metres.
 pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+    export_mesh_with_unit(mesh, path, Unit::Meter)
+}
+
+/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp) for a model authored in `unit`
+/// (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
+pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "glb" => write_glb(mesh, path, true),
+        "glb" => write_glb_with_unit(mesh, path, true, unit),
         "obj" => write_obj(mesh, path),
         "stl" => write_stl_binary(mesh, path),
-        "3mf" => write_3mf(mesh, path),
-        "step" | "stp" => write_step(mesh, path),
+        "3mf" => write_3mf_with_unit(mesh, path, unit),
+        "step" | "stp" => write_step_with_unit(mesh, path, unit),
         _ => Err(format!("unsupported export extension '.{ext}' (supported: .glb, .obj, .stl, .3mf, .step)")),
     }
 }

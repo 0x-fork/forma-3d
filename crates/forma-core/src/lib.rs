@@ -8,6 +8,7 @@
 //! - Copy-on-write (Arc) transactional snapshots/rollback and automatic topological invariants
 //! - Compact (~100-token) spatial/topological observation & delta channel
 //! - Native binary GLB (glTF 2.0 Y-up), faceted STEP AP214, 3MF, OBJ, and binary STL export
+//! - A scene-level model length unit (default metre) that unit-aware exporters (3MF, STEP, GLB) honour
 
 pub mod boolean;
 pub mod curves;
@@ -24,6 +25,7 @@ pub mod render;
 pub mod scene;
 pub mod selector;
 pub mod spatial;
+pub mod units;
 pub mod uv;
 
 pub use invariants::MeshInvariants;
@@ -31,3 +33,4 @@ pub use mesh::{Face, LineageId, Material, PolyMesh};
 pub use scene::{Observation, Scene, SceneError};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use spatial::{ClearanceReport, SectionReport};
+pub use units::Unit;

@@ -34,8 +34,9 @@ cargo build --release
 ./target/release/forma-mcp
 ```
 
-## Forma-Pipe Language Reference (Z-up, meters)
+## Forma-Pipe Language Reference (Z-up; numbers are in your model unit, default meters)
 
+- Units: `units("mm")` (`m|cm|mm|um|in|ft`, default `m`) declares the unit your numbers are in. `.3mf` (`unit=`) and `.step` (`SI_UNIT`/`CONVERSION_BASED_UNIT`) carry it; `.glb` is scaled to metres (glTF is metres); `.stl`/`.obj` have no unit field and keep model units. CLI: `forma eval --unit mm`.
 - Assignment & chaining: `name = expr | op | op` (multi-line `|` supported, math `+ - * / sqrt sin cos asin acos abs pi`, last assigned part exports).
 - Common placement kwargs on primitives: `at=(x,y,z)` or `at=[(x,y,z),...]`, `z0=Z` (rests bottom at Z), `rot=(rx,ry,rz)`.
 - Primitives:
