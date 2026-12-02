@@ -42,7 +42,7 @@ pub fn make_cylinder(radius: f64, height: f64, segs: usize, op_id: u32) -> PolyM
 
 /// Cone or frustum aligned with Z, centered at origin (z in [-h/2, +h/2]).
 pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -> PolyMesh {
-    let segs = segs.clamp(3, 48);
+    let segs = segs.clamp(3, 128);
     let hz = height * 0.5;
     let mut m = PolyMesh::new();
 
@@ -117,8 +117,8 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
     if !radius.is_finite() || radius <= 1e-9 {
         return PolyMesh::new();
     }
-    let u_segs = u_segs.clamp(4, 36);
-    let v_segs = v_segs.clamp(3, 18);
+    let u_segs = u_segs.clamp(4, 96);
+    let v_segs = v_segs.clamp(3, 48);
     let mut m = PolyMesh::new();
     let south = m.add_vert(Vec3::new(0.0, 0.0, -radius));
     let north = m.add_vert(Vec3::new(0.0, 0.0, radius));
@@ -164,8 +164,8 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
     if !major_r.is_finite() || !minor_r.is_finite() || major_r <= 1e-9 || minor_r <= 1e-9 {
         return PolyMesh::new();
     }
-    let major_segs = major_segs.clamp(6, 48);
-    let minor_segs = minor_segs.clamp(4, 32);
+    let major_segs = major_segs.clamp(6, 96);
+    let minor_segs = minor_segs.clamp(4, 48);
     let mut m = PolyMesh::new();
     let mut rings = Vec::with_capacity(major_segs);
     for i in 0..major_segs {
@@ -201,7 +201,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
-    let segs = segs.clamp(6, 48);
+    let segs = segs.clamp(6, 128);
     // Clean consecutive duplicates and build explicit list starting/ending at r=0 if needed
     let mut pts: Vec<(f64, f64)> = Vec::new();
     for &(r, z) in profile {
@@ -289,7 +289,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     if points.len() > 256 {
         return Err("tube path exceeds maximum of 256 points".into());
     }
-    let ring_segs = ring_segs.clamp(6, 36);
+    let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
     let mut tangents = Vec::with_capacity(n);
     for i in 0..n {
@@ -389,7 +389,7 @@ pub fn make_arc_tube(
     if !(end_deg - start_deg).is_finite() || (end_deg - start_deg).abs() <= 1e-6 {
         return Err("arc_tube requires non-zero angular span".into());
     }
-    let arc_segs = arc_segs.clamp(4, 64);
+    let arc_segs = arc_segs.clamp(4, 128);
     let mut pts = Vec::with_capacity(arc_segs + 1);
     for i in 0..=arc_segs {
         let t = (start_deg + (end_deg - start_deg) * (i as f64) / (arc_segs as f64)).to_radians();
@@ -451,7 +451,7 @@ pub fn make_pipe(r_out: f64, r_in: f64, height: f64, segs: usize, op_id: u32) ->
     if height <= 1e-6 {
         return Err("pipe height must be positive".into());
     }
-    let segs = segs.clamp(6, 48);
+    let segs = segs.clamp(6, 128);
     let hz = height * 0.5;
     let mut m = PolyMesh::new();
     let mut ob = Vec::with_capacity(segs);
@@ -551,7 +551,7 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
     if sections.len() < 2 {
         return Err("loft requires at least 2 (z, profile) sections".into());
     }
-    let segs = segs.clamp(8, 48);
+    let segs = segs.clamp(8, 128);
     let mut ordered = sections.to_vec();
     ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -599,7 +599,7 @@ pub fn make_thread(
     if pitch <= 1e-5 || turns <= 0.25 {
         return Err("thread requires pitch > 0 and turns > 0.25".into());
     }
-    let segs = segs_per_turn.clamp(12, 48);
+    let segs = segs_per_turn.clamp(12, 96);
     let height = pitch * turns;
     let rings_per_pitch = 8usize;
     let n_rings = ((turns * rings_per_pitch as f64).ceil() as usize).clamp(8, 128);

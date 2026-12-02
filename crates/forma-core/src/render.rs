@@ -223,7 +223,7 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot render empty mesh".into());
     }
-    let size = size.clamp(128, 1024);
+    let size = size.clamp(128, 2048);
     let half = size / 2;
     let mut fb = Framebuffer::new(size, size);
 

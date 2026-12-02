@@ -594,3 +594,31 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
     let n = open_mesh.face_normal(0);
     assert!(n.z > 0.99, "open quad +Z normal must not be inverted at negative Z, got {n:?}");
 }
+
+#[test]
+fn test_ergonomics_radial_axis_disjoint_array_caps_and_high_segs() {
+    // 1. High-resolution wheel rim (segs=96, previously clamped at 48)
+    let rim = forma_core::primitives::make_pipe(1.0, 0.88, 0.14, 96, 1).unwrap();
+    let rinv = MeshInvariants::compute(&rim);
+    assert!(rinv.is_valid_solid() && rinv.genus == 1 && rinv.faces == 96 * 4, "rim={rinv:?}");
+
+    // 2. Vertical wheel spoke/rivet ring via radial(axis='x') & radial(axis='y')
+    let rivet = forma_core::primitives::make_box(0.06, 0.04, 0.04, 2);
+    let ring_x = forma_core::ops::array_radial_ex(&rivet, 80, 0.95, 'x', true, 3).unwrap();
+    let xinv = MeshInvariants::compute(&ring_x);
+    assert!(xinv.is_valid_solid() && xinv.components == 80, "ring_x={xinv:?}");
+    let xbb = ring_x.aabb();
+    assert!((xbb.size().x - 0.06).abs() < 1e-4 && xbb.size().y > 1.8 && xbb.size().z > 1.8, "axis=x ring should lie in YZ plane: {xbb:?}");
+
+    let ring_y = forma_core::ops::array_radial_ex(&rivet, 12, 1.0, 'y', true, 4).unwrap();
+    let yinv = MeshInvariants::compute(&ring_y);
+    assert!(yinv.is_valid_solid() && yinv.components == 12);
+    let ybb = ring_y.aabb();
+    assert!((ybb.size().y - 0.04).abs() < 1e-4 && ybb.size().x > 1.8 && ybb.size().z > 1.8, "axis=y ring should lie in XZ plane: {ybb:?}");
+
+    // 3. 100-instance disjoint linear array passes via O(1) AABB fast-path (previously capped at 32)
+    let plank = forma_core::primitives::make_box(0.05, 1.0, 0.02, 5);
+    let deck = forma_core::ops::array_linear(&plank, 100, Vec3::new(0.1, 0.0, 0.0), true, 6).unwrap();
+    let dinv = MeshInvariants::compute(&deck);
+    assert!(dinv.is_valid_solid() && dinv.components == 100, "deck={dinv:?}");
+}

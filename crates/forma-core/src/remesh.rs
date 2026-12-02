@@ -18,8 +18,8 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     let diag = sz.len().max(1e-4);
     let mut h = if voxel_size > 1e-5 { voxel_size } else { diag / 28.0 };
     let max_axis = sz.x.max(sz.y).max(sz.z);
-    if max_axis / h > 56.0 {
-        h = max_axis / 56.0;
+    if max_axis / h > 128.0 {
+        h = max_axis / 128.0;
     }
 
     let pad = h * 2.0;

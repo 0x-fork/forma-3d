@@ -1340,7 +1340,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
     let seg_tol_sq = seg_tol * seg_tol;
     let end_tol_sq = (seg_tol * 0.25).max(1e-6).powi(2);
     let pad = seg_tol.max(1e-4);
-    let max_faces = (mesh.faces.len() * 4 + 2048).min(50_000);
+    let max_faces = (mesh.faces.len() * 4 + 2048).min(250_000);
     for _pass in 0..8 {
         if mesh.faces.len() >= max_faces {
             return;

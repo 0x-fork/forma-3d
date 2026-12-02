@@ -1102,8 +1102,13 @@ impl<'a> Parser<'a> {
                     None => (None, None),
                 };
                 let radius = kw.get("r").or_else(|| kw.get("radius")).or(pos_r).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let axis = kw
+                    .get("axis")
+                    .and_then(|v| v.as_str(&ctx).ok())
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('z');
                 let u = kw.get("union").or(pos_u).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
-                forma_core::ops::array_radial_with_radius(&mesh, cnt, radius, u, op_id).map_err(|e| format!("{ctx}: {e}"))
+                forma_core::ops::array_radial_ex(&mesh, cnt, radius, axis, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "decimate" | "lod" => {
                 let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
