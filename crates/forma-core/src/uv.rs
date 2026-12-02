@@ -86,7 +86,7 @@ fn segment_charts(mesh: &PolyMesh, angle_deg: f64) -> Vec<Vec<usize>> {
             for &nb in &face_nbrs[fi] {
                 if visited[nb] { continue; }
                 // Local dihedral smoothness + bounded 80-deg drift guarantees unfoldable charts with 0 inversions!
-                if face_n[fi].dot(face_n[nb]) >= cos_thresh && seed_n.dot(face_n[nb]) >= 0.17 {
+                if face_n[fi].dot(face_n[nb]) >= cos_thresh && seed_n.dot(face_n[nb]) >= 0.2511 {
                     visited[nb] = true;
                     q.push_back(nb);
                 }
@@ -513,8 +513,10 @@ struct Rect {
 #[derive(Clone, Copy)]
 enum PackHeuristic {
     Bssf, // Best Short Side Fit
+    Blsf, // Best Long Side Fit
     Baf,  // Best Area Fit
     Bl,   // Bottom-Left
+    Cp,   // Contact Point (maximizes touching perimeter!)
 }
 
 /// Try packing rectangles into `[0, bin] x [0, bin]` using a specific sort order + MaxRects heuristic.
@@ -527,6 +529,11 @@ fn try_pack_single(
 ) -> Option<Vec<(f64, f64, bool)>> {
     let mut free = vec![Rect { x: 0.0, y: 0.0, w: bin, h: bin }];
     let mut placed = vec![(0.0, 0.0, false); sizes.len()];
+    let mut used: Vec<Rect> = if matches!(heur, PackHeuristic::Cp) {
+        Vec::with_capacity(sizes.len())
+    } else {
+        Vec::new()
+    };
 
     for &idx in order {
         let rw = sizes[idx].0 + pad;
@@ -540,8 +547,25 @@ fn try_pack_single(
                 if cand_w <= fr.w + 1e-9 && cand_h <= fr.h + 1e-9 {
                     let (p1, p2) = match heur {
                         PackHeuristic::Bssf => ((fr.w - cand_w).min(fr.h - cand_h), (fr.w - cand_w).max(fr.h - cand_h)),
+                        PackHeuristic::Blsf => ((fr.w - cand_w).max(fr.h - cand_h), (fr.w - cand_w).min(fr.h - cand_h)),
                         PackHeuristic::Baf  => (fr.w * fr.h - cand_w * cand_h, (fr.w - cand_w).min(fr.h - cand_h)),
                         PackHeuristic::Bl   => (fr.y + cand_h, fr.x),
+                        PackHeuristic::Cp   => {
+                            let mut contact = 0.0f64;
+                            if fr.x < 1e-6 || (fr.x + cand_w - bin).abs() < 1e-6 { contact += cand_h; }
+                            if fr.y < 1e-6 || (fr.y + cand_h - bin).abs() < 1e-6 { contact += cand_w; }
+                            for u in &used {
+                                if (u.x - (fr.x + cand_w)).abs() < 1e-5 || (u.x + u.w - fr.x).abs() < 1e-5 {
+                                    let ov = (u.y + u.h).min(fr.y + cand_h) - u.y.max(fr.y);
+                                    if ov > 0.0 { contact += ov; }
+                                }
+                                if (u.y - (fr.y + cand_h)).abs() < 1e-5 || (u.y + u.h - fr.y).abs() < 1e-5 {
+                                    let ov = (u.x + u.w).min(fr.x + cand_w) - u.x.max(fr.x);
+                                    if ov > 0.0 { contact += ov; }
+                                }
+                            }
+                            (-contact, (fr.w - cand_w).min(fr.h - cand_h))
+                        }
                     };
                     if p1 < best_p1 - 1e-9 || ((p1 - best_p1).abs() <= 1e-9 && p2 < best_p2) {
                         best_p1 = p1;
@@ -554,6 +578,9 @@ fn try_pack_single(
 
         let (px, py, pw, ph, rot) = best_pos?;
         placed[idx] = (px + pad * 0.5, py + pad * 0.5, rot);
+        if matches!(heur, PackHeuristic::Cp) {
+            used.push(Rect { x: px, y: py, w: pw, h: ph });
+        }
 
         let mut next_free: Vec<Rect> = Vec::with_capacity(free.len() + 4);
         for fr in &free {
@@ -613,11 +640,57 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64) -> Option<Vec<(f6
     let mut ord_perim: Vec<usize> = (0..n).collect();
     ord_perim.sort_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)));
 
-    for ord in [&ord_max, &ord_area, &ord_perim] {
-        for heur in [PackHeuristic::Bssf, PackHeuristic::Baf, PackHeuristic::Bl] {
+    let mut ord_diff: Vec<usize> = (0..n).collect();
+    ord_diff.sort_by(|&a, &b| {
+        (sizes[b].0 - sizes[b].1).abs().total_cmp(&(sizes[a].0 - sizes[a].1).abs())
+            .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
+    });
+    let mut ord_min: Vec<usize> = (0..n).collect();
+    ord_min.sort_by(|&a, &b| {
+        sizes[b].0.min(sizes[b].1).total_cmp(&sizes[a].0.min(sizes[a].1))
+            .then_with(|| sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1)))
+    });
+    let mut ord_ratio: Vec<usize> = (0..n).collect();
+    ord_ratio.sort_by(|&a, &b| {
+        let ra = sizes[a].0.max(sizes[a].1) / sizes[a].0.min(sizes[a].1).max(1e-6);
+        let rb = sizes[b].0.max(sizes[b].1) / sizes[b].0.min(sizes[b].1).max(1e-6);
+        rb.total_cmp(&ra).then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
+    });
+
+    // Fast heuristics first, then deeper ContactPoint & extra sort orders
+    for ord in [&ord_max, &ord_area, &ord_perim, &ord_diff, &ord_min, &ord_ratio] {
+        for heur in [PackHeuristic::Bssf, PackHeuristic::Blsf, PackHeuristic::Baf, PackHeuristic::Bl] {
             if let Some(p) = try_pack_single(sizes, ord, heur, bin, pad) {
                 return Some(p);
             }
+        }
+    }
+    if n <= 36 {
+        for ord in [&ord_area, &ord_max, &ord_perim] {
+            if let Some(p) = try_pack_single(sizes, ord, PackHeuristic::Cp, bin, pad) {
+                return Some(p);
+            }
+        }
+    }
+    // Deterministic local 2-opt order swap search for compact chart sets (boosts 5-28 chart meshes!)
+    let perm_trials: usize = 8;
+    if n >= 4 && n <= 28 {
+        let mut ord = ord_area.clone();
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n as u64);
+        for _ in 0..perm_trials {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let i = ((seed >> 33) as usize) % n;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = ((seed >> 33) as usize) % n;
+            if i == j { continue; }
+            ord.swap(i, j);
+            if let Some(p) = try_pack_single(sizes, &ord, PackHeuristic::Bssf, bin, pad) {
+                return Some(p);
+            }
+            if let Some(p) = try_pack_single(sizes, &ord, PackHeuristic::Baf, bin, pad) {
+                return Some(p);
+            }
+            ord.swap(i, j);
         }
     }
     None
@@ -645,7 +718,7 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
     let mut charts: Vec<Chart> = Vec::with_capacity(chart_face_lists.len() + 16);
     let mut pending: VecDeque<(Vec<usize>, usize)> = chart_face_lists.into_iter().map(|fl| (fl, 0)).collect();
     let split_fill_thresh: f64 = 0.58;
-    let split_min_faces: usize = 6;
+    let split_min_faces: usize = 5;
     let split_gain_ratio: f64 = 0.90;
     let split_max_depth: usize = 2;
     while let Some((fl, depth)) = pending.pop_front() {

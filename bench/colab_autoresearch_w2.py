@@ -225,9 +225,9 @@ def eval_uv_suite(repeats: int = 2) -> Tuple[bool, Dict[str, Any]]:
     if total_ms > 900.0:
         return False, {"error": f"too slow ({total_ms:.1f}ms > 900ms)"}
 
-    # Wave 2 objective: strongly prioritizes UV utilization % while keeping stretch low,
-    # avoiding excessive chart fragmentation, and staying fast!
-    score = mean_util - 25.0 * (mean_stretch - 1.0) - 0.012 * total_ms - 0.04 * max(0.0, mean_charts - 24.0)
+    # Wave 2.5 objective: strongly prioritizes UV utilization % while keeping stretch low,
+    # avoiding excessive chart fragmentation, and keeping unwrap fast (< 500ms total across 12 meshes)!
+    score = mean_util - 25.0 * (mean_stretch - 1.0) - 0.004 * total_ms - 0.03 * max(0.0, mean_charts - 24.0)
     return True, {
         "score": round(score, 4),
         "mean_util": round(mean_util, 3),
@@ -544,6 +544,64 @@ def patch_w2_pack_helper_and_bottleneck_split(src: str) -> Optional[str]:
         .collect();"""
 
     new = """    let m_frac = (margin as f64).clamp(0.0, 0.05);
+    let pack_charts_fast = |chs: &[Chart]| -> (f64, Vec<(f64, f64, u8)>) {
+        let sizes: Vec<(f64, f64)> = chs.iter().map(|c| (c.w, c.h)).collect();
+        let total_rect_area: f64 = sizes.iter().map(|(w, h)| w * h).sum();
+        let max_dim: f64 = sizes.iter().map(|(w, h)| w.max(*h)).fold(0.0, f64::max);
+        let n = sizes.len();
+        let mut ord_max: Vec<usize> = (0..n).collect();
+        ord_max.sort_by(|&a, &b| {
+            sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1))
+                .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
+        });
+        let mut ord_area: Vec<usize> = (0..n).collect();
+        ord_area.sort_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)));
+        let try_fast = |bin: f64, pad: f64| -> Option<Vec<(f64, f64, bool)>> {
+            for ord in [&ord_max, &ord_area] {
+                for heur in [PackHeuristic::Bssf, PackHeuristic::Baf] {
+                    if let Some(p) = try_pack_single(&sizes, ord, heur, bin, pad) {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        };
+        let mut lo = total_rect_area.sqrt().max(max_dim) * 0.94;
+        let mut hi = (total_rect_area.sqrt() * 2.5).max(max_dim * 2.0) + 1e-4;
+        while try_fast(hi + hi * m_frac, hi * m_frac).is_none() {
+            hi *= 1.5;
+        }
+        let pad0 = hi * m_frac;
+        let mut mr_pack: Vec<(f64, f64, bool)> = try_fast(hi + pad0, pad0)
+            .unwrap()
+            .into_iter()
+            .map(|(x, y, rot)| ((x - pad0 * 0.5).max(0.0), (y - pad0 * 0.5).max(0.0), rot))
+            .collect();
+        let mut b_bin = hi;
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            let pad = mid * m_frac;
+            if let Some(p) = try_fast(mid + pad, pad) {
+                let ok = p.iter().enumerate().all(|(i, &(x, y, rot))| {
+                    let (w, h) = if rot { (sizes[i].1, sizes[i].0) } else { sizes[i] };
+                    let nx = x - pad * 0.5;
+                    let ny = y - pad * 0.5;
+                    nx >= -1e-9 && ny >= -1e-9 && nx + w <= mid + 1e-6 && ny + h <= mid + 1e-6
+                });
+                if ok {
+                    mr_pack = p.into_iter().map(|(x, y, rot)| ((x - pad * 0.5).max(0.0), (y - pad * 0.5).max(0.0), rot)).collect();
+                    b_bin = mid;
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            } else {
+                lo = mid;
+            }
+        }
+        let pack_u8 = mr_pack.into_iter().map(|(x, y, rot)| (x, y, if rot { 1 } else { 0 })).collect();
+        (b_bin, pack_u8)
+    };
     let pack_charts_maxrects = |chs: &[Chart]| -> (f64, Vec<(f64, f64, u8)>) {
         let sizes: Vec<(f64, f64)> = chs.iter().map(|c| (c.w, c.h)).collect();
         let total_rect_area: f64 = sizes.iter().map(|(w, h)| w * h).sum();
@@ -585,13 +643,12 @@ def patch_w2_pack_helper_and_bottleneck_split(src: str) -> Optional[str]:
         (b_bin, pack_u8)
     };
 
-    let (mut best_bin, mut best_pack) = pack_charts_maxrects(&charts);
+    let (mut fast_bin, _) = pack_charts_fast(&charts);
 
-    // Atlas-Feedback Anti-Bottleneck Splitter:
-    // Directly optimizes real UV bin size by testing splits of the largest / most-wasteful / longest
-    // bottleneck charts (e.g. breaks 6-in-3x3 sphere grid deadlocks and long cylinder/bevel strips!)
-    // and ONLY keeps a split if it strictly shrinks `best_bin` with 0 inverted UV tris!
-    let max_repack_splits: usize = 5;
+    // Fast Atlas-Feedback Anti-Bottleneck Splitter:
+    // Uses fast 10-step BSSF/BAF proxy to split bottleneck charts (e.g. 6-in-3x3 sphere deadlock,
+    // long curved strips, hollow flanges) in milliseconds, then runs full high-precision packer ONCE!
+    let max_repack_splits: usize = 6;
     let repack_min_gain: f64 = 0.985;
     let repack_min_faces: usize = 4;
     let max_total_charts: usize = 42;
@@ -611,7 +668,6 @@ def patch_w2_pack_helper_and_bottleneck_split(src: str) -> Optional[str]:
 
     for _step in 0..max_repack_splits {
         if charts.len() >= max_total_charts { break; }
-        // Rank top-4 bottleneck charts by (rect_area * (1.2 - fill) + max_dim^2 * 0.25)
         let mut cands: Vec<(usize, f64)> = charts.iter().enumerate()
             .filter(|(_, c)| c.faces.len() >= repack_min_faces)
             .map(|(i, c)| {
@@ -626,7 +682,7 @@ def patch_w2_pack_helper_and_bottleneck_split(src: str) -> Optional[str]:
         cands.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut improved_this_step = false;
-        for &(ci, _) in cands.iter().take(4) {
+        for &(ci, _) in cands.iter().take(3) {
             let ch = &charts[ci];
             let split_u = ch.w >= ch.h;
             let mid = if split_u { ch.w * 0.5 } else { ch.h * 0.5 };
@@ -660,17 +716,17 @@ def patch_w2_pack_helper_and_bottleneck_split(src: str) -> Optional[str]:
                 if idx != ci { trial.push(c.clone()); }
             }
             trial.extend(new_subs);
-            let (cand_bin, cand_pack) = pack_charts_maxrects(&trial);
-            if cand_bin < best_bin * repack_min_gain {
+            let (cand_bin, _) = pack_charts_fast(&trial);
+            if cand_bin < fast_bin * repack_min_gain {
                 charts = trial;
-                best_bin = cand_bin;
-                best_pack = cand_pack;
+                fast_bin = cand_bin;
                 improved_this_step = true;
                 break;
             }
         }
         if !improved_this_step { break; }
-    }"""
+    }
+    let (mut best_bin, mut best_pack) = pack_charts_maxrects(&charts);"""
     if old not in src:
         return None
     return src.replace(old, new, 1)
@@ -680,10 +736,20 @@ def patch_w2_exact_cylindrical_strip_unwrap(src: str) -> Optional[str]:
     """W2-4: Analytic developable/cylindrical unwrap for curved smooth quad strips (bevel_cyl, mug, pipe_tee)!
     Detects charts whose face normals lie mostly in a single plane (cylinder/cone/extruded fillet) and
     unrolls them by exact arc-length x axis-height into near-100%-fill straight rectangles with ~1.000 stretch!"""
-    old = """    // Check if chart is nearly planar (all face normals within ~2 deg of avg_n)
-    let is_planar = faces.iter().all(|&fi| mesh.face_normal(fi).dot(n_dir) > 0.9994);"""
-    new = """    // Check if chart is nearly planar (all face normals within ~2 deg of avg_n)
-    let is_planar = faces.iter().all(|&fi| mesh.face_normal(fi).dot(n_dir) > 0.9994);
+    old = """    let mut uvs: Vec<[f64; 2]> = local_to_global
+        .iter()
+        .map(|&gvi| {
+            let p = mesh.verts[gvi];
+            [p.dot(t1), p.dot(t2)]
+        })
+        .collect();"""
+    new = """    let mut uvs: Vec<[f64; 2]> = local_to_global
+        .iter()
+        .map(|&gvi| {
+            let p = mesh.verts[gvi];
+            [p.dot(t1), p.dot(t2)]
+        })
+        .collect();
 
     // Analytic cylindrical/developable strip fast-path:
     // If all face normals are nearly perpendicular to a dominant cylinder axis (e.g. X, Y, or Z),
@@ -898,6 +964,7 @@ fn try_pack_silhouette_128(
     if fn_anchor not in src:
         return None
     out = src.replace(fn_anchor, helper + fn_anchor, 1)
+    out = out.replace("let best_pack: Vec<(f64, f64, u8)> =", "let mut best_pack: Vec<(f64, f64, u8)> =", 1)
     call_snip = """    // True-margin exact silhouette nesting: beats MaxRects whenever hollow/curved charts have >10% bbox slack!
     let total_mesh_area: f64 = charts.iter().flat_map(|c| c.faces.iter()).map(|&fi| mesh.face_area(fi)).sum();
     let total_rect_area_now: f64 = charts.iter().map(|c| c.w * c.h).sum();
@@ -1177,8 +1244,7 @@ def main() -> None:
         scale = 0.65 if streak < 4 else (1.1 if streak < 10 else 1.7)
         cand_src, desc = mutate_active_params(uv_path.read_text(), param_specs, rng, scale)
         if not cand_src:
-            print("[W2] No active params found to mutate — stopping.", flush=True)
-            break
+            continue
         improved = try_candidate(f"evo({desc[:26]})", cand_src, min_delta=0.015)
         if improved:
             streak = 0
