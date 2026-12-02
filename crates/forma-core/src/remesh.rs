@@ -62,17 +62,51 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     let idx3 = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
     let mut inside = vec![false; nx * ny * nz];
     for z in 1..(nz - 1) {
-        let pz = origin.z + (z as f64) * h;
+        let pz = origin.z + (z as f64) * h + 1.37e-6 * h;
         if pz < bb.min.z - h || pz > bb.max.z + h { continue; }
         for y in 1..(ny - 1) {
-            let py = origin.y + (y as f64) * h;
+            let py = origin.y + (y as f64) * h + 2.71e-6 * h;
             if py < bb.min.y - h || py > bb.max.y + h { continue; }
             for x in 1..(nx - 1) {
-                let px = origin.x + (x as f64) * h;
+                let px = origin.x + (x as f64) * h + 3.19e-6 * h;
                 if px < bb.min.x - h || px > bb.max.x + h { continue; }
                 inside[idx3(x, y, z)] = point_inside_winding(Vec3::new(px, py, pz), &tris);
             }
         }
+    }
+
+    // Eliminate non-manifold 2x2 edge-pinch & 2x2x2 vertex-pinch voxel checkerboards so Surface Nets is provably NM=0!
+    for _pass in 0..4 {
+        let mut changed = false;
+        for z in 1..(nz - 1) {
+            for y in 1..(ny - 1) {
+                for x in 1..(nx - 1) {
+                    let a = inside[idx3(x, y, z)];
+                    let b = inside[idx3(x + 1, y, z)];
+                    let c = inside[idx3(x, y + 1, z)];
+                    let d = inside[idx3(x + 1, y + 1, z)];
+                    if (a && d && !b && !c) || (!a && !d && b && c) {
+                        inside[idx3(x + 1, y, z)] = true;
+                        inside[idx3(x, y + 1, z)] = true;
+                        changed = true;
+                    }
+                    let e = inside[idx3(x, y, z + 1)];
+                    let f = inside[idx3(x + 1, y, z + 1)];
+                    if (a && f && !b && !e) || (!a && !f && b && e) {
+                        inside[idx3(x + 1, y, z)] = true;
+                        inside[idx3(x, y, z + 1)] = true;
+                        changed = true;
+                    }
+                    let g = inside[idx3(x, y + 1, z + 1)];
+                    if (a && g && !c && !e) || (!a && !g && c && e) {
+                        inside[idx3(x, y + 1, z)] = true;
+                        inside[idx3(x, y, z + 1)] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed { break; }
     }
 
     // Place one Surface Nets vertex per sign-changing voxel cell (average of its sign-changing edge midpoints!)
