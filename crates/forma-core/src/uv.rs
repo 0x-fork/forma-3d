@@ -86,7 +86,7 @@ fn segment_charts(mesh: &PolyMesh, angle_deg: f64) -> Vec<Vec<usize>> {
             for &nb in &face_nbrs[fi] {
                 if visited[nb] { continue; }
                 // Local dihedral smoothness + bounded 80-deg drift guarantees unfoldable charts with 0 inversions!
-                if face_n[fi].dot(face_n[nb]) >= cos_thresh && seed_n.dot(face_n[nb]) >= 0.2511 {
+                if face_n[fi].dot(face_n[nb]) >= cos_thresh && seed_n.dot(face_n[nb]) >= 0.5733 {
                     visited[nb] = true;
                     q.push_back(nb);
                 }
@@ -167,7 +167,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
     let t2 = n_dir.cross(t1).normalized();
 
     // Check if chart is nearly planar (all face normals within ~2 deg of avg_n)
-    let is_planar = faces.iter().all(|&fi| mesh.face_normal(fi).dot(n_dir) > 0.9994);
+    let is_planar = faces.iter().all(|&fi| mesh.face_normal(fi).dot(n_dir) > 0.9999);
     let mut uvs: Vec<[f64; 2]> = local_to_global
         .iter()
         .map(|&gvi| {
@@ -673,7 +673,7 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64) -> Option<Vec<(f6
         }
     }
     // Deterministic local 2-opt order swap search for compact chart sets (boosts 5-28 chart meshes!)
-    let perm_trials: usize = 8;
+    let perm_trials: usize = 21;
     if n >= 4 && n <= 28 {
         let mut ord = ord_area.clone();
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n as u64);
@@ -717,10 +717,10 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
     // total OBB area (plus margin overhead), turning hollow rims/L-shapes into compact rectangles!
     let mut charts: Vec<Chart> = Vec::with_capacity(chart_face_lists.len() + 16);
     let mut pending: VecDeque<(Vec<usize>, usize)> = chart_face_lists.into_iter().map(|fl| (fl, 0)).collect();
-    let split_fill_thresh: f64 = 0.58;
-    let split_min_faces: usize = 5;
-    let split_gain_ratio: f64 = 0.90;
-    let split_max_depth: usize = 2;
+    let split_fill_thresh: f64 = 0.8500;
+    let split_min_faces: usize = 4;
+    let split_gain_ratio: f64 = 0.9405;
+    let split_max_depth: usize = 4;
     while let Some((fl, depth)) = pending.pop_front() {
         let ch = solve_chart_lscm(mesh, &fl);
         let ch_bb = (ch.w * ch.h).max(1e-9);
@@ -728,29 +728,34 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
         let fill = area3 / ch_bb;
         if depth < split_max_depth && fl.len() >= split_min_faces && fill < split_fill_thresh {
             let mut best_children: Option<(f64, Vec<Vec<usize>>)> = None;
+            let split_pad_weight: f64 = 0.0050;
             for split_u in [true, false] {
-                let mid = if split_u { ch.w * 0.5 } else { ch.h * 0.5 };
-                let mut a_faces = Vec::new();
-                let mut b_faces = Vec::new();
-                for (lfi, &fi) in ch.faces.iter().enumerate() {
-                    let lv = &ch.face_local_verts[lfi];
-                    let avg = lv.iter().map(|&v| if split_u { ch.uvs[v][0] } else { ch.uvs[v][1] }).sum::<f64>()
-                        / (lv.len().max(1) as f64);
-                    if avg <= mid { a_faces.push(fi); } else { b_faces.push(fi); }
-                }
-                if a_faces.is_empty() || b_faces.is_empty() { continue; }
-                let mut comps = Vec::new();
-                let mut sum_bb = 0.0;
-                for half in [a_faces, b_faces] {
-                    for comp in split_connected_components(&half, &face_nbrs) {
-                        let sub = solve_chart_lscm(mesh, &comp);
-                        sum_bb += (sub.w + 0.02 * ch.w.max(ch.h)) * (sub.h + 0.02 * ch.w.max(ch.h));
-                        comps.push(comp);
+                let span = if split_u { ch.w } else { ch.h };
+                for &frac in &[0.28f64, 0.40, 0.50, 0.60, 0.72] {
+                    let cut = span * frac;
+                    let mut a_faces = Vec::new();
+                    let mut b_faces = Vec::new();
+                    for (lfi, &fi) in ch.faces.iter().enumerate() {
+                        let lv = &ch.face_local_verts[lfi];
+                        let avg = lv.iter().map(|&v| if split_u { ch.uvs[v][0] } else { ch.uvs[v][1] }).sum::<f64>()
+                            / (lv.len().max(1) as f64);
+                        if avg <= cut { a_faces.push(fi); } else { b_faces.push(fi); }
                     }
-                }
-                if sum_bb < ch_bb * split_gain_ratio {
-                    if best_children.as_ref().map_or(true, |(b, _)| sum_bb < *b) {
-                        best_children = Some((sum_bb, comps));
+                    if a_faces.len() < 2 || b_faces.len() < 2 { continue; }
+                    let mut comps = Vec::new();
+                    let mut sum_bb = 0.0;
+                    for half in [a_faces, b_faces] {
+                        for comp in split_connected_components(&half, &face_nbrs) {
+                            let sub = solve_chart_lscm(mesh, &comp);
+                            let p = split_pad_weight * ch.w.max(ch.h);
+                            sum_bb += (sub.w + p) * (sub.h + p);
+                            comps.push(comp);
+                        }
+                    }
+                    if sum_bb < ch_bb * split_gain_ratio {
+                        if best_children.as_ref().map_or(true, |(b, _)| sum_bb < *b) {
+                            best_children = Some((sum_bb, comps));
+                        }
                     }
                 }
             }
