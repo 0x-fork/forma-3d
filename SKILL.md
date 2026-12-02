@@ -10,13 +10,13 @@ Forma is a 1.2 MB pure-Rust rewrite of headless Blender built for AI agents. It 
 ## 1. Choose Your Interface
 
 ### Option A — MCP Server (preferred for iterative modeling)
-Connect `forma-mcp` (native binary) or `npx -y forma-3d-mcp` (zero-install WASM via npm):
+Connect `forma-mcp` (native binary) or `npx -y -p forma-3d forma-3d-mcp` (zero-install WASM via npm):
 ```json
 {
   "mcpServers": {
     "forma": {
       "command": "npx",
-      "args": ["-y", "forma-3d-mcp"]
+      "args": ["-y", "-p", "forma-3d", "forma-3d-mcp"]
     }
   }
 }

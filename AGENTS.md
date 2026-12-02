@@ -19,7 +19,7 @@ Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) â€
   "mcpServers": {
     "forma": {
       "command": "npx",
-      "args": ["-y", "forma-3d-mcp"]
+      "args": ["-y", "-p", "forma-3d", "forma-3d-mcp"]
     }
   }
 }
