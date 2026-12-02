@@ -1,0 +1,30 @@
+name: Release Optional forma-server
+
+on:
+  push:
+    tags:
+      - "server-v*"
+  workflow_dispatch:
+
+jobs:
+  build-server:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build standalone static forma-server
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME=/home -C target-feature=+crt-static" \
+            cargo build --release --target x86_64-unknown-linux-musl -p forma-server
+          strip target/x86_64-unknown-linux-musl/release/forma-server
+          tar -czf forma-server-linux-x86_64-musl.tar.gz -C target/x86_64-unknown-linux-musl/release forma-server
+      - name: Upload Release Asset (on server-v* tags)
+        if: startsWith(github.ref, 'refs/tags/server-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: forma-server-linux-x86_64-musl.tar.gz
