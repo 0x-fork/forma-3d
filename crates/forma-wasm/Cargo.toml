@@ -1,0 +1,13 @@
+[package]
+name = "forma-wasm"
+version = "0.3.0"
+edition = "2021"
+description = "Browser WebAssembly bindings for forma-core + forma-lang (compile with wasm-pack build --target web)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+wasm-bindgen = "0.2"

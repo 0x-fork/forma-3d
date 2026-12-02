@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/forma-core",
+    "crates/forma-lang",
+    "crates/forma-cli",
+    "crates/forma-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

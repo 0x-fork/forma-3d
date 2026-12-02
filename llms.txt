@@ -1,0 +1,67 @@
+# Forma
+
+> Headless, pure-Rust 3D B-rep modeling engine, Unix CLI, and minimal-schema MCP server built for AI agents. Single 1.2 MB static binary, zero GPU required, guaranteed-manifold geometry, ~15 ms cold-start eval + export.
+
+## Repository Map
+
+- [README.md](README.md): Overview, quickstart, CLI/MCP usage, and full 12-model / 10-lab benchmarks
+- [AGENTS.md](AGENTS.md): Step-by-step integration guide for AI agents (MCP, CLI, constrained decoding, feedback loop)
+- [grammar/forma_pipe.gbnf](grammar/forma_pipe.gbnf): Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp, vLLM, XGrammar)
+- [crates/forma-core](crates/forma-core): Pure-Rust double-precision B-rep kernel, BVH booleans, bevel, shell, subsurf, loft, thread, sweep, text3d, spatial queries, pure-Rust PNG/SVG renderer, GLB/STEP/3MF/STL/OBJ exporters
+- [crates/forma-lang](crates/forma-lang): `Forma-Pipe` declarative modeling language evaluator
+- [crates/forma-cli](crates/forma-cli): `forma` CLI (`eval`, `render`, `draw`, `spec`)
+- [crates/forma-mcp](crates/forma-mcp): `forma-mcp` stdio JSON-RPC 2.0 MCP server (4 tools, 789 o200k tokens)
+- [crates/forma-wasm](crates/forma-wasm): WebAssembly browser bindings (`wasm-pack build --target web`)
+- [docs/VERIFICATION_REPORT.md](docs/VERIFICATION_REPORT.md): Independent geometric, slicer, Blender import, fuzz, and MCP verification
+- [docs/EXTENDED_BENCHMARK_REPORT.md](docs/EXTENDED_BENCHMARK_REPORT.md): Full 12-model / 10-lab cross-lab & reasoning-effort scaling study
+
+## Quick Commands
+
+```bash
+# Build release binaries (~1.2 MB each)
+cargo build --release
+
+# Print the concise language spec (~355 tokens) or formal GBNF grammar
+./target/release/forma spec
+./target/release/forma spec --gbnf
+
+# Evaluate a Forma-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend, render 4-view .png, draw .svg blueprint
+./target/release/forma eval --strict --out part.glb --render preview.png --draw blueprint.svg script.forma
+
+# Run stdio MCP server (4 tools: eval, inspect, tx, export)
+./target/release/forma-mcp
+```
+
+## Forma-Pipe Language Reference (Z-up, meters)
+
+- Assignment & chaining: `name = expr | op | op` (multi-line `|` supported, math `+ - * / sqrt sin cos asin acos abs pi`, last assigned part exports).
+- Common placement kwargs on primitives: `at=(x,y,z)` or `at=[(x,y,z),...]`, `z0=Z` (rests bottom at Z), `rot=(rx,ry,rz)`.
+- Primitives:
+  - `box(sx, sy, sz, at=, z0=)`
+  - `cyl(r, h, segs=32, axis=z, at=, z0=)` (`segs=6` places vertices at `k*60deg`)
+  - `cone(r0, r1, h, segs=32, axis=z)`
+  - `pipe(r_out, r_in, h, segs=32, axis=z)`
+  - `sphere(r, segs=32)` | `torus(R, r, segs=32)`
+  - `revolve([(r,z), ...], segs=32)` (around Z, auto-closes to `r=0`)
+  - `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` (XZ elliptical arc)
+  - `tube([(x,y,z), ...], r=0.08, closed=false)`
+  - `extrude2d([(x,y), ...], z0=0, z1=1)`
+  - `loft([(z, [(x,y), ...]), ...], segs=24)`
+  - `thread(r_minor, r_major, pitch, turns, segs=28)`
+  - `sweep([(x,y), ...], [(x,y,z), ...], closed=false)`
+  - `text3d("TEXT", size=0.5, depth=0.1)`
+- Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
+  - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (batch-accelerated when `at=[...]`)
+  - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)`, `pattern_radial(n)`
+  - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
+  - Materials: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)`
+- Spatial Queries (emitted in compact observation output):
+  - `clearance(part_a, part_b)` — exact 3D minimum surface distance & collision check
+  - `section(part, z)` — exact 2D cross-section loop count, area, perimeter, XY bounds
+
+## MCP Tools (`forma-mcp`, 789 o200k tokens total)
+
+1. `eval({ code, strict? })` — Run transactional Forma-Pipe code (auto-rollback on error); returns compact ~100-token diff (`V`, `F`, `WT`, `NM`, `B`, `g` genus, `vol`, `bbox`, `size`, tags, query results).
+2. `inspect({})` — Return current scene summary without mutating state.
+3. `tx({ action: "checkpoint"|"rollback"|"undo"|"reset", tag? })` — Instant O(1) copy-on-write state control.
+4. `export({ path, part?, size? })` — Export to `.glb` (PBR + UVs), `.step`, `.3mf`, `.stl`, `.obj`, or render a 4-view `.png` preview.
