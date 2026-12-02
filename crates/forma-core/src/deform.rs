@@ -97,12 +97,13 @@ pub fn solidify_mesh(
     }
 
     let bb = mesh.aabb();
+    let z_tol = (1e-4 * bb.size().z).max(1e-9);
     let mut keep_faces: Vec<usize> = Vec::with_capacity(mesh.faces.len());
     for (fi, f) in mesh.faces.iter().enumerate() {
         if open_top {
             let n = mesh.face_normal(fi);
             let z_avg = f.verts.iter().map(|&vi| mesh.verts[vi].z).sum::<f64>() / (f.verts.len().max(1) as f64);
-            if n.z > 0.85 && (z_avg - bb.max.z).abs() < 1e-3 {
+            if n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol {
                 continue;
             }
         }
@@ -198,6 +199,18 @@ pub fn solidify_mesh(
         let ifi = out.add_face(iv, op_id, Some("cavity"));
         out.faces[ifi].mat_id = f.mat_id;
 
+        // Guard against excessive thickness folding/inverting outer or inner offset faces
+        let orig_n = mesh.face_normal(fi);
+        if orig_n.len_sq() > 1e-12 {
+            let out_n = out.face_normal(ofi);
+            let in_n = out.face_normal(ifi);
+            if out_n.dot(orig_n) <= 1e-4 || (-in_n).dot(orig_n) <= 1e-4 {
+                return Err(format!(
+                    "solidify thickness ({thickness}) inverts offset faces / self-intersects; reduce thickness"
+                ));
+            }
+        }
+
         for ci in 0..k {
             let a = f.verts[ci];
             let b = f.verts[(ci + 1) % k];
@@ -218,6 +231,11 @@ pub fn solidify_mesh(
     }
 
     out.ensure_outward_winding();
+    if out.faces.len() <= 8_000 && crate::boolean::has_self_intersections(&out) {
+        return Err(format!(
+            "solidify thickness ({thickness}) produces a self-intersecting shell; reduce thickness"
+        ));
+    }
     Ok(out)
 }
 

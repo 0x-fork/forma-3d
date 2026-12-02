@@ -1,7 +1,7 @@
 {
   "name": "forma-3d",
   "version": "0.4.0",
-  "description": "A 1.2 MB pure-Rust rewrite of headless Blender built for AI agents — 3D B-rep modeling engine, CLI, WASM library, and MCP server.",
+  "description": "A 1.2 MB pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, WASM library, and MCP server.",
   "license": "MIT",
   "author": "wrong-nebula",
   "type": "module",
@@ -31,7 +31,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm",
+    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm",
     "test": "node tests/npm_smoke.mjs"
   },
   "keywords": [

@@ -1,6 +1,6 @@
 # Forma
 
-> A 1.2 MB pure-Rust rewrite of headless Blender built for AI agents — 3D B-rep modeling engine, Unix CLI, and minimal-schema MCP server. Single static binary, zero GPU required, guaranteed-manifold geometry, ~16.9 ms cold-start eval + export.
+> A 1.2 MB pure-Rust headless 3D polyhedral modeling engine built for AI agents — Unix CLI, WASM library, and minimal-schema MCP server. Single static binary, zero GPU required, strict watertight solid verification, ~16.9 ms cold-start eval + export.
 
 ## Repository Map
 
@@ -8,7 +8,7 @@
 - [README.md](README.md): Overview, quickstart, npm/CLI/MCP usage, and full 12-model / 10-lab benchmarks
 - [AGENTS.md](AGENTS.md): Step-by-step integration guide for AI agents (MCP, CLI, constrained decoding, feedback loop)
 - [grammar/forma_pipe.gbnf](grammar/forma_pipe.gbnf): Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp, vLLM, XGrammar)
-- [crates/forma-core](crates/forma-core): Pure-Rust double-precision B-rep kernel, BVH booleans, bevel, shell, subsurf, loft, thread, sweep, text3d, spatial queries, pure-Rust PNG/SVG renderer, GLB/STEP/3MF/STL/OBJ exporters
+- [crates/forma-core](crates/forma-core): Pure-Rust double-precision polyhedral mesh kernel, BVH booleans, bevel, shell, subsurf, loft, thread, sweep, text3d, spatial queries, pure-Rust PNG/SVG renderer, GLB/faceted STEP/3MF/STL/OBJ exporters
 - [crates/forma-lang](crates/forma-lang): `Forma-Pipe` declarative modeling language evaluator
 - [crates/forma-cli](crates/forma-cli): `forma` CLI (`eval`, `render`, `draw`, `spec`)
 - [crates/forma-mcp](crates/forma-mcp): `forma-mcp` stdio JSON-RPC 2.0 MCP server (4 tools, 789 o200k tokens)
@@ -48,13 +48,13 @@ cargo build --release
   - `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` (XZ elliptical arc)
   - `tube([(x,y,z), ...], r=0.08, closed=false)`
   - `extrude2d([(x,y), ...], z0=0, z1=1)`
-  - `loft([(z, [(x,y), ...]), ...], segs=24)`
-  - `thread(r_minor, r_major, pitch, turns, segs=28)`
+  - `loft([(z, [(x,y), ...]), ...], segs=24)` (`segs` 8..128)
+  - `thread(r_minor, r_major, pitch, turns, segs=28)` (`segs` 12..96)
   - `sweep([(x,y), ...], [(x,y,z), ...], closed=false)`
   - `text3d("TEXT", size=0.5, depth=0.1)`
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
   - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (batch-accelerated when `at=[...]`)
-  - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)`, `pattern_radial(n)`
+  - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`
   - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
   - Materials: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)`
 - Spatial Queries (emitted in compact observation output):

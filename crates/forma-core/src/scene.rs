@@ -60,6 +60,7 @@ pub struct Scene {
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
+    pub eval_warnings: Vec<String>,
 }
 
 impl Default for Scene {
@@ -82,6 +83,7 @@ impl Scene {
             max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
+            eval_warnings: Vec::new(),
         }
     }
 
@@ -124,6 +126,14 @@ impl Scene {
 
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.query_notes)
+    }
+
+    pub fn push_warning(&mut self, warn: impl Into<String>) {
+        self.eval_warnings.push(warn.into());
+    }
+
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.eval_warnings)
     }
 
     pub fn clearance(&self, a: &str, b: &str) -> Result<crate::spatial::ClearanceReport, SceneError> {
@@ -526,7 +536,7 @@ impl Scene {
     /// Build a compact (~80-150 token) spatial & topological observation of the scene.
     pub fn observe(&self, elapsed_ms: f64, prev: Option<&BTreeMap<String, MeshInvariants>>) -> Observation {
         let mut invs = BTreeMap::new();
-        let mut warnings = Vec::new();
+        let mut warnings = self.eval_warnings.clone();
         let mut lines = Vec::new();
         lines.push(format!("OK [{elapsed_ms:.2}ms] parts={}", self.parts.len()));
 

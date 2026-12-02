@@ -202,12 +202,14 @@ fn try_bevel_vertical_prism(
     let bb = mesh.aabb();
     let z0 = bb.min.z;
     let z1 = bb.max.z;
-    if z1 - z0 < 1e-6 {
+    let h = z1 - z0;
+    if h < 1e-9 {
         return None;
     }
+    let z_tol = (1e-4 * h).max(1e-9);
     // Find top face polygon
     let top_faces: Vec<usize> = (0..mesh.faces.len())
-        .filter(|&fi| mesh.face_normal(fi).z > 0.99 && (mesh.face_centroid(fi).z - z1).abs() < 1e-3)
+        .filter(|&fi| mesh.face_normal(fi).z > 0.99 && (mesh.face_centroid(fi).z - z1).abs() < z_tol)
         .collect();
     if top_faces.len() != 1 {
         return None;
@@ -280,7 +282,7 @@ fn try_bevel_vertical_prism(
 
 /// Extract ordered horizontal rings `(poly_xy, z)` from bottom face to top face on a Z-prism
 /// (including prisms that already have a top or bottom bevel!). Returns `None` if mesh is not a layered Z-prism.
-fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize) -> Option<Vec<(Vec<(f64, f64)>, f64)>> {
+fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f64) -> Option<Vec<(Vec<(f64, f64)>, f64)>> {
     let bot_raw = &mesh.faces[bot_fi].verts;
     let top_raw = &mesh.faces[top_fi].verts;
     let n = bot_raw.len();
@@ -301,7 +303,7 @@ fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize) -> Optio
         let mut pts = Vec::with_capacity(ring.len());
         for &vi in ring {
             let p = mesh.verts[vi];
-            if (p.z - z).abs() > 1e-3 {
+            if (p.z - z).abs() > z_tol {
                 return None;
             }
             pts.push((p.x, p.y));
@@ -407,6 +409,118 @@ fn inset_ccw_poly(poly: &[(f64, f64)], inset_d: f64) -> Vec<(f64, f64)> {
     out
 }
 
+/// Compute a conservative upper bound on inward 2D polygon inset distance so opposite edges
+/// cannot cross and no edge can invert during `try_bevel_z_rims`.
+fn max_safe_poly_inset(poly: &[(f64, f64)]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    // Precompute miter directions matching `inset_ccw_poly`
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for &(x, y) in poly {
+        cx += x;
+        cy += y;
+    }
+    cx /= n as f64;
+    cy /= n as f64;
+
+    let mut miters = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = poly[(i + n - 1) % n];
+        let curr = poly[i];
+        let next = poly[(i + 1) % n];
+        let e1 = (curr.0 - prev.0, curr.1 - prev.1);
+        let e2 = (next.0 - curr.0, next.1 - curr.1);
+        let l1 = e1.0.hypot(e1.1).max(1e-9);
+        let l2 = e2.0.hypot(e2.1).max(1e-9);
+        let n1 = (-e1.1 / l1, e1.0 / l1);
+        let n2 = (-e2.1 / l2, e2.0 / l2);
+        let denom = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
+        if denom > 0.1 {
+            miters.push(((n1.0 + n2.0) / denom, (n1.1 + n2.1) / denom));
+        } else {
+            let dx = cx - curr.0;
+            let dy = cy - curr.1;
+            let dl = dx.hypot(dy).max(1e-9);
+            miters.push((dx / dl, dy / dl));
+        }
+    }
+
+    let mut max_d = f64::INFINITY;
+    // 1. Edge-collapse bound: keep every edge >= 10% of its original length
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let ex = poly[j].0 - poly[i].0;
+        let ey = poly[j].1 - poly[i].1;
+        let elen = ex.hypot(ey);
+        if elen < 1e-12 {
+            continue;
+        }
+        let tx = ex / elen;
+        let ty = ey / elen;
+        let shrink_rate = (miters[i].0 * tx + miters[i].1 * ty) - (miters[j].0 * tx + miters[j].1 * ty);
+        if shrink_rate > 1e-9 {
+            max_d = max_d.min(0.9 * elen / shrink_rate);
+        }
+    }
+
+    // 2. Opposite-edge clearance bound: prevent vertex/edge collisions across thin walls & rods
+    let point_seg_dist = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let l2 = dx * dx + dy * dy;
+        if l2 < 1e-18 {
+            return (p.0 - a.0).hypot(p.1 - a.1);
+        }
+        let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0);
+        let qx = a.0 + dx * t;
+        let qy = a.1 + dy * t;
+        (p.0 - qx).hypot(p.1 - qy)
+    };
+    if n <= 128 {
+        for i in 0..n {
+            let p = poly[i];
+            let mi = miters[i];
+            let prev_edge = (i + n - 1) % n;
+            for e in 0..n {
+                if e == i || e == prev_edge {
+                    continue;
+                }
+                let a = poly[e];
+                let b = poly[(e + 1) % n];
+                let ex = b.0 - a.0;
+                let ey = b.1 - a.1;
+                let el = ex.hypot(ey);
+                if el < 1e-12 {
+                    continue;
+                }
+                // Only check opposing walls (whose inward normal faces opposite to vertex miter)
+                let ne = (-ey / el, ex / el);
+                if mi.0 * ne.0 + mi.1 * ne.1 >= -0.1 {
+                    continue;
+                }
+                let dist = point_seg_dist(p, a, b);
+                // Two opposite walls approach each other at speed ~2*d, so clamp at 0.45 * clearance
+                max_d = max_d.min(0.45 * dist);
+            }
+        }
+    } else {
+        // O(n) fallback for very dense polygons: distance from centroid to each edge
+        for e in 0..n {
+            let dist = point_seg_dist((cx, cy), poly[e], poly[(e + 1) % n]);
+            max_d = max_d.min(0.9 * dist);
+        }
+    }
+
+    if max_d.is_finite() {
+        max_d.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Exact top and/or bottom perimeter bevel on a Z-prism (box, hex prism, cylinder, etc.).
 /// Preserves any existing bevel on the opposite rim so chained `bevel(top_rim) | bevel(bottom_rim)`
 /// produces exact, non-shrinking geometry identical to `bevel(outer_rim)`.
@@ -422,44 +536,48 @@ fn try_bevel_z_rims(
     let z0 = bb.min.z;
     let z1 = bb.max.z;
     let h = z1 - z0;
-    if h < 1e-6 {
+    if h < 1e-9 {
         return None;
     }
+    let z_tol = (1e-4 * h).max(1e-9);
+    let xy_tol = (1e-5 * bb.size().x.max(bb.size().y)).max(1e-9);
     let top_faces: Vec<usize> = (0..mesh.faces.len())
-        .filter(|&fi| mesh.face_normal(fi).z > 0.99 && (mesh.face_centroid(fi).z - z1).abs() < 1e-3)
+        .filter(|&fi| mesh.face_normal(fi).z > 0.99 && (mesh.face_centroid(fi).z - z1).abs() < z_tol)
         .collect();
     let bot_faces: Vec<usize> = (0..mesh.faces.len())
-        .filter(|&fi| mesh.face_normal(fi).z < -0.99 && (mesh.face_centroid(fi).z - z0).abs() < 1e-3)
+        .filter(|&fi| mesh.face_normal(fi).z < -0.99 && (mesh.face_centroid(fi).z - z0).abs() < z_tol)
         .collect();
     if top_faces.len() != 1 || bot_faces.len() != 1 {
         return None;
     }
 
-    let existing = extract_z_prism_rings(mesh, bot_faces[0], top_faces[0])?;
+    let existing = extract_z_prism_rings(mesh, bot_faces[0], top_faces[0], z_tol)?;
     let n = existing[0].0.len();
     let k = existing.len();
 
     // Helper: check if two consecutive rings have identical XY (i.e. a vertical side wall)
     let is_same_xy = |a: &[(f64, f64)], b: &[(f64, f64)]| -> bool {
-        a.iter().zip(b.iter()).all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < 1e-4)
+        a.iter().zip(b.iter()).all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < xy_tol)
     };
 
     // Build final ring stack `(poly_xy, z, tag_from_prev)` preserving untouched ends!
     let mut final_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
 
-    // Determine vertical span available at bottom & top
+    // Determine vertical span available at bottom & top, AND clamp against 2D cap XY inradius!
     let bot_avail = existing[1].1 - existing[0].1;
     let top_avail = existing[k - 1].1 - existing[k - 2].1;
     let bot_is_vert = is_same_xy(&existing[0].0, &existing[1].0);
     let top_is_vert = is_same_xy(&existing[k - 2].0, &existing[k - 1].0);
+    let bot_xy_max = max_safe_poly_inset(&existing[0].0);
+    let top_xy_max = max_safe_poly_inset(&existing[k - 1].0);
 
     // If k == 2 and both ends requested, share available height symmetrically
     let (w_bot, w_top) = if k == 2 && do_top && do_bot {
-        let w = width.min(h * 0.45);
+        let w = width.min(h * 0.45).min(bot_xy_max).min(top_xy_max);
         (w, w)
     } else {
-        let wb = width.min(bot_avail * 0.9);
-        let wt = width.min(top_avail * 0.9);
+        let wb = width.min(bot_avail * 0.9).min(bot_xy_max);
+        let wt = width.min(top_avail * 0.9).min(top_xy_max);
         (wb, wt)
     };
 
@@ -901,30 +1019,36 @@ pub fn shell_solid(
     open_top: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if thickness <= 1e-6 {
+    if !thickness.is_finite() || thickness <= 1e-9 {
         return Err("shell thickness must be positive".into());
     }
     let bb = mesh.aabb();
     let sz = bb.size();
     let c = bb.center();
-    let sx = (sz.x - 2.0 * thickness).max(1e-4) / sz.x.max(1e-6);
-    let sy = (sz.y - 2.0 * thickness).max(1e-4) / sz.y.max(1e-6);
+    let sx = (sz.x - 2.0 * thickness) / sz.x.max(1e-9);
+    let sy = (sz.y - 2.0 * thickness) / sz.y.max(1e-9);
     if sx <= 0.01 || sy <= 0.01 {
         return Err("shell thickness exceeds part dimensions".into());
     }
     let mut inner = mesh.clone();
     if open_top {
+        if thickness >= sz.z * 0.99 {
+            return Err("shell thickness exceeds part height".into());
+        }
         // Keep floor thickness = `thickness` at bottom, extend cavity above top to cut open cleanly
         let z_floor = bb.min.z + thickness;
-        let z_top_ext = bb.max.z + thickness.max(0.1);
+        let z_top_ext = bb.max.z + thickness.max(0.05 * sz.z.max(1e-6));
         for v in &mut inner.verts {
             v.x = c.x + (v.x - c.x) * sx;
             v.y = c.y + (v.y - c.y) * sy;
-            let tz = ((v.z - bb.min.z) / sz.z.max(1e-6)).clamp(0.0, 1.0);
+            let tz = ((v.z - bb.min.z) / sz.z.max(1e-9)).clamp(0.0, 1.0);
             v.z = z_floor + tz * (z_top_ext - z_floor);
         }
     } else {
-        let sz_s = (sz.z - 2.0 * thickness).max(1e-4) / sz.z.max(1e-6);
+        let sz_s = (sz.z - 2.0 * thickness) / sz.z.max(1e-9);
+        if sz_s <= 0.01 {
+            return Err("shell thickness exceeds part height".into());
+        }
         for v in &mut inner.verts {
             v.x = c.x + (v.x - c.x) * sx;
             v.y = c.y + (v.y - c.y) * sy;

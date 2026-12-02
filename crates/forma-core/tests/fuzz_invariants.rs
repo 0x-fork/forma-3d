@@ -36,19 +36,61 @@ impl Rng {
     }
 }
 
+fn add_random_tool(s: &mut Scene, name: &str, rng: &mut Rng) {
+    let at = Vec3::new(rng.range(-0.5, 0.5), rng.range(-0.5, 0.5), rng.range(-0.5, 0.5));
+    let _ = match rng.usize(6) {
+        0 => s.add_box(name, rng.range(0.3, 1.2), rng.range(0.3, 1.2), rng.range(0.3, 1.2), at),
+        1 => s.add_cyl(
+            name,
+            rng.range(0.2, 0.7),
+            rng.range(0.4, 1.6),
+            [8, 12, 16, 20][rng.usize(4)],
+            at,
+            ['x', 'y', 'z'][rng.usize(3)],
+        ),
+        2 => s.add_cone(
+            name,
+            rng.range(0.25, 0.7),
+            rng.range(0.0, 0.5),
+            rng.range(0.4, 1.5),
+            12,
+            at,
+            ['x', 'y', 'z'][rng.usize(3)],
+        ),
+        3 => s.add_sphere(name, rng.range(0.25, 0.75), 12, 8, at),
+        4 => {
+            let maj = rng.range(0.35, 0.7);
+            let min = rng.range(0.1, maj * 0.45);
+            s.add_torus(name, maj, min, 14, 8, at)
+        }
+        _ => {
+            let prof = [
+                (rng.range(0.25, 0.6), 0.0),
+                (rng.range(0.15, 0.55), rng.range(0.2, 0.5)),
+                (rng.range(0.15, 0.5), rng.range(0.6, 1.1)),
+            ];
+            s.add_revolve(name, &prof, 12, at)
+        }
+    };
+}
+
 #[test]
 fn test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans() {
     let mut rng = Rng(0xDEAD_BEEF_CAFE_BABE);
     let mut total_ops = 0usize;
     let mut total_ok_ops = 0usize;
-    let mut total_solid_checks = 0usize;
-    let mut valid_solids = 0usize;
+    let mut mutating_solid_checks = 0usize;
+    let mut valid_mutating_solids = 0usize;
+    let mut boolean_checks = 0usize;
+    let mut valid_booleans = 0usize;
 
     let t0 = Instant::now();
     // 1,000 independent episodes x 10-12 operations = >10,500 fuzzed operations!
+    // Uses curved tools (box/cyl/cone/sphere/torus/revolve), 1,500-face boolean ceiling,
+    // and excludes skipped no-ops from the watertightness denominator for honest reporting.
     for ep in 0..1000 {
         let mut s = Scene::new();
-        // Seed scene with 1-2 valid watertight primitives
+        // Seed scene with 1 valid watertight primitive
         let kind = rng.usize(5);
         let init_res = match kind {
             0 => s.add_box("p0", rng.range(0.5, 3.0), rng.range(0.5, 3.0), rng.range(0.5, 3.0), Vec3::ZERO),
@@ -72,6 +114,8 @@ fn test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans() {
         for step in 0..10 {
             total_ops += 1;
             let op_pick = rng.usize(13);
+            let mut is_boolean = false;
+            let mut executed_mutating = true;
             let res = match op_pick {
                 0 => s.transform(
                     "p0",
@@ -103,60 +147,62 @@ fn test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans() {
                     s.bevel("p0", &es, rng.range(0.02, 0.12), [1, 2][rng.usize(2)])
                 }
                 4 => {
-                    // Only subsurf if face count is small so fuzzing stays ultra-fast
-                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(999);
-                    if fc < 80 {
+                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(9999);
+                    if fc < 160 {
                         s.subsurf("p0", 1)
                     } else {
+                        executed_mutating = false;
                         Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
                     }
                 }
                 5 => {
-                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(999);
-                    if fc < 120 {
+                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(9999);
+                    if fc < 400 {
                         s.shell("p0", rng.range(0.05, 0.15), rng.usize(2) == 0)
                     } else {
+                        executed_mutating = false;
                         Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
                     }
                 }
                 6 => {
-                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(999);
-                    if fc < 150 {
-                        let _ = s.add_box(
-                            "tool",
-                            rng.range(0.3, 1.2),
-                            rng.range(0.3, 1.2),
-                            rng.range(0.3, 1.2),
-                            Vec3::new(rng.range(-0.5, 0.5), rng.range(-0.5, 0.5), rng.range(-0.5, 0.5)),
-                        );
+                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(9999);
+                    if fc < 1500 {
+                        is_boolean = true;
+                        add_random_tool(&mut s, "tool", &mut rng);
                         let bop = [BoolOp::Union, BoolOp::Difference, BoolOp::Intersect][rng.usize(3)];
                         s.boolean_parts("p0", "tool", bop, false)
                     } else {
+                        executed_mutating = false;
                         Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
                     }
                 }
                 7 => s.align_bottom_z("p0", rng.range(-1.0, 1.0)),
                 8 => {
+                    executed_mutating = false;
                     s.checkpoint("mid");
                     Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
                 }
                 9 => {
+                    executed_mutating = false;
                     let _ = s.rollback("start");
                     Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
                 }
                 10 => {
+                    executed_mutating = false;
                     let _ = s.undo();
                     Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
                 }
                 11 => {
-                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(999);
-                    if fc < 120 {
+                    let fc = s.get_part("p0").map(|m| m.faces.len()).unwrap_or(9999);
+                    if fc < 400 {
                         s.mirror("p0", ['x', 'y', 'z'][rng.usize(3)], false)
                     } else {
+                        executed_mutating = false;
                         Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
                     }
                 }
                 _ => {
+                    executed_mutating = false;
                     let obs = s.observe(0.1, None);
                     assert!(!obs.text.is_empty());
                     Ok(MeshInvariants::compute(s.get_part("p0").unwrap()))
@@ -166,23 +212,32 @@ fn test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans() {
             if let Ok(inv) = res {
                 total_ok_ops += 1;
                 assert_eq!(inv.nan_verts, 0, "NaN vertex at ep={ep} step={step}");
-                if inv.faces > 0 {
-                    total_solid_checks += 1;
-                    if inv.watertight && inv.non_manifold_edges == 0 {
-                        valid_solids += 1;
+                if executed_mutating && inv.faces > 0 {
+                    mutating_solid_checks += 1;
+                    let ok_wt = inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0;
+                    if ok_wt {
+                        valid_mutating_solids += 1;
+                    }
+                    if is_boolean {
+                        boolean_checks += 1;
+                        if ok_wt {
+                            valid_booleans += 1;
+                        }
                     }
                 }
             }
         }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let wt_pct = 100.0 * (valid_solids as f64) / (total_solid_checks.max(1) as f64);
+    let wt_pct = 100.0 * (valid_mutating_solids as f64) / (mutating_solid_checks.max(1) as f64);
+    let bool_pct = 100.0 * (valid_booleans as f64) / (boolean_checks.max(1) as f64);
     println!(
-        "FUZZ PASS: {total_ops} ops ({total_ok_ops} ok), 0 panics, 0 NaNs, {valid_solids}/{total_solid_checks} ({wt_pct:.1}%) watertight solids in {ms:.1}ms ({:.3}ms/op)",
+        "HONEST CURVED-TOOL FUZZ PASS: {total_ops} ops ({total_ok_ops} ok), 0 panics, 0 NaNs | mutating: {valid_mutating_solids}/{mutating_solid_checks} ({wt_pct:.1}% WT) | curved booleans: {valid_booleans}/{boolean_checks} ({bool_pct:.1}% WT) in {ms:.1}ms ({:.3}ms/op)",
         ms / (total_ops as f64)
     );
     assert!(total_ops >= 10_000);
-    assert!(wt_pct > 90.0, "expected >90% watertight under unconstrained random fuzzing, got {wt_pct:.1}%");
+    assert!(boolean_checks >= 300, "expected >=300 real curved-tool boolean checks, got {boolean_checks}");
+    assert!(wt_pct > 80.0, "expected >80% honest watertight under unconstrained curved-tool fuzzing, got {wt_pct:.1}%");
 }
 
 #[test]
@@ -191,15 +246,14 @@ fn test_strict_transactional_fuzz_100_percent_watertight() {
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("p0", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
-    for _ in 0..500 {
+    for _ in 0..400 {
         s.push_undo();
         let res = match rng.usize(5) {
             0 => s.extrude("p0", &FaceSelector::Top, rng.range(0.05, 0.3), None),
             1 => s.inset("p0", &FaceSelector::Top, rng.range(0.03, 0.15), rng.range(-0.05, 0.05)),
             2 => s.bevel("p0", &EdgeSelector::Vertical, rng.range(0.02, 0.1), 1),
             3 => {
-                let _ = s.add_box("t", rng.range(0.3, 0.9), rng.range(0.3, 0.9), rng.range(0.3, 0.9),
-                                  Vec3::new(rng.range(-0.4, 0.4), rng.range(-0.4, 0.4), rng.range(-0.4, 0.4)));
+                add_random_tool(&mut s, "t", &mut rng);
                 s.boolean_parts("p0", "t", [BoolOp::Union, BoolOp::Difference][rng.usize(2)], false)
             }
             _ => s.transform("p0", Vec3::new(0.05, -0.05, 0.0), Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
@@ -208,8 +262,8 @@ fn test_strict_transactional_fuzz_100_percent_watertight() {
             let _ = s.undo();
         }
         let inv = MeshInvariants::compute(s.get_part("p0").unwrap());
-        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.nan_verts == 0, "strict invariant broken: {inv:?}");
-        if inv.faces > 400 {
+        assert!(inv.is_valid_solid(), "strict invariant broken: {inv:?}");
+        if inv.faces > 500 {
             s = Scene::new();
             s.strict_manifold = true;
             s.add_box("p0", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();

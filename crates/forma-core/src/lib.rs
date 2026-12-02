@@ -1,13 +1,13 @@
-//! forma-core: Headless, transactional, agent-native 3D B-rep modeling kernel.
+//! forma-core: Headless, transactional, agent-native 3D polyhedral modeling kernel.
 //!
 //! Designed around:
-//! - Polyhedral B-rep with double-precision coordinates and persistent topological lineage/tags
+//! - Double-precision polyhedral meshes with persistent topological lineage/tags
 //! - Semantic & geometric selectors (zero reliance on fragile integer indices)
-//! - Guaranteed-manifold CSG booleans with coplanar tie-breaking & T-junction elimination
-//! - Exact Catmull-Clark subdivision, polyhedral bevel, extrude, inset, revolve, sweep, shell
+//! - Tolerance-guided BVH-localized CSG booleans with coplanar tie-breaking, repair, and perturbation retry
+//! - Catmull-Clark subdivision, polyhedral bevel, extrude, inset, revolve, sweep, shell, solidify, deformers
 //! - Copy-on-write (Arc) transactional snapshots/rollback and automatic topological invariants
 //! - Compact (~100-token) spatial/topological observation & delta channel
-//! - Native binary GLB (glTF 2.0), OBJ, and binary STL export
+//! - Native binary GLB (glTF 2.0 Y-up), faceted STEP AP214, 3MF, OBJ, and binary STL export
 
 pub mod boolean;
 pub mod curves;

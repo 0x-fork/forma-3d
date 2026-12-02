@@ -44,6 +44,7 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
         map
     };
     scene.take_notes();
+    scene.take_warnings();
     scene.push_undo();
     let res = match dialect {
         Dialect::Pipe => pipeline::eval_pipe(scene, src),
@@ -133,3 +134,39 @@ EBNF:
         | 'subdiv' ID n | 'mov'|'rot'|'scl' ID a b c | 'z0' ID z | 'mir' ID x|y|z
   tx   := 'ckpt' ID | 'rb' ID | 'undo'
 Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. `rev` auto-closes to r=0. `arc` is XZ ellipse (deg)."#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_issue_2_unknown_kwargs_and_clamp_warnings() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        // Unknown kwarg rejected
+        let err = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1, foo=3)").unwrap_err();
+        assert!(err.contains("unknown keyword argument 'foo'"), "err={err}");
+
+        // Typo triggers "did you mean" suggestion
+        let err2 = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1, widht=2)").unwrap_err();
+        assert!(err2.contains("did you mean 'width'"), "err2={err2}");
+
+        let err3 = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1) | bevel(vertical, 0.1, wdth=0.2)").unwrap_err();
+        assert!(err3.contains("did you mean 'width'"), "err3={err3}");
+
+        // Clamped segs emits WARN without failing valid geometry
+        let obs = eval_script(
+            &mut s,
+            Dialect::Pipe,
+            "p = loft([(0, [(-1,-1),(1,-1),(1,1),(-1,1)]), (2, [(-0.5,-0.5),(0.5,-0.5),(0.5,0.5),(-0.5,0.5)])], segs=200)",
+        )
+        .unwrap();
+        assert!(obs.ok);
+        assert!(
+            obs.warnings.iter().any(|w| w.contains("loft: segs=200 clamped to 128")),
+            "expected clamp warning, got {:?}",
+            obs.warnings
+        );
+        assert!(obs.text.contains("WARN:"));
+    }
+}

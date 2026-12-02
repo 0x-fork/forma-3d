@@ -231,6 +231,116 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     }
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut curr = vec![0usize; bb.len() + 1];
+    for (i, &ca) in ab.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bb.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bb.len()]
+}
+
+fn check_allowed_kwargs(kw: &HashMap<String, Val>, allowed: &[&str], ctx: &str) -> Result<(), String> {
+    if kw.is_empty() {
+        return Ok(());
+    }
+    let mut unknown: Vec<&str> = kw
+        .keys()
+        .map(|k| k.as_str())
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    let first = unknown[0];
+    let suggestion = allowed
+        .iter()
+        .map(|&cand| (edit_distance(first, cand), cand))
+        .filter(|&(d, _)| d <= 2)
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, cand)| format!(" — did you mean '{cand}'?"))
+        .unwrap_or_default();
+    if allowed.is_empty() {
+        Err(format!("{ctx}: unknown keyword argument '{first}' (accepts positional arguments only)"))
+    } else {
+        Err(format!(
+            "{ctx}: unknown keyword argument '{first}'{suggestion} (valid: {})",
+            allowed.join(", ")
+        ))
+    }
+}
+
+fn warn_if_clamped(scene: &mut Scene, op: &str, param: &str, requested: usize, lo: usize, hi: usize) {
+    if requested < lo || requested > hi {
+        let clamped = requested.clamp(lo, hi);
+        scene.push_warning(format!(
+            "{op}: {param}={requested} clamped to {clamped} (supported range {lo}..={hi})"
+        ));
+    }
+}
+
+fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "sqrt" | "sin" | "cos" | "asin" | "acos" | "abs" | "deg" | "rad" => &["x"],
+        "bezier" => &["points", "pts", "segs", "segments"],
+        "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
+        "clearance" => &["a", "b"],
+        "section" => &["part", "z"],
+        "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
+        "undo" => &[],
+        "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
+        "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
+        "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
+        "sphere" => &["r", "radius", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "torus" => &["R", "major", "r", "minor", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
+        "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
+        "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
+        "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
+        "loft" => &["sections", "profiles", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "thread" | "helix" => &["r_minor", "r_min", "r_in", "r", "r_major", "r_maj", "r_out", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
+        "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
+        "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        _ => return None,
+    })
+}
+
+fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
+    Some(match op_name {
+        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
+        "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
+        "shell" => &["t", "thickness", "wall", "open_top"],
+        "extrude" => &["faces", "dist", "d"],
+        "inset" => &["faces", "amt", "amount", "depth"],
+        "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
+        "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "color" | "flat" => &[],
+        "align" => &["axis", "mode", "val", "to"],
+        "on" | "place_on" => &["base", "gap"],
+        "mat" | "material" => &["name", "color", "metallic", "m", "roughness", "r", "faces", "tag"],
+        "mirror" => &["axis", "union"],
+        "pattern_linear" | "array" => &["count", "n", "step", "union"],
+        "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
+        "decimate" | "lod" => &["ratio", "faces", "target_faces"],
+        "smooth" => &["angle", "weighted"],
+        "solidify" => &["t", "thickness", "offset", "open_top"],
+        "deform" => &["mode", "axis", "path", "corners", "angle", "factor", "subdivs"],
+        "unwrap" | "uv" => &["angle", "margin"],
+        "remesh" => &["voxel_size", "size"],
+        "bisect" => &["normal", "offset", "clear_inner"],
+        _ => return None,
+    })
+}
+
 struct Parser<'a> {
     toks: Vec<(Tok, usize)>,
     pos: usize,
@@ -509,6 +619,9 @@ impl<'a> Parser<'a> {
         line: usize,
     ) -> Result<Val, String> {
         let ctx = format!("line {line}: {name}()");
+        if let Some(allowed) = allowed_call_kwargs(name) {
+            check_allowed_kwargs(&kw, allowed, &ctx)?;
+        }
         let get_num_any = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
             for &k in keys {
                 if let Some(v) = kw.get(k) {
@@ -541,6 +654,7 @@ impl<'a> Parser<'a> {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
                 let segs = get_num_any(1, &["segs", "segments"], Some(24.0))? as usize;
+                warn_if_clamped(self.scene, "bezier", "segs", segs, 4, 128);
                 let pts = forma_core::curves::eval_bezier_3d(&ctrl, segs).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
             }
@@ -549,6 +663,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
                 let degree = get_num_any(1, &["degree", "deg"], Some(3.0))? as usize;
                 let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
+                warn_if_clamped(self.scene, "nurbs", "segs", segs, 4, 128);
                 let weights: Option<Vec<f64>> = kw.get("weights").map(|v| match v {
                     Val::List(items) => items.iter().map(|it| it.as_num(&ctx)).collect::<Result<Vec<_>, _>>(),
                     _ => Err(format!("{ctx}: weights must be list of numbers")),
@@ -572,12 +687,12 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Num(rep.area));
             }
             "checkpoint" => {
-                let tag = pos.first().or_else(|| kw.get("name")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;
+                let tag = pos.first().or_else(|| kw.get("name")).or_else(|| kw.get("tag")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;
                 self.scene.checkpoint(tag);
                 return Ok(Val::Bool(true));
             }
             "rollback" => {
-                let tag = pos.first().or_else(|| kw.get("name")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;
+                let tag = pos.first().or_else(|| kw.get("name")).or_else(|| kw.get("tag")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;
                 self.scene.rollback(tag).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
@@ -625,6 +740,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: cyl requires positive radius and height (r={r}, h={h})"));
                 }
                 let segs = get_num_any(2, &["segs", "segments", "sides"], Some(32.0))? as usize;
+                warn_if_clamped(self.scene, "cyl", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cylinder(r, h, segs, op_id);
                 let axis = kw
                     .get("axis")
@@ -646,6 +762,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: cone requires positive height and at least one positive radius (r0={r0}, r1={r1}, h={h})"));
                 }
                 let segs = get_num_any(3, &["segs", "segments"], Some(32.0))? as usize;
+                warn_if_clamped(self.scene, "cone", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cone(r0, r1, h, segs, op_id);
                 if let Some(ax) = kw.get("axis").and_then(|v| v.as_str(&ctx).ok()) {
                     match ax.to_lowercase().as_str() {
@@ -662,6 +779,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: sphere requires positive radius (r={r})"));
                 }
                 let segs = get_num_any(1, &["segs", "segments"], Some(32.0))? as usize;
+                warn_if_clamped(self.scene, "sphere", "segs", segs, 4, 96);
                 forma_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
             }
             "torus" => {
@@ -671,6 +789,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: torus requires positive major and minor radii (R={maj}, r={min})"));
                 }
                 let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
+                warn_if_clamped(self.scene, "torus", "segs", segs, 6, 96);
                 forma_core::primitives::make_torus(maj, min, segs, (segs / 2).max(12), op_id)
             }
             "revolve" => {
@@ -682,6 +801,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing profile list"))?;
                 let prof = prof_val.as_vec2_list(&ctx)?;
                 let segs = get_num_any(1, &["segs", "segments"], Some(32.0))? as usize;
+                warn_if_clamped(self.scene, "revolve", "segs", segs, 6, 128);
                 forma_core::primitives::make_revolve(&prof, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "arc_tube" => {
@@ -696,6 +816,7 @@ impl<'a> Parser<'a> {
                 let end = get_num_any(4, &["end", "end_deg", "a1"], Some(90.0))?;
                 let r = get_num_any(5, &["r", "tube_r", "radius"], Some(0.08))?;
                 let segs = get_num_any(6, &["segs", "segments", "arc_segs"], Some(16.0))? as usize;
+                warn_if_clamped(self.scene, "arc_tube", "segs", segs, 4, 128);
                 forma_core::primitives::make_arc_tube(center, rx, rz, start, end, r, segs, 12, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -708,6 +829,7 @@ impl<'a> Parser<'a> {
                     .as_vec3_list(&ctx)?;
                 let r = get_num_any(1, &["r", "radius"], Some(0.08))?;
                 let segs = get_num_any(2, &["segs", "segments"], Some(12.0))? as usize;
+                warn_if_clamped(self.scene, "tube", "segs", segs, 6, 64);
                 let closed = kw.get("closed").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::primitives::make_tube(&pts, r, segs, closed, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -741,6 +863,7 @@ impl<'a> Parser<'a> {
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
                 let h = get_num_any(2, &["h", "height", "len", "length"], None)?;
                 let segs = get_num_any(3, &["segs", "segments"], Some(32.0))? as usize;
+                warn_if_clamped(self.scene, "pipe", "segs", segs, 6, 128);
                 let mut m = forma_core::primitives::make_pipe(r_out, r_in, h, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 let axis = kw
@@ -778,6 +901,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: sections must be a list"));
                 }
                 let segs = get_num_any(1, &["segs", "segments"], Some(24.0))? as usize;
+                warn_if_clamped(self.scene, "loft", "segs", segs, 8, 128);
                 forma_core::primitives::make_loft(&sections, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "thread" | "helix" => {
@@ -786,6 +910,7 @@ impl<'a> Parser<'a> {
                 let pitch = get_num_any(2, &["pitch", "p"], Some(r_min * 0.3))?;
                 let turns = get_num_any(3, &["turns", "n"], Some(4.0))?;
                 let segs = get_num_any(4, &["segs", "segments"], Some(28.0))? as usize;
+                warn_if_clamped(self.scene, "thread", "segs", segs, 12, 96);
                 forma_core::primitives::make_thread(r_min, r_maj, pitch, turns, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -892,6 +1017,9 @@ impl<'a> Parser<'a> {
         line: usize,
     ) -> Result<PolyMesh, String> {
         let ctx = format!("line {line}: | {op_name}()");
+        if let Some(allowed) = allowed_pipe_kwargs(op_name) {
+            check_allowed_kwargs(&kw, allowed, &ctx)?;
+        }
         let op_id = self.scene.next_op();
         match op_name {
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" => {

@@ -1,11 +1,11 @@
 ---
 name: forma
-description: Create, modify, inspect, render, and export watertight 3D B-rep models in milliseconds using Forma (a 1.2 MB pure-Rust rewrite of headless Blender). Use whenever a task involves 3D CAD/mesh generation, mechanical parts, enclosures, brackets, threads, lofts, pipes, booleans, .glb/.step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
+description: Create, modify, inspect, render, and export watertight 3D polyhedral models in milliseconds using Forma (a 1.2 MB pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, enclosures, brackets, threads, lofts, pipes, booleans, .glb/faceted .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
 ---
 
 # Forma — Headless 3D Modeling Skill
 
-Forma is a 1.2 MB pure-Rust rewrite of headless Blender built for AI agents. It evaluates a compact declarative pipe language (`Forma-Pipe`) into guaranteed-manifold B-rep geometry in ~5–17 ms with zero GPU required.
+Forma is a 1.2 MB pure-Rust headless 3D modeling engine built for AI agents. It evaluates a compact declarative pipe language (`Forma-Pipe`) into strict, watertight polyhedral solid geometry in ~5–17 ms with zero GPU required.
 
 ## 1. Choose Your Interface
 
@@ -68,7 +68,7 @@ EOF
 | `pipe(ro, ri, h)` | Hollow cylindrical tube |
 | `extrude2d([(x,y), ...], z0, z1)` | Extrude closed 2D polygon |
 | `revolve([(r,z), ...], segs=32)` | Lathe profile around Z (auto-closes at `r=0`) |
-| `loft([(z, [(x,y), ...]), ...])` | Multi-section smooth loft |
+| `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |

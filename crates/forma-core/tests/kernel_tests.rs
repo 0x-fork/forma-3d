@@ -622,3 +622,153 @@ fn test_ergonomics_radial_axis_disjoint_array_caps_and_high_segs() {
     let dinv = MeshInvariants::compute(&deck);
     assert!(dinv.is_valid_solid() && dinv.components == 100, "deck={dinv:?}");
 }
+
+#[test]
+fn test_bevel_xy_clamping_solidify_guard_and_bvh_self_intersection() {
+    use forma_core::boolean::has_self_intersections;
+
+    // 1. Wide top_rim bevel on a thin bar (0.2 x 4.0 x 4.0) MUST clamp in XY without self-intersection
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("bar", 0.2, 4.0, 4.0, Vec3::ZERO).unwrap();
+    let binv = s.bevel("bar", &EdgeSelector::TopRim, 0.5, 3).unwrap();
+    assert!(binv.is_valid_solid(), "clamped bar bevel must be valid solid: {binv:?}");
+    assert!(!has_self_intersections(s.get_part("bar").unwrap()), "clamped bar bevel must not self-intersect");
+
+    // 2. Wide outer_rim bevel on a narrow cylinder (r=0.5, h=4.0) MUST clamp safely in XY
+    s.add_cyl("rod", 0.5, 4.0, 24, Vec3::ZERO, 'z').unwrap();
+    let rinv = s.bevel("rod", &EdgeSelector::OuterRim, 0.9, 3).unwrap();
+    assert!(rinv.is_valid_solid());
+    assert!(!has_self_intersections(s.get_part("rod").unwrap()));
+
+    // 3. Micro-scale (mm) bevel + shell work cleanly with scale-relative Z tolerances
+    let mut sm = Scene::new();
+    sm.strict_manifold = true;
+    sm.add_box("tiny", 0.002, 0.002, 0.001, Vec3::ZERO).unwrap();
+    let tinv = sm.bevel("tiny", &EdgeSelector::OuterRim, 0.0002, 2).unwrap();
+    assert!(tinv.is_valid_solid(), "micro-scale bevel failed: {tinv:?}");
+    let shinv = sm.shell("tiny", 0.0002, true).unwrap();
+    assert!(shinv.is_valid_solid(), "micro-scale shell failed: {shinv:?}");
+
+    // 4. Excessive shell height (closed & open) and excessive solidify thickness are rejected
+    let mut sg = Scene::new();
+    sg.add_box("flat", 2.0, 2.0, 0.4, Vec3::ZERO).unwrap();
+    assert!(sg.shell("flat", 0.25, false).is_err(), "closed shell exceeding half height must err");
+    assert!(sg.shell("flat", 0.45, true).is_err(), "open shell exceeding full height must err");
+
+    let thin_box = forma_core::primitives::make_box(0.4, 0.4, 1.0, 1);
+    assert!(
+        forma_core::deform::solidify_mesh(&thin_box, 0.35, -1.0, true, 2).is_err(),
+        "excessive solidify thickness inverting inner wall must err"
+    );
+
+    // 5. BVH self-intersection detector: false on clean box, true when top cap plunges through bottom cap
+    let clean = forma_core::primitives::make_box(2.0, 2.0, 2.0, 3);
+    assert!(!has_self_intersections(&clean));
+    // Extrude top face up by 1.0, then plunge those top vertices down to z = -2.0 through the bottom face!
+    let mut plunged = forma_core::ops::extrude_faces(&clean, &FaceSelector::Top, 1.0, None, 4).unwrap();
+    assert!(!has_self_intersections(&plunged));
+    for v in &mut plunged.verts {
+        if v.z > 1.5 {
+            v.z = -2.0;
+        }
+    }
+    assert!(has_self_intersections(&plunged), "plunged self-intersecting mesh must be flagged");
+}
+
+#[test]
+fn test_issue_5_rim_breaking_scallop_cuts() {
+    use forma_core::boolean::boolean_batch;
+    use forma_core::primitives::make_cylinder;
+
+    // Exact Issue #5 base: cyl(0.6, 0.5, segs=48) | cut(cyl(0.25, 1))
+    let mut base_s = Scene::new();
+    base_s.strict_manifold = true;
+    base_s.add_cyl("ring", 0.6, 0.5, 48, Vec3::ZERO, 'z').unwrap();
+    base_s.add_cyl("bore", 0.25, 1.0, 32, Vec3::ZERO, 'z').unwrap();
+    base_s.boolean_parts("ring", "bore", BoolOp::Difference, false).unwrap();
+    let base = (**base_s.get_part("ring").unwrap()).clone();
+
+    let pts = [
+        Vec3::new(0.58, 0.0, 0.0),
+        Vec3::new(0.29, 0.502, 0.0),
+        Vec3::new(-0.29, 0.502, 0.0),
+        Vec3::new(-0.58, 0.0, 0.0),
+        Vec3::new(-0.29, -0.502, 0.0),
+        Vec3::new(0.29, -0.502, 0.0),
+    ];
+
+    // 1. Single failing 120-deg cut alone
+    let mut c120 = make_cylinder(0.05, 0.7, 32, 10);
+    c120.translate(pts[2]);
+    let single = forma_core::boolean::boolean_op(&base, &c120, BoolOp::Difference, None, 11).unwrap();
+    let sinv = MeshInvariants::compute(&single);
+    assert!(sinv.is_valid_solid() && sinv.genus == 1, "Issue #5 single 120-deg cut failed: {sinv:?}");
+
+    // 2. All 6 batched cuts
+    let tools: Vec<_> = pts
+        .iter()
+        .map(|&p| {
+            let mut c = make_cylinder(0.05, 0.7, 32, 12);
+            c.translate(p);
+            c
+        })
+        .collect();
+    let batched = boolean_batch(&base, &tools, BoolOp::Difference, None, 13).unwrap();
+    let binv = MeshInvariants::compute(&batched);
+    assert!(binv.is_valid_solid() && binv.genus == 1, "Issue #5 batched 6 cuts failed: {binv:?}");
+
+    // 3. All 6 sequential cuts
+    let mut seq = base.clone();
+    for (i, t) in tools.iter().enumerate() {
+        seq = forma_core::boolean::boolean_op(&seq, t, BoolOp::Difference, None, 20 + i as u32).unwrap();
+    }
+    let qinv = MeshInvariants::compute(&seq);
+    assert!(qinv.is_valid_solid() && qinv.genus == 1, "Issue #5 sequential 6 cuts failed: {qinv:?}");
+}
+
+#[test]
+fn test_batch_hole_rows_8_to_20_holes_all_scales() {
+    use forma_core::boolean::boolean_batch;
+    use forma_core::primitives::{make_box, make_cylinder};
+
+    for &n in &[8usize, 12, 20] {
+        let len = (n + 1) as f64;
+        let plate = make_box(len, 2.0, 0.5, 1);
+        let tools: Vec<_> = (0..n)
+            .map(|i| {
+                let x = -0.5 * ((n - 1) as f64) + (i as f64);
+                let mut c = make_cylinder(0.2, 1.0, 32, 2);
+                c.translate(Vec3::new(x, 0.0, 0.0));
+                c
+            })
+            .collect();
+        let res = boolean_batch(&plate, &tools, BoolOp::Difference, None, 3).unwrap();
+        let inv = MeshInvariants::compute(&res);
+        assert!(
+            inv.is_valid_solid() && inv.genus == n as i64,
+            "batch {n}-hole row failed (expected g={n}): {inv:?}"
+        );
+    }
+
+    // Also verify high-scale L=20 and compact L=2 8-hole rows
+    for &scale in &[2.0_f64, 20.0_f64] {
+        let n = 8usize;
+        let plate = make_box(scale, 0.2 * scale, 0.05 * scale, 10);
+        let r = 0.02 * scale;
+        let tools: Vec<_> = (0..n)
+            .map(|i| {
+                let x = (-0.42 + 0.84 * (i as f64) / ((n - 1) as f64)) * scale;
+                let mut c = make_cylinder(r, 0.2 * scale, 32, 11);
+                c.translate(Vec3::new(x, 0.0, 0.0));
+                c
+            })
+            .collect();
+        let res = boolean_batch(&plate, &tools, BoolOp::Difference, None, 12).unwrap();
+        let inv = MeshInvariants::compute(&res);
+        assert!(
+            inv.is_valid_solid() && inv.genus == n as i64,
+            "scaled L={scale} batch 8-hole row failed: {inv:?}"
+        );
+    }
+}

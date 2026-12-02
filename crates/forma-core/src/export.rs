@@ -599,7 +599,8 @@ fn zip_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Export a PolyMesh to ISO 10303-21 STEP (AP214) bytes.
+/// Export a PolyMesh to faceted ISO 10303-21 STEP (AP214) bytes (watertight planar-face solid;
+/// no analytic cylindrical/NURBS surfaces).
 pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to STEP".into());
@@ -608,7 +609,7 @@ pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     s.push_str(
         "ISO-10303-21;\n\
          HEADER;\n\
-         FILE_DESCRIPTION(('Forma Pure-Rust Manifold B-Rep'),'2;1');\n\
+         FILE_DESCRIPTION(('Forma Pure-Rust Faceted Manifold Solid (Planar Faces)'),'2;1');\n\
          FILE_NAME('forma_part.step','2026-12-03T00:00:00',('forma'),('forma-core 0.4'),'forma-core','forma','');\n\
          FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n\
          ENDSEC;\n\
@@ -735,7 +736,7 @@ pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     Ok(s.into_bytes())
 }
 
-/// Export a PolyMesh to ISO 10303-21 STEP (AP214) manifold solid B-rep (`.step` / `.stp`).
+/// Export a PolyMesh to faceted ISO 10303-21 STEP (AP214) planar-face manifold solid (`.step` / `.stp`).
 pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     let bytes = write_step_bytes(mesh)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
