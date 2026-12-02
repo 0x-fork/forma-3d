@@ -20,3 +20,6 @@ bench/results/complex_abc/meshes/
 .npmrc
 *.tgz
 node_modules/
+
+# Local working research, audit, and roadmap notes
+notes/
