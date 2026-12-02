@@ -226,24 +226,31 @@ pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> 
     w.flush().map_err(|e| e.to_string())
 }
 
-pub fn write_obj(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    writeln!(w, "# Exported by forma-core 0.1").map_err(|e| e.to_string())?;
+pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(mesh.verts.len() * 32 + mesh.faces.len() * 20);
+    writeln!(out, "# Exported by forma-core 0.4").map_err(|e| e.to_string())?;
     for v in &mesh.verts {
-        writeln!(w, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
+        writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
     }
     for face in &mesh.faces {
-        write!(w, "f").map_err(|e| e.to_string())?;
+        write!(out, "f").map_err(|e| e.to_string())?;
         for &vi in &face.verts {
-            write!(w, " {}", vi + 1).map_err(|e| e.to_string())?;
+            write!(out, " {}", vi + 1).map_err(|e| e.to_string())?;
         }
-        writeln!(w).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
     }
+    Ok(out)
+}
+
+pub fn write_obj(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+    let bytes = write_obj_bytes(mesh)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
 }
 
-pub fn write_stl_binary(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     let mut tris: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
     for fi in 0..mesh.faces.len() {
         let n = mesh.face_normal(fi).to_f32_array();
@@ -256,26 +263,33 @@ pub fn write_stl_binary(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
             ));
         }
     }
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
+    let mut out = Vec::with_capacity(84 + tris.len() * 50);
     let mut header = [0u8; 80];
-    let msg = b"forma-core 0.1 binary STL";
+    let msg = b"forma-core 0.4 binary STL";
     header[..msg.len()].copy_from_slice(msg);
-    w.write_all(&header).map_err(|e| e.to_string())?;
-    w.write_all(&(tris.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
     for (n, a, b, c) in tris {
         for v in [n, a, b, c] {
             for x in v {
-                w.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+                out.extend_from_slice(&x.to_le_bytes());
             }
         }
-        w.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
+        out.extend_from_slice(&0u16.to_le_bytes());
     }
+    Ok(out)
+}
+
+pub fn write_stl_binary(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+    let bytes = write_stl_binary_bytes(mesh)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
 }
 
-/// Export a PolyMesh to 3MF (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
-pub fn write_3mf(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+/// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
+pub fn write_3mf_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to 3MF".into());
     }
@@ -369,7 +383,12 @@ pub fn write_3mf(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     zip.extend_from_slice(&cd_len.to_le_bytes());
     zip.extend_from_slice(&cd_off.to_le_bytes());
     zip.extend_from_slice(&0u16.to_le_bytes());
+    Ok(zip)
+}
 
+/// Export a PolyMesh to 3MF (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
+pub fn write_3mf(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+    let zip = write_3mf_bytes(mesh)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&zip).map_err(|e| e.to_string())?;
@@ -388,9 +407,8 @@ fn zip_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Export a PolyMesh to ISO 10303-21 STEP (AP214) manifold solid B-rep (`.step` / `.stp`).
-/// Deduplicates vertices & undirected edges so adjacent `ADVANCED_FACE`s share exact `EDGE_CURVE`s.
-pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+/// Export a PolyMesh to ISO 10303-21 STEP (AP214) bytes.
+pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to STEP".into());
     }
@@ -522,11 +540,30 @@ pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     s.push_str(&format!("#{rep_id}=ADVANCED_BREP_SHAPE_REPRESENTATION('forma_part',(#{msb_id}),#13);\n"));
     s.push_str(&format!("#{sdr_id}=SHAPE_DEFINITION_REPRESENTATION(#8,#{rep_id});\n"));
     s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+    Ok(s.into_bytes())
+}
 
+/// Export a PolyMesh to ISO 10303-21 STEP (AP214) manifold solid B-rep (`.step` / `.stp`).
+pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+    let bytes = write_step_bytes(mesh)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
-    w.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
+}
+
+/// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes.
+pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
+    match ext.trim_start_matches('.').to_lowercase().as_str() {
+        "glb" => write_glb_bytes(mesh, false),
+        "obj" => write_obj_bytes(mesh),
+        "stl" => write_stl_binary_bytes(mesh),
+        "3mf" => write_3mf_bytes(mesh),
+        "step" | "stp" => write_step_bytes(mesh),
+        other => Err(format!(
+            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step)"
+        )),
+    }
 }
 
 /// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp).

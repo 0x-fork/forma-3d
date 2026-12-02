@@ -13,17 +13,19 @@ Build the binary once:
 cargo build --release
 ```
 
-Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.):
+Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) — either zero-install via npm (`forma-3d`) or pointing directly at the compiled native binary:
 ```json
 {
   "mcpServers": {
     "forma": {
-      "command": "/path/to/forma/target/release/forma-mcp",
-      "args": []
+      "command": "npx",
+      "args": ["-y", "forma-3d-mcp"]
     }
   }
 }
 ```
+
+> Also see [`SKILL.md`](SKILL.md) for a compact, drop-in Agent Skill file ready for LLM skill loaders.
 
 ### Exposed Tools
 | Tool | Purpose |

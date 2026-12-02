@@ -10,6 +10,7 @@ pub mod pipeline;
 
 use forma_core::{Observation, Scene};
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ impl Dialect {
 /// Evaluate a script in the chosen dialect against a Scene, returning a compact Observation.
 /// On any error, the Scene is automatically rolled back to its pre-eval state (transactional!).
 pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Observation, String> {
+    #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let prev = {
         let mut map = BTreeMap::new();
@@ -49,7 +51,10 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
     };
     match res {
         Ok(()) => {
+            #[cfg(not(target_arch = "wasm32"))]
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(target_arch = "wasm32")]
+            let ms = 0.0;
             Ok(scene.observe(ms, Some(&prev)))
         }
         Err(err) => {

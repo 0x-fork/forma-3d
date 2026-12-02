@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "forma-cli"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "forma-core",
  "forma-lang",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "forma-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "forma-lang"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "forma-core",
  "serde",
@@ -32,11 +32,20 @@ dependencies = [
 
 [[package]]
 name = "forma-mcp"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "forma-core",
  "forma-lang",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "forma-wasm"
+version = "0.4.0"
+dependencies = [
+ "forma-core",
+ "forma-lang",
  "serde_json",
 ]
 

@@ -1,0 +1,66 @@
+{
+  "name": "forma-3d",
+  "version": "0.4.0",
+  "description": "A 1.2 MB pure-Rust rewrite of headless Blender built for AI agents — 3D B-rep modeling engine, CLI, WASM library, and MCP server.",
+  "license": "MIT",
+  "author": "wrong-nebula",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.mjs"
+    }
+  },
+  "bin": {
+    "forma": "bin/forma.mjs",
+    "forma-3d": "bin/forma.mjs",
+    "forma-mcp": "bin/forma-mcp.mjs",
+    "forma-3d-mcp": "bin/forma-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "wasm/forma.wasm",
+    "grammar/forma_pipe.gbnf",
+    "SKILL.md",
+    "AGENTS.md",
+    "llms.txt",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm",
+    "test": "node tests/npm_smoke.mjs"
+  },
+  "keywords": [
+    "3d",
+    "cad",
+    "brep",
+    "csg",
+    "blender",
+    "mcp",
+    "ai-agents",
+    "llm",
+    "glb",
+    "step",
+    "3mf",
+    "stl",
+    "wasm",
+    "rust",
+    "forma"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wrong-nebula/forma.git"
+  },
+  "homepage": "https://github.com/wrong-nebula/forma#readme",
+  "bugs": {
+    "url": "https://github.com/wrong-nebula/forma/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {}
+}

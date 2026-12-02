@@ -4,7 +4,8 @@
 
 ## Repository Map
 
-- [README.md](README.md): Overview, quickstart, CLI/MCP usage, and full 12-model / 10-lab benchmarks
+- [SKILL.md](SKILL.md): Ready-to-use Agent Skill (`name: forma`) with 5-step workflow, full syntax cheat sheet, verified recipes, and troubleshooting
+- [README.md](README.md): Overview, quickstart, npm/CLI/MCP usage, and full 12-model / 10-lab benchmarks
 - [AGENTS.md](AGENTS.md): Step-by-step integration guide for AI agents (MCP, CLI, constrained decoding, feedback loop)
 - [grammar/forma_pipe.gbnf](grammar/forma_pipe.gbnf): Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp, vLLM, XGrammar)
 - [crates/forma-core](crates/forma-core): Pure-Rust double-precision B-rep kernel, BVH booleans, bevel, shell, subsurf, loft, thread, sweep, text3d, spatial queries, pure-Rust PNG/SVG renderer, GLB/STEP/3MF/STL/OBJ exporters

@@ -31,25 +31,25 @@ Forma rewrites headless Blender's 3D modeling, boolean, and studio-preview workf
 
 ## Quickstart
 
-```bash
-git clone https://github.com/wrong-nebula/forma.git
-cd forma
-cargo build --release
-```
-
-Model a brushed-steel 5-hole flange, inspect its 2D cross-section, export `.glb`, render a 4-view `.png`, and draw an engineering `.svg` blueprint in one command:
+### Option 1 — Zero-Install via npm (Cross-Platform WASM)
 
 ```bash
-./target/release/forma eval --strict \
-  --out flange.glb \
-  --render flange.png \
-  --draw flange.svg <<'EOF'
+npx -y forma-3d eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
 flange = box(4, 2, 0.4)
   | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
   | cut(cyl(0.5, 1))
   | cut(cyl(0.25, 1), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
 section(flange, 0.0)
 EOF
+```
+
+### Option 2 — Build Native 1.2 MB Rust Binary
+
+```bash
+git clone https://github.com/wrong-nebula/forma.git
+cd forma
+cargo build --release
+./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg script.forma
 ```
 
 <p align="center">
@@ -60,22 +60,23 @@ EOF
 
 ## For AI Agents
 
-Forma is designed for drop-in agent use via **MCP**, **CLI**, or **GBNF constrained decoding**:
+Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, or **GBNF constrained decoding**:
 
+- **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
 
-### MCP Server Setup (`forma-mcp`)
+### MCP Server Setup (`forma-mcp` / `npx forma-3d-mcp`)
 
-Add `forma-mcp` (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o200k` tokens** total) to any MCP client:
+Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o200k` tokens** total) to any MCP client:
 
 ```json
 {
   "mcpServers": {
     "forma": {
-      "command": "/path/to/forma/target/release/forma-mcp",
-      "args": []
+      "command": "npx",
+      "args": ["-y", "forma-3d-mcp"]
     }
   }
 }

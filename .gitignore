@@ -13,3 +13,8 @@ __pycache__/
 
 # Ephemeral benchmark scratch
 bench/kernel_selfcheck/
+
+# npm secrets & packed tarballs
+.npmrc
+*.tgz
+node_modules/

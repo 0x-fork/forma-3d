@@ -592,9 +592,8 @@ fn adler32(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-/// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint
-/// with automatic dimension lines, sharp visible edges, and an ISO engineering title block.
-pub fn write_blueprint_svg(mesh: &PolyMesh, title: &str, path: &Path) -> Result<(), String> {
+/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String.
+pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot draw blueprint of empty mesh".into());
     }
@@ -728,7 +727,12 @@ pub fn write_blueprint_svg(mesh: &PolyMesh, title: &str, path: &Path) -> Result<
 "##,
         sz.x, sz.y, sz.z, inv.volume, inv.genus, inv.verts, inv.faces
     ));
+    Ok(svg)
+}
 
+/// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint to disk.
+pub fn write_blueprint_svg(mesh: &PolyMesh, title: &str, path: &Path) -> Result<(), String> {
+    let svg = render_blueprint_svg_string(mesh, title)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut bw = BufWriter::new(f);
     bw.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
