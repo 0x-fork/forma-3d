@@ -17,6 +17,11 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build wasm/forma.wasm from source
+        run: npm run build:wasm
       - run: npm test
       - run: npm publish --access public
         env:
