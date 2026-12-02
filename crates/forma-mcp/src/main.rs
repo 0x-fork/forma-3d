@@ -72,7 +72,7 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
             let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
                 return (true, "ERR: missing 'code' string".into());
             };
-            scene.strict_manifold = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
+            scene.strict_manifold = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
             match eval_script(scene, Dialect::Pipe, code) {
                 Ok(obs) => (false, obs.text),
                 Err(e) => (true, format!("ERR: {e}")),
@@ -127,7 +127,7 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 .map_or(false, |s| s.eq_ignore_ascii_case("png"));
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
             if is_scene {
-                match scene.export_scene_glb_bytes(false) {
+                match scene.export_scene_glb_bytes(true) {
                     Ok(bytes) => match std::fs::write(&path, &bytes) {
                         Ok(()) => (false, format!("OK exported multi-node scene '{p}' ({} bytes, parts={})", bytes.len(), scene.part_names().len())),
                         Err(e) => (true, format!("ERR: {e}")),

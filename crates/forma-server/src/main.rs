@@ -186,6 +186,7 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
     scene.allow_fs_import = false; // Zero host filesystem access in multi-tenant server!
+    scene.max_statements = 1_024;
 
     // Attach any uploaded in-memory base64 assets (for `load("item.glb")` inside scripts)
     if let Some(assets) = req.get("assets").and_then(|v| v.as_object()) {
@@ -272,7 +273,8 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         Ok(b) => b,
         Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
     };
-    let mut mesh = match forma_core::import::import_mesh_bytes(&raw, in_fmt) {
+    let yup = req.get("yup").and_then(|v| v.as_bool());
+    let mut mesh = match forma_core::import::import_mesh_bytes_with_opts(&raw, in_fmt, yup) {
         Ok(m) => m,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
     };

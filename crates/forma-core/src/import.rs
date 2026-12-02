@@ -11,6 +11,13 @@ use std::path::Path;
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
 
+fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
+    let inv = crate::invariants::MeshInvariants::compute(mesh);
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        mesh.flip_winding();
+    }
+}
+
 fn weld_key(v: Vec3) -> (i64, i64, i64) {
     (
         (v.x * 1e5).round() as i64,
@@ -86,7 +93,7 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     if mesh.faces.is_empty() {
         return Err("OBJ contained no valid faces".into());
     }
-    mesh.ensure_outward_winding();
+    ensure_outward_winding_if_closed(&mut mesh);
     Ok(mesh)
 }
 
@@ -122,7 +129,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             if mesh.faces.is_empty() {
                 return Err("binary STL contained no valid triangles".into());
             }
-            mesh.ensure_outward_winding();
+            ensure_outward_winding_if_closed(&mut mesh);
             return Ok(mesh);
         }
     }
@@ -159,7 +166,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     if mesh.faces.is_empty() {
         return Err("STL contained no valid triangles".into());
     }
-    mesh.ensure_outward_winding();
+    ensure_outward_winding_if_closed(&mut mesh);
     Ok(mesh)
 }
 
@@ -188,6 +195,12 @@ fn mat4_transform_pt(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
         m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
         m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
     )
+}
+
+fn mat4_det3(m: &[[f64; 4]; 4]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
 fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
@@ -221,7 +234,12 @@ fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
         .filter(|a| a.len() == 4)
         .map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0), a[3].as_f64().unwrap_or(1.0)])
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    let (qx, qy, qz, qw) = (q[0], q[1], q[2], q[3]);
+    let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let (qx, qy, qz, qw) = if qlen > 1e-12 {
+        (q[0] / qlen, q[1] / qlen, q[2] / qlen, q[3] / qlen)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
     let r00 = 1.0 - 2.0 * (qy * qy + qz * qz);
     let r01 = 2.0 * (qx * qy - qz * qw);
     let r02 = 2.0 * (qx * qz + qy * qw);
@@ -240,7 +258,14 @@ fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
 }
 
 /// Import a glTF 2.0 binary `.glb` mesh from bytes (positions, triangle indices, node transforms, PBR materials).
+/// By default (`yup_override = None`), converts glTF 2.0 Y-up coordinates into Forma's Z-up convention
+/// `(x, y, z) -> (x, -z, y)`, while auto-detecting legacy `forma-core 0.2`/`0.4` Z-up exports.
 pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
+    read_glb_bytes_with_opts(bytes, None)
+}
+
+/// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
+pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
     }
@@ -277,30 +302,69 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
     let gltf: Value = serde_json::from_slice(json_bytes).map_err(|e| format!("GLB JSON parse: {e}"))?;
 
+    // Determine whether to convert glTF Y-up -> Forma Z-up: (x, y, z) -> (x, -z, y).
+    // Standard glTF 2.0 is strictly Y-up; legacy forma-core 0.2/0.4 GLBs without `asset.extras.forma_yup`
+    // were emitted Z-up and are preserved transparently for backwards compatibility.
+    let convert_yup = if let Some(explicit) = yup_override {
+        explicit
+    } else if let Some(flag) = gltf
+        .get("asset")
+        .and_then(|a| a.get("extras"))
+        .and_then(|e| e.get("forma_yup"))
+        .and_then(|v| v.as_bool())
+    {
+        flag
+    } else {
+        let gen = gltf
+            .get("asset")
+            .and_then(|a| a.get("generator"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        !(gen.starts_with("forma-core 0.2") || gen.starts_with("forma-core 0.4"))
+    };
+
     let accessors = gltf.get("accessors").and_then(|v| v.as_array()).ok_or("GLB missing accessors")?;
     let buffer_views = gltf.get("bufferViews").and_then(|v| v.as_array()).ok_or("GLB missing bufferViews")?;
     let meshes_arr = gltf.get("meshes").and_then(|v| v.as_array()).ok_or("GLB missing meshes")?;
     let mats_arr = gltf.get("materials").and_then(|v| v.as_array());
 
-    // Build node world transforms -> (mesh_idx, world_matrix)
+    // Build node world transforms -> (mesh_idx, world_matrix) starting from active scene roots
     let mut mesh_instances: Vec<(usize, [[f64; 4]; 4])> = Vec::new();
     if let Some(nodes) = gltf.get("nodes").and_then(|v| v.as_array()) {
-        let mut has_parent = vec![false; nodes.len()];
-        for n in nodes {
-            if let Some(ch) = n.get("children").and_then(|v| v.as_array()) {
-                for c in ch {
-                    if let Some(ci) = c.as_u64().map(|x| x as usize) {
-                        if ci < has_parent.len() {
-                            has_parent[ci] = true;
-                        }
+        let mut stack: Vec<(usize, [[f64; 4]; 4], usize)> = Vec::new();
+        let active_scene_idx = gltf.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if let Some(root_nodes) = gltf
+            .get("scenes")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.get(active_scene_idx).or_else(|| arr.first()))
+            .and_then(|sc| sc.get("nodes"))
+            .and_then(|v| v.as_array())
+        {
+            for rn in root_nodes.iter().rev() {
+                if let Some(ri) = rn.as_u64().map(|x| x as usize) {
+                    if ri < nodes.len() {
+                        stack.push((ri, mat4_identity(), 0));
                     }
                 }
             }
         }
-        let mut stack: Vec<(usize, [[f64; 4]; 4], usize)> = Vec::new();
-        for (i, &hp) in has_parent.iter().enumerate() {
-            if !hp {
-                stack.push((i, mat4_identity(), 0));
+        if stack.is_empty() {
+            let mut has_parent = vec![false; nodes.len()];
+            for n in nodes {
+                if let Some(ch) = n.get("children").and_then(|v| v.as_array()) {
+                    for c in ch {
+                        if let Some(ci) = c.as_u64().map(|x| x as usize) {
+                            if ci < has_parent.len() {
+                                has_parent[ci] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, &hp) in has_parent.iter().enumerate() {
+                if !hp {
+                    stack.push((i, mat4_identity(), 0));
+                }
             }
         }
         while let Some((ni, parent_m, depth)) = stack.pop() {
@@ -334,6 +398,7 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     for (mesh_idx, world_m) in mesh_instances {
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
         let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
+        let flip_winding = mat4_det3(&world_m) < 0.0;
         for prim in prims {
             // Mode defaults to 4 (TRIANGLES)
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
@@ -363,7 +428,12 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                     return Err("GLB contains non-finite vertex".into());
                 }
-                let wp = mat4_transform_pt(&world_m, Vec3::new(x, y, z));
+                let wp_raw = mat4_transform_pt(&world_m, Vec3::new(x, y, z));
+                let wp = if convert_yup {
+                    Vec3::new(wp_raw.x, -wp_raw.z, wp_raw.y)
+                } else {
+                    wp_raw
+                };
                 let vi = *weld.entry(weld_key(wp)).or_insert_with(|| out.add_vert(wp));
                 local_v.push(vi);
             }
@@ -441,7 +511,12 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                     return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
                 }
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    let fi = out.add_face(SmallVec::from_slice(tri), 0, Some("imported"));
+                    let ordered = if flip_winding {
+                        [tri[0], tri[2], tri[1]]
+                    } else {
+                        [tri[0], tri[1], tri[2]]
+                    };
+                    let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
                     if let Some(slot) = mat_slot {
                         out.faces[fi].mat_id = slot;
                     }
@@ -453,26 +528,36 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     if out.faces.is_empty() {
         return Err("GLB contained no triangle meshes".into());
     }
-    out.ensure_outward_winding();
+    ensure_outward_winding_if_closed(&mut out);
     Ok(out)
 }
 
-/// Import mesh bytes by format extension (`glb`, `obj`, `stl`).
-pub fn import_mesh_bytes(bytes: &[u8], ext: &str) -> Result<PolyMesh, String> {
+/// Import mesh bytes by format extension (`glb`, `obj`, `stl`) with optional `yup` override for `.glb`.
+pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
-        "glb" => read_glb_bytes(bytes),
+        "glb" => read_glb_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes(bytes),
         "stl" => read_stl_bytes(bytes),
         other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
     }
 }
 
-/// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`).
-pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
+/// Import mesh bytes by format extension (`glb`, `obj`, `stl`).
+pub fn import_mesh_bytes(bytes: &[u8], ext: &str) -> Result<PolyMesh, String> {
+    import_mesh_bytes_with_opts(bytes, ext, None)
+}
+
+/// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`) with optional `yup` override for `.glb`.
+pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh, String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    import_mesh_bytes(&bytes, ext)
+    import_mesh_bytes_with_opts(&bytes, ext, yup)
+}
+
+/// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`).
+pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
+    import_mesh_with_opts(path, None)
 }

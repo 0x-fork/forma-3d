@@ -16,7 +16,7 @@ fn print_help() {
         "forma 0.4.0 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
+           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
            forma render [--size 512] --out preview.png [file|-]\n\
            forma draw --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--gbnf]\n\
@@ -130,7 +130,7 @@ fn main() {
     let is_render_cmd = args[0] == "render";
     let is_draw_cmd = args[0] == "draw";
     let mut dialect = Dialect::Pipe;
-    let mut strict = false;
+    let mut strict = true;
     let mut as_json = false;
     let mut export_scene = false;
     let mut out_path: Option<PathBuf> = None;
@@ -195,6 +195,10 @@ fn main() {
                 strict = true;
                 i += 1;
             }
+            "--no-strict" => {
+                strict = false;
+                i += 1;
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -235,7 +239,7 @@ fn main() {
         Ok(obs) => {
             if let Some(ref out) = out_path {
                 if export_scene {
-                    match scene.export_scene_glb_bytes(false) {
+                    match scene.export_scene_glb_bytes(true) {
                         Ok(bytes) => {
                             if let Err(e) = std::fs::write(out, bytes) {
                                 eprintln!("ERR: scene export failed: {e}");

@@ -57,6 +57,7 @@ pub struct Scene {
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
     pub max_faces_per_part: usize,
+    pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
 }
@@ -78,6 +79,7 @@ impl Scene {
             strict_manifold: false,
             allow_fs_import: true,
             max_faces_per_part: 200_000,
+            max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
         }
@@ -93,21 +95,27 @@ impl Scene {
         self.assets.insert(name.into(), bytes);
     }
 
-    /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
-    pub fn load_asset_mesh(&self, path_or_key: &str) -> Result<PolyMesh, String> {
+    /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk,
+    /// with an optional explicit `yup` override for `.glb` imports.
+    pub fn load_asset_mesh_with_opts(&self, path_or_key: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
         if let Some(bytes) = self.assets.get(path_or_key) {
             let ext = Path::new(path_or_key)
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("glb");
-            return crate::import::import_mesh_bytes(bytes, ext);
+            return crate::import::import_mesh_bytes_with_opts(bytes, ext, yup);
         }
         if !self.allow_fs_import {
             return Err(format!(
                 "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
             ));
         }
-        crate::import::import_mesh(Path::new(path_or_key))
+        crate::import::import_mesh_with_opts(Path::new(path_or_key), yup)
+    }
+
+    /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
+    pub fn load_asset_mesh(&self, path_or_key: &str) -> Result<PolyMesh, String> {
+        self.load_asset_mesh_with_opts(path_or_key, None)
     }
 
     pub fn push_note(&mut self, note: impl Into<String>) {
@@ -226,16 +234,40 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
-        mesh.ensure_outward_winding();
-        let inv = MeshInvariants::compute(&mesh);
-        if self.strict_manifold && (!inv.watertight || inv.non_manifold_edges > 0) {
-            return Err(SceneError::InvariantViolation {
-                part: name,
-                reason: format!(
-                    "non-manifold result (WT={}, NM={}, B={})",
-                    inv.watertight, inv.non_manifold_edges, inv.boundary_edges
-                ),
-            });
+        let mut inv = MeshInvariants::compute(&mesh);
+        if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+            mesh.flip_winding();
+            inv = MeshInvariants::compute(&mesh);
+        }
+        if self.strict_manifold {
+            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: format!(
+                        "non-manifold result (WT={}, CW={}, NM={}, B={}, NaN={})",
+                        inv.watertight,
+                        inv.consistent_winding,
+                        inv.non_manifold_edges,
+                        inv.boundary_edges,
+                        inv.nan_verts
+                    ),
+                });
+            }
+            if inv.signed_volume <= 1e-12 || inv.volume <= 1e-12 {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: format!("zero or negative volume solid (vol={:.3e})", inv.signed_volume),
+                });
+            }
+            if inv.components > 1 && crate::boolean::has_overlapping_components(&mesh) {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: format!(
+                        "overlapping/self-intersecting multi-shell mesh ({} components overlap; use union=true or separate instances)",
+                        inv.components
+                    ),
+                });
+            }
         }
         self.last_modified = Some(name.clone());
         self.parts.insert(name, Arc::new(mesh));
@@ -256,6 +288,11 @@ impl Scene {
     // --- High-level modeling commands ---
 
     pub fn add_box(&mut self, name: &str, sx: f64, sy: f64, sz: f64, at: Vec3) -> Result<MeshInvariants, SceneError> {
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+            return Err(SceneError::OpFailed(format!(
+                "box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"
+            )));
+        }
         let op = self.next_op();
         let mut m = primitives::make_box(sx, sy, sz, op);
         m.translate(at);
@@ -263,6 +300,11 @@ impl Scene {
     }
 
     pub fn add_cyl(&mut self, name: &str, r: f64, h: f64, segs: usize, at: Vec3, axis: char) -> Result<MeshInvariants, SceneError> {
+        if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
+            return Err(SceneError::OpFailed(format!(
+                "cyl requires positive radius and height (r={r}, h={h})"
+            )));
+        }
         let op = self.next_op();
         let mut m = primitives::make_cylinder(r, h, segs, op);
         match axis.to_ascii_lowercase() {
@@ -275,6 +317,11 @@ impl Scene {
     }
 
     pub fn add_cone(&mut self, name: &str, r_bot: f64, r_top: f64, h: f64, segs: usize, at: Vec3, axis: char) -> Result<MeshInvariants, SceneError> {
+        if !h.is_finite() || h <= 1e-9 || !r_bot.is_finite() || !r_top.is_finite() || r_bot < 0.0 || r_top < 0.0 || r_bot.max(r_top) <= 1e-9 {
+            return Err(SceneError::OpFailed(format!(
+                "cone requires positive height and at least one positive radius (r0={r_bot}, r1={r_top}, h={h})"
+            )));
+        }
         let op = self.next_op();
         let mut m = primitives::make_cone(r_bot, r_top, h, segs, op);
         match axis.to_ascii_lowercase() {
@@ -287,6 +334,9 @@ impl Scene {
     }
 
     pub fn add_sphere(&mut self, name: &str, r: f64, u: usize, v: usize, at: Vec3) -> Result<MeshInvariants, SceneError> {
+        if !r.is_finite() || r <= 1e-9 {
+            return Err(SceneError::OpFailed(format!("sphere requires positive radius (r={r})")));
+        }
         let op = self.next_op();
         let mut m = primitives::make_sphere(r, u, v, op);
         m.translate(at);
@@ -294,6 +344,11 @@ impl Scene {
     }
 
     pub fn add_torus(&mut self, name: &str, major: f64, minor: f64, maj_s: usize, min_s: usize, at: Vec3) -> Result<MeshInvariants, SceneError> {
+        if !major.is_finite() || !minor.is_finite() || major <= 1e-9 || minor <= 1e-9 {
+            return Err(SceneError::OpFailed(format!(
+                "torus requires positive major and minor radii (R={major}, r={minor})"
+            )));
+        }
         let op = self.next_op();
         let mut m = primitives::make_torus(major, minor, maj_s, min_s, op);
         m.translate(at);
@@ -385,6 +440,14 @@ impl Scene {
     }
 
     pub fn transform(&mut self, target: &str, translate: Vec3, rotate_deg: Vec3, scale: Vec3) -> Result<MeshInvariants, SceneError> {
+        if !scale.x.is_finite() || !scale.y.is_finite() || !scale.z.is_finite()
+            || scale.x.abs() <= 1e-9 || scale.y.abs() <= 1e-9 || scale.z.abs() <= 1e-9
+        {
+            return Err(SceneError::OpFailed(format!(
+                "scale requires non-zero finite axes (sx={}, sy={}, sz={})",
+                scale.x, scale.y, scale.z
+            )));
+        }
         let mut m = (**self.get_part(target)?).clone();
         if (scale.x - 1.0).abs() > 1e-12 || (scale.y - 1.0).abs() > 1e-12 || (scale.z - 1.0).abs() > 1e-12 {
             m.scale(scale);
@@ -470,11 +533,11 @@ impl Scene {
         let mut all_manifold = true;
         for (name, mesh) in &self.parts {
             let inv = MeshInvariants::compute(mesh);
-            if !inv.watertight || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
+            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.volume <= 1e-12 {
                 all_manifold = false;
                 warnings.push(format!(
-                    "part '{name}' non-manifold (WT={} NM={} B={})",
-                    inv.watertight, inv.non_manifold_edges, inv.boundary_edges
+                    "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
+                    inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
                 ));
             }
             if inv.degenerate_faces > 0 {

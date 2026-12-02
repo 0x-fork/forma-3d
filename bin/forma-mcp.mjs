@@ -66,7 +66,8 @@ async function handleToolCall(session, name, args) {
         return [true, "ERR: missing 'code' string"];
       }
       const t0 = performance.now();
-      const obs = session.eval(args.code, { strict: Boolean(args.strict) });
+      const strict = args.strict === undefined ? true : Boolean(args.strict);
+      const obs = session.eval(args.code, { strict });
       const ms = performance.now() - t0;
       const text = obs.text.replace("[0.00ms]", `[${ms.toFixed(2)}ms]`);
       return [false, text];

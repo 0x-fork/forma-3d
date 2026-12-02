@@ -155,7 +155,8 @@ impl MeshInvariants {
 
         let euler = (verts as i64) - (edges as i64) + (faces as i64);
         let signed_volume = vol6 / 6.0;
-        let watertight = faces > 0 && boundary_edges == 0 && non_manifold_edges == 0 && nan_verts == 0;
+        let watertight =
+            faces > 0 && boundary_edges == 0 && non_manifold_edges == 0 && nan_verts == 0 && consistent_winding;
         let genus = if watertight {
             ((2 * (components as i64) - euler) / 2).max(0)
         } else {
@@ -191,7 +192,11 @@ impl MeshInvariants {
     }
 
     pub fn is_valid_solid(&self) -> bool {
-        self.watertight && self.consistent_winding && self.nan_verts == 0 && self.signed_volume > 0.0
+        self.watertight
+            && self.consistent_winding
+            && self.non_manifold_edges == 0
+            && self.nan_verts == 0
+            && self.signed_volume > 1e-12
     }
 
     pub fn summary_line(&self, name: &str) -> String {

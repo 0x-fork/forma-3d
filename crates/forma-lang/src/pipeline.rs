@@ -220,9 +220,8 @@ impl Val {
     }
 }
 
-const MAX_PARSE_DEPTH: usize = 64;
-const MAX_STATEMENTS: usize = 256;
-const MAX_BATCH_POINTS: usize = 64;
+const MAX_PARSE_DEPTH: usize = 128;
+const MAX_BATCH_POINTS: usize = 512;
 
 fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     if v.is_finite() {
@@ -283,8 +282,9 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.stmts += 1;
-            if self.stmts > MAX_STATEMENTS {
-                return Err(format!("script exceeds maximum statement limit ({MAX_STATEMENTS})"));
+            let max_stmts = self.scene.max_statements;
+            if max_stmts > 0 && self.stmts > max_stmts {
+                return Err(format!("script exceeds maximum statement limit ({max_stmts})"));
             }
             self.parse_stmt()?;
             while matches!(self.peek(), Tok::Newline) {
@@ -613,11 +613,17 @@ impl<'a> Parser<'a> {
                 let sx = get_num_any(0, &["sx", "x", "w", "width"], None)?;
                 let sy = get_num_any(1, &["sy", "y", "d", "depth"], Some(sx))?;
                 let sz = get_num_any(2, &["sz", "z", "h", "height"], Some(sy))?;
+                if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+                    return Err(format!("{ctx}: box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"));
+                }
                 forma_core::primitives::make_box(sx, sy, sz, op_id)
             }
             "cyl" | "cylinder" | "prism" => {
                 let r = get_num_any(0, &["r", "radius"], None)?;
                 let h = get_num_any(1, &["h", "height", "len", "length"], None)?;
+                if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
+                    return Err(format!("{ctx}: cyl requires positive radius and height (r={r}, h={h})"));
+                }
                 let segs = get_num_any(2, &["segs", "segments", "sides"], Some(32.0))? as usize;
                 let mut m = forma_core::primitives::make_cylinder(r, h, segs, op_id);
                 let axis = kw
@@ -636,6 +642,9 @@ impl<'a> Parser<'a> {
                 let r0 = get_num_any(0, &["r0", "r_bot", "r_bottom"], None)?;
                 let r1 = get_num_any(1, &["r1", "r_top"], None)?;
                 let h = get_num_any(2, &["h", "height"], None)?;
+                if !h.is_finite() || h <= 1e-9 || !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || r0.max(r1) <= 1e-9 {
+                    return Err(format!("{ctx}: cone requires positive height and at least one positive radius (r0={r0}, r1={r1}, h={h})"));
+                }
                 let segs = get_num_any(3, &["segs", "segments"], Some(32.0))? as usize;
                 let mut m = forma_core::primitives::make_cone(r0, r1, h, segs, op_id);
                 if let Some(ax) = kw.get("axis").and_then(|v| v.as_str(&ctx).ok()) {
@@ -649,12 +658,18 @@ impl<'a> Parser<'a> {
             }
             "sphere" => {
                 let r = get_num_any(0, &["r", "radius"], None)?;
+                if !r.is_finite() || r <= 1e-9 {
+                    return Err(format!("{ctx}: sphere requires positive radius (r={r})"));
+                }
                 let segs = get_num_any(1, &["segs", "segments"], Some(32.0))? as usize;
                 forma_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
             }
             "torus" => {
                 let maj = get_num_any(0, &["R", "major"], None)?;
                 let min = get_num_any(1, &["r", "minor"], None)?;
+                if !maj.is_finite() || !min.is_finite() || maj <= 1e-9 || min <= 1e-9 {
+                    return Err(format!("{ctx}: torus requires positive major and minor radii (R={maj}, r={min})"));
+                }
                 let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
                 forma_core::primitives::make_torus(maj, min, segs, (segs / 2).max(12), op_id)
             }
@@ -814,8 +829,13 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing path/asset string"))?
                     .as_str(&ctx)?;
+                let yup = kw
+                    .get("yup")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?;
                 self.scene
-                    .load_asset_mesh(path_or_key)
+                    .load_asset_mesh_with_opts(path_or_key, yup)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             _ => return Err(format!("{ctx}: unknown function '{name}'")),
@@ -996,6 +1016,11 @@ impl<'a> Parser<'a> {
                 let sx = pos.first().ok_or(format!("{ctx}: missing scale"))?.as_num(&ctx)?;
                 let sy = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sx);
                 let sz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sy);
+                if !sx.is_finite() || !sy.is_finite() || !sz.is_finite()
+                    || sx.abs() <= 1e-9 || sy.abs() <= 1e-9 || sz.abs() <= 1e-9
+                {
+                    return Err(format!("{ctx}: scale requires non-zero finite axes (sx={sx}, sy={sy}, sz={sz})"));
+                }
                 mesh.scale(Vec3::new(sx, sy, sz));
                 Ok(mesh)
             }
@@ -1066,13 +1091,19 @@ impl<'a> Parser<'a> {
             "pattern_linear" | "array" => {
                 let cnt = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)? as usize;
                 let step = kw.get("step").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing step (dx,dy,dz)"))?.as_vec3(&ctx)?;
-                let u = kw.get("union").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                let u = kw.get("union").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 forma_core::ops::array_linear(&mesh, cnt, step, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_radial" | "radial" => {
                 let cnt = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)? as usize;
-                let u = kw.get("union").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
-                forma_core::ops::array_radial(&mesh, cnt, u, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let (pos_r, pos_u) = match pos.get(1) {
+                    Some(Val::Bool(_)) => (None, pos.get(1)),
+                    Some(_) => (pos.get(1), pos.get(2)),
+                    None => (None, None),
+                };
+                let radius = kw.get("r").or_else(|| kw.get("radius")).or(pos_r).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let u = kw.get("union").or(pos_u).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                forma_core::ops::array_radial_with_radius(&mesh, cnt, radius, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "decimate" | "lod" => {
                 let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);

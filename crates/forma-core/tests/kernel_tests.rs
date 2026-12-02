@@ -411,3 +411,186 @@ fn test_v04_step_blueprint_svg_sweep_and_text3d() {
     let svg_txt = std::fs::read_to_string(&svg_path).unwrap();
     assert!(svg_txt.starts_with("<svg ") && svg_txt.contains("PART: L_RAIL") && svg_txt.contains("WATERTIGHT"));
 }
+
+#[test]
+fn test_issue_1_strict_patterns_zero_vol_and_scale_invariant_csg() {
+    // 1. Overlapping linear pattern: union=true merges cleanly; union=false rejected under strict
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("b", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+    let inv_u = s.array_linear("b", 3, Vec3::new(0.5, 0.0, 0.0), true).unwrap();
+    assert!(inv_u.is_valid_solid() && inv_u.components == 1);
+    assert!((inv_u.volume - 2.0).abs() < 1e-4, "expected vol=2.0 got {}", inv_u.volume);
+
+    let mut s2 = Scene::new();
+    s2.strict_manifold = true;
+    s2.add_box("b", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+    assert!(
+        s2.array_linear("b", 3, Vec3::new(0.5, 0.0, 0.0), false).is_err(),
+        "overlapping multi-shell linear pattern with union=false must fail strict mode"
+    );
+
+    // Disjoint linear pattern passes strict via O(1) AABB fast-path
+    let inv_d = s2.array_linear("b", 3, Vec3::new(2.0, 0.0, 0.0), true).unwrap();
+    assert!(inv_d.is_valid_solid() && inv_d.components == 3 && (inv_d.volume - 3.0).abs() < 1e-4);
+
+    // 2. Radial pattern: r=0 overlapping vs r=2.0 disjoint
+    let cyl = forma_core::primitives::make_cylinder(1.0, 0.2, 16, 1);
+    let rad_u = forma_core::ops::array_radial_with_radius(&cyl, 6, 0.0, true, 2).unwrap();
+    let mut sr = Scene::new();
+    sr.strict_manifold = true;
+    let inv_ru = sr.set_part("ru", rad_u).unwrap();
+    assert!(inv_ru.is_valid_solid() && inv_ru.components == 1);
+
+    let rad_bad = forma_core::ops::array_radial_with_radius(&cyl, 6, 0.0, false, 3).unwrap();
+    assert!(
+        sr.set_part("rb", rad_bad).is_err(),
+        "overlapping radial pattern with union=false must fail strict mode"
+    );
+
+    let small_cyl = forma_core::primitives::make_cylinder(0.25, 0.5, 16, 4);
+    let rad_disjoint = forma_core::ops::array_radial_with_radius(&small_cyl, 6, 2.0, true, 5).unwrap();
+    let inv_rd = sr.set_part("rd", rad_disjoint).unwrap();
+    assert!(inv_rd.is_valid_solid() && inv_rd.components == 6);
+
+    // 3. Zero/negative dimensions and zero-scale rejected
+    let mut sv = Scene::new();
+    sv.strict_manifold = true;
+    assert!(sv.add_box("z0", 0.0, 1.0, 1.0, Vec3::ZERO).is_err());
+    assert!(sv.add_cyl("z1", 1.0, 0.0, 16, Vec3::ZERO, 'z').is_err());
+    assert!(sv.add_cone("z2", 0.0, 0.0, 1.0, 16, Vec3::ZERO, 'z').is_err());
+    assert!(sv.add_sphere("z3", 0.0, 16, 8, Vec3::ZERO).is_err());
+    assert!(sv.add_torus("z4", 1.0, 0.0, 16, 8, Vec3::ZERO).is_err());
+    assert!(forma_core::primitives::make_extrude_2d(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 0.0, 0.0, 1).is_err());
+    sv.add_box("ok", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+    assert!(sv.transform("ok", Vec3::ZERO, Vec3::ZERO, Vec3::new(0.0, 1.0, 1.0)).is_err());
+
+    // 4. Inconsistent winding rejected by watertight & strict mode
+    let mut bad_wind = forma_core::primitives::make_box(1.0, 1.0, 1.0, 10);
+    bad_wind.faces[0].verts.reverse();
+    let bw_inv = MeshInvariants::compute(&bad_wind);
+    assert!(!bw_inv.consistent_winding && !bw_inv.watertight);
+    assert!(sv.set_part("bw", bad_wind).is_err());
+
+    // 5. Closed hollow shell (2 components: positive outer + negative inner void) MUST pass strict
+    let mut sh = Scene::new();
+    sh.strict_manifold = true;
+    sh.add_box("hollow", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+    let sh_inv = sh.shell("hollow", 0.2, false).unwrap();
+    assert!(sh_inv.is_valid_solid() && sh_inv.components == 2);
+    assert!((sh_inv.volume - (8.0 - 1.6_f64.powi(3))).abs() < 1e-3);
+
+    // 6. Scale-invariant boolean_op at 1e-3 (mm) and 1e+3 (km) scales
+    for scale in [1e-3_f64, 1e+3_f64] {
+        let mut sc = Scene::new();
+        sc.strict_manifold = true;
+        sc.add_box("plate", 4.0 * scale, 2.0 * scale, 0.4 * scale, Vec3::ZERO).unwrap();
+        sc.add_cyl("hole", 0.5 * scale, 1.0 * scale, 24, Vec3::ZERO, 'z').unwrap();
+        let inv = sc.boolean_parts("plate", "hole", BoolOp::Difference, false).unwrap();
+        assert!(inv.is_valid_solid(), "scale={scale} boolean failed: {inv:?}");
+        let exp_vol = (4.0 * 2.0 - std::f64::consts::PI * 0.25) * 0.4 * scale.powi(3);
+        let rel_err = (inv.volume - exp_vol).abs() / exp_vol;
+        assert!(rel_err < 0.02, "scale={scale} vol err={rel_err:.4}");
+    }
+}
+
+#[test]
+fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
+    use forma_core::export::{export_mesh_bytes, write_glb_bytes};
+    use forma_core::import::{read_glb_bytes, read_glb_bytes_with_opts, read_obj_bytes};
+
+    // 1. Asymmetric box at asymmetric offset: Forma Z-up -> GLB Y-up -> Forma Z-up exact round-trip
+    let mut orig = forma_core::primitives::make_box(4.0, 2.0, 1.0, 1);
+    orig.translate(Vec3::new(0.5, -1.0, 3.0));
+    let orig_bb = orig.aabb();
+
+    let glb_yup = export_mesh_bytes(&orig, "glb").unwrap();
+    // Verify GLB header JSON stamps forma_yup:true and stores Y-up coordinates (height 1.0 along glTF Y)
+    let jlen = u32::from_le_bytes([glb_yup[12], glb_yup[13], glb_yup[14], glb_yup[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&glb_yup[20..20 + jlen]).unwrap();
+    assert_eq!(gltf["asset"]["extras"]["forma_yup"].as_bool(), Some(true));
+    let acc_min = gltf["accessors"][0]["min"].as_array().unwrap();
+    let acc_max = gltf["accessors"][0]["max"].as_array().unwrap();
+    let gltf_dy = acc_max[1].as_f64().unwrap() - acc_min[1].as_f64().unwrap();
+    let gltf_dz = acc_max[2].as_f64().unwrap() - acc_min[2].as_f64().unwrap();
+    assert!((gltf_dy - 1.0).abs() < 1e-4, "glTF Y extent should be Forma Z=1.0, got {gltf_dy}");
+    assert!((gltf_dz - 2.0).abs() < 1e-4, "glTF Z extent should be Forma Y=2.0, got {gltf_dz}");
+
+    // Round-trip back into Forma Z-up
+    let rt = read_glb_bytes(&glb_yup).unwrap();
+    let rt_inv = MeshInvariants::compute(&rt);
+    assert!(rt_inv.is_valid_solid(), "round-tripped GLB must be valid solid: {rt_inv:?}");
+    let rt_bb = rt.aabb();
+    assert!((rt_bb.min - orig_bb.min).len() < 1e-4, "min mismatch: {:?} vs {:?}", rt_bb.min, orig_bb.min);
+    assert!((rt_bb.max - orig_bb.max).len() < 1e-4, "max mismatch: {:?} vs {:?}", rt_bb.max, orig_bb.max);
+
+    // 2. Explicit yup=false export stamps forma_yup:false and round-trips without rotating
+    let glb_zup = write_glb_bytes(&orig, false).unwrap();
+    let rt_zup = read_glb_bytes(&glb_zup).unwrap();
+    assert!((rt_zup.aabb().min - orig_bb.min).len() < 1e-4);
+    assert!((rt_zup.aabb().max - orig_bb.max).len() < 1e-4);
+
+    // Legacy forma-core 0.2 GLB (without extras.forma_yup) stays Z-up by default
+    let mut legacy_json = gltf.clone();
+    legacy_json["asset"] = serde_json::json!({"version": "2.0", "generator": "forma-core 0.2"});
+    let glb_raw_z = write_glb_bytes(&orig, false).unwrap();
+    let ljlen = u32::from_le_bytes([glb_raw_z[12], glb_raw_z[13], glb_raw_z[14], glb_raw_z[15]]) as usize;
+    let bin_part = &glb_raw_z[20 + ljlen..];
+    let mut legacy_gltf: serde_json::Value = serde_json::from_slice(&glb_raw_z[20..20 + ljlen]).unwrap();
+    legacy_gltf["asset"] = serde_json::json!({"version": "2.0", "generator": "forma-core 0.2"});
+    let mut ljb = legacy_gltf.to_string().into_bytes();
+    while ljb.len() % 4 != 0 {
+        ljb.push(b' ');
+    }
+    let ltot = 12 + 8 + ljb.len() + bin_part.len();
+    let mut legacy_glb = Vec::with_capacity(ltot);
+    legacy_glb.extend_from_slice(&0x46546C67u32.to_le_bytes());
+    legacy_glb.extend_from_slice(&2u32.to_le_bytes());
+    legacy_glb.extend_from_slice(&(ltot as u32).to_le_bytes());
+    legacy_glb.extend_from_slice(&(ljb.len() as u32).to_le_bytes());
+    legacy_glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    legacy_glb.extend_from_slice(&ljb);
+    legacy_glb.extend_from_slice(bin_part);
+    let rt_legacy = read_glb_bytes(&legacy_glb).unwrap();
+    assert!((rt_legacy.aabb().size() - orig_bb.size()).len() < 1e-4);
+
+    // Explicit override yup=true rotates Z-up data
+    let forced = read_glb_bytes_with_opts(&glb_zup, Some(true)).unwrap();
+    assert!((forced.aabb().size().z - 2.0).abs() < 1e-4);
+
+    // 3. Mirrored node (negative determinant scale=[-1,1,1]) + inactive scene node filtering
+    let mut mir_gltf: serde_json::Value = serde_json::from_slice(&glb_yup[20..20 + jlen]).unwrap();
+    mir_gltf["nodes"] = serde_json::json!([
+        {"mesh": 0, "scale": [-1.0, 1.0, 1.0]},
+        {"mesh": 0, "translation": [100.0, 0.0, 0.0]}
+    ]);
+    mir_gltf["scene"] = serde_json::json!(0);
+    mir_gltf["scenes"] = serde_json::json!([
+        {"nodes": [0]},
+        {"nodes": [1]}
+    ]);
+    let mut mjb = mir_gltf.to_string().into_bytes();
+    while mjb.len() % 4 != 0 {
+        mjb.push(b' ');
+    }
+    let mbin = &glb_yup[20 + jlen..];
+    let mtot = 12 + 8 + mjb.len() + mbin.len();
+    let mut mir_glb = Vec::with_capacity(mtot);
+    mir_glb.extend_from_slice(&0x46546C67u32.to_le_bytes());
+    mir_glb.extend_from_slice(&2u32.to_le_bytes());
+    mir_glb.extend_from_slice(&(mtot as u32).to_le_bytes());
+    mir_glb.extend_from_slice(&(mjb.len() as u32).to_le_bytes());
+    mir_glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    mir_glb.extend_from_slice(&mjb);
+    mir_glb.extend_from_slice(mbin);
+    let mir_mesh = read_glb_bytes(&mir_glb).unwrap();
+    let mir_inv = MeshInvariants::compute(&mir_mesh);
+    assert!(mir_inv.is_valid_solid(), "mirrored node must preserve outward winding: {mir_inv:?}");
+    assert_eq!(mir_inv.components, 1, "inactive scene 1 node must not be imported");
+
+    // 4. Open mesh must NOT be inverted by ensure_outward_winding_if_closed
+    let open_obj = b"v 0 0 -10\nv 1 0 -10\nv 1 1 -10\nv 0 1 -10\nf 1 2 3 4\n";
+    let open_mesh = read_obj_bytes(open_obj).unwrap();
+    let n = open_mesh.face_normal(0);
+    assert!(n.z > 0.99, "open quad +Z normal must not be inverted at negative Z, got {n:?}");
+}

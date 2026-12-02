@@ -202,8 +202,10 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
         String::new()
     };
 
+    let yup_flag = if yup { "true" } else { "false" };
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.2"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        yup_flag,
         prims_json,
         mats_json,
         bin.len(),
@@ -375,7 +377,7 @@ pub fn write_scene_glb_bytes(
 
     let node_indices: Vec<usize> = (0..gltf_nodes.len()).collect();
     let mut root = serde_json::json!({
-        "asset": {"version": "2.0", "generator": "forma-core 0.4"},
+        "asset": {"version": "2.0", "generator": "forma-core 0.4", "extras": {"forma_yup": yup}},
         "scene": 0,
         "scenes": [{"nodes": node_indices}],
         "nodes": gltf_nodes,
@@ -405,9 +407,9 @@ pub fn write_scene_glb_bytes(
     Ok(out)
 }
 
-/// Export a PolyMesh to binary glTF 2.0 (.glb) with flat hard-surface normals,
-/// automatic triplanar `TEXCOORD_0` UVs, and optional per-face PBR `materials`.
-/// Note: `yup = false` preserves exact Z-up coordinates (matching Blender's `export_yup=False`).
+/// Export a PolyMesh to binary glTF 2.0 (.glb) with flat/smooth normals,
+/// automatic triplanar or unwrapped `TEXCOORD_0` UVs, and optional per-face PBR `materials`.
+/// Note: `yup = true` emits glTF 2.0 spec-compliant Y-up coordinates (`(x,y,z) -> (x,z,-y)`).
 pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> {
     let bytes = write_glb_bytes(mesh, yup)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
@@ -745,7 +747,7 @@ pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 /// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
-        "glb" => write_glb_bytes(mesh, false),
+        "glb" => write_glb_bytes(mesh, true),
         "obj" => write_obj_bytes(mesh),
         "stl" => write_stl_binary_bytes(mesh),
         "3mf" => write_3mf_bytes(mesh),
@@ -764,7 +766,7 @@ pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "glb" => write_glb(mesh, path, false),
+        "glb" => write_glb(mesh, path, true),
         "obj" => write_obj(mesh, path),
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf(mesh, path),

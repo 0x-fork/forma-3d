@@ -72,7 +72,7 @@ async function main() {
   }
 
   let dialect = "pipe";
-  let strict = false;
+  let strict = true;
   let asJson = false;
   let outPath = null;
   let renderPath = null;
@@ -97,6 +97,8 @@ async function main() {
       renderSize = Number.parseInt(args[++i], 10) || 512;
     } else if (a === "--strict") {
       strict = true;
+    } else if (a === "--no-strict") {
+      strict = false;
     } else if (a === "--json") {
       asJson = true;
     } else {

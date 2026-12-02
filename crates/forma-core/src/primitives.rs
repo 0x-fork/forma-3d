@@ -8,6 +8,9 @@ use std::f64::consts::PI;
 
 /// Axis-aligned box centered at the origin with dimensions (sx, sy, sz).
 pub fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+        return PolyMesh::new();
+    }
     let hx = sx * 0.5;
     let hy = sy * 0.5;
     let hz = sz * 0.5;
@@ -43,7 +46,14 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
     let hz = height * 0.5;
     let mut m = PolyMesh::new();
 
-    if r_top <= 1e-9 && r_bot <= 1e-9 {
+    if !height.is_finite()
+        || height <= 1e-9
+        || !r_bot.is_finite()
+        || !r_top.is_finite()
+        || r_bot < 0.0
+        || r_top < 0.0
+        || (r_top <= 1e-9 && r_bot <= 1e-9)
+    {
         return m;
     }
 
@@ -104,6 +114,9 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
 
 /// UV sphere centered at origin.
 pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> PolyMesh {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return PolyMesh::new();
+    }
     let u_segs = u_segs.clamp(4, 36);
     let v_segs = v_segs.clamp(3, 18);
     let mut m = PolyMesh::new();
@@ -148,6 +161,9 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
 
 /// Torus centered at origin lying in the XY plane.
 pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usize, op_id: u32) -> PolyMesh {
+    if !major_r.is_finite() || !minor_r.is_finite() || major_r <= 1e-9 || minor_r <= 1e-9 {
+        return PolyMesh::new();
+    }
     let major_segs = major_segs.clamp(6, 48);
     let minor_segs = minor_segs.clamp(4, 32);
     let mut m = PolyMesh::new();
@@ -264,6 +280,9 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
 
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames.
 pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, op_id: u32) -> Result<PolyMesh, String> {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return Err(format!("tube requires radius > 0 (got {radius})"));
+    }
     if points.len() < 2 {
         return Err("tube requires at least 2 path points".into());
     }
@@ -361,6 +380,15 @@ pub fn make_arc_tube(
     ring_segs: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    if !tube_r.is_finite() || tube_r <= 1e-9 {
+        return Err(format!("arc_tube requires r > 0 (got {tube_r})"));
+    }
+    if !rx.is_finite() || !rz.is_finite() || (rx.abs() <= 1e-9 && rz.abs() <= 1e-9) {
+        return Err(format!("arc_tube requires non-zero rx or rz (got rx={rx}, rz={rz})"));
+    }
+    if !(end_deg - start_deg).is_finite() || (end_deg - start_deg).abs() <= 1e-6 {
+        return Err("arc_tube requires non-zero angular span".into());
+    }
     let arc_segs = arc_segs.clamp(4, 64);
     let mut pts = Vec::with_capacity(arc_segs + 1);
     for i in 0..=arc_segs {
@@ -375,6 +403,9 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     if pts_2d.len() < 3 {
         return Err("extrude_2d requires at least 3 2D points".into());
     }
+    if !z0.is_finite() || !z1.is_finite() || (z1 - z0).abs() <= 1e-9 {
+        return Err(format!("extrude_2d requires |z1 - z0| > 0 (got z0={z0}, z1={z1})"));
+    }
     // Ensure CCW winding in XY
     let mut area2 = 0.0;
     let n = pts_2d.len();
@@ -382,6 +413,9 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
         let (x0, y0) = pts_2d[i];
         let (x1, y1) = pts_2d[(i + 1) % n];
         area2 += x0 * y1 - x1 * y0;
+    }
+    if !area2.is_finite() || area2.abs() <= 1e-12 {
+        return Err("extrude_2d requires non-degenerate 2D polygon with positive area".into());
     }
     let pts: Vec<(f64, f64)> = if area2 < 0.0 {
         pts_2d.iter().rev().copied().collect()

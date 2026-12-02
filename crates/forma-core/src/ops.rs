@@ -950,7 +950,8 @@ pub fn mirror_mesh(mesh: &PolyMesh, axis: char, union_with_orig: bool, op_id: u3
     }
 }
 
-/// Repeat a mesh linearly (or union all instances).
+/// Repeat a mesh linearly (defaulting to union for overlapping instances; pairwise-disjoint
+/// instances use an O(1) AABB fast-path with zero CSG overhead).
 pub fn array_linear(
     mesh: &PolyMesh,
     count: usize,
@@ -966,43 +967,70 @@ pub fn array_linear(
         return Err(format!("array count {count} exceeds limit ({max_cnt})"));
     }
     let mut acc = mesh.clone();
+    let mut inst_bbs: Vec<crate::math::Aabb> = Vec::with_capacity(count);
+    inst_bbs.push(mesh.aabb());
     for i in 1..count {
         let mut inst = mesh.clone();
         inst.translate(step * (i as f64));
-        if union_all {
+        let ibb = inst.aabb();
+        if union_all && inst_bbs.iter().any(|b| b.overlaps(&ibb, 1e-5)) {
             acc = boolean_op(&acc, &inst, BoolOp::Union, None, op_id)?;
         } else {
             acc.append_mesh(&inst);
         }
+        inst_bbs.push(ibb);
     }
     Ok(acc)
 }
 
-/// Repeat a mesh radially around the Z axis.
-pub fn array_radial(
+/// Repeat a mesh radially around the Z axis, optionally offset radially by `radius` along +X before rotating.
+/// Pairwise-disjoint instances use an O(1) AABB fast-path with zero CSG overhead.
+pub fn array_radial_with_radius(
     mesh: &PolyMesh,
     count: usize,
+    radius: f64,
     union_all: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     if count == 0 {
         return Err("radial array count must be >= 1".into());
     }
+    if !radius.is_finite() {
+        return Err("radial array radius must be finite".into());
+    }
     let max_cnt = if union_all { 32 } else { 64 };
     if count > max_cnt {
         return Err(format!("radial array count {count} exceeds limit ({max_cnt})"));
     }
-    let mut acc = mesh.clone();
+    let mut base = mesh.clone();
+    if radius.abs() > 1e-12 {
+        base.translate(Vec3::new(radius, 0.0, 0.0));
+    }
+    let mut acc = base.clone();
+    let mut inst_bbs: Vec<crate::math::Aabb> = Vec::with_capacity(count);
+    inst_bbs.push(base.aabb());
     for i in 1..count {
-        let mut inst = mesh.clone();
+        let mut inst = base.clone();
         inst.rotate_deg(0.0, 0.0, 360.0 * (i as f64) / (count as f64));
-        if union_all {
+        let ibb = inst.aabb();
+        if union_all && inst_bbs.iter().any(|b| b.overlaps(&ibb, 1e-5)) {
             acc = boolean_op(&acc, &inst, BoolOp::Union, None, op_id)?;
         } else {
             acc.append_mesh(&inst);
         }
+        inst_bbs.push(ibb);
     }
     Ok(acc)
+}
+
+/// Repeat a mesh radially around the Z axis (zero radial offset).
+pub fn array_radial(
+    mesh: &PolyMesh,
+    count: usize,
+    union_all: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    array_radial_with_radius(mesh, count, 0.0, union_all, op_id)
 }
 
 /// Topology-preserving Quadric Error Metric (QEM) mesh decimation with Edelsbrunner Link-Condition.

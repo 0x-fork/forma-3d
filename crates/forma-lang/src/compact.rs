@@ -73,6 +73,9 @@ fn parse_prim(
             let sy = parse_f(tokens[idx + 1], line)?;
             let sz = parse_f(tokens[idx + 2], line)?;
             idx += 3;
+            if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+                return Err(format!("line {line}: box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"));
+            }
             forma_core::primitives::make_box(sx, sy, sz, op_id)
         }
         "cyl" => {
@@ -82,6 +85,9 @@ fn parse_prim(
             let r = parse_f(tokens[idx], line)?;
             let h = parse_f(tokens[idx + 1], line)?;
             idx += 2;
+            if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
+                return Err(format!("line {line}: cyl requires positive radius and height (r={r}, h={h})"));
+            }
             let mut segs = 32usize;
             if idx < tokens.len() && !is_opt_kw(tokens[idx]) && !is_axis_tok(tokens[idx]) {
                 segs = parse_f(tokens[idx], line)? as usize;
@@ -101,6 +107,9 @@ fn parse_prim(
             let r1 = parse_f(tokens[idx + 1], line)?;
             let h = parse_f(tokens[idx + 2], line)?;
             idx += 3;
+            if !h.is_finite() || h <= 1e-9 || !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || r0.max(r1) <= 1e-9 {
+                return Err(format!("line {line}: cone requires positive height and at least one positive radius"));
+            }
             let mut segs = 32usize;
             if idx < tokens.len() && !is_opt_kw(tokens[idx]) && !is_axis_tok(tokens[idx]) {
                 segs = parse_f(tokens[idx], line)? as usize;
@@ -118,6 +127,9 @@ fn parse_prim(
             }
             let r = parse_f(tokens[idx], line)?;
             idx += 1;
+            if !r.is_finite() || r <= 1e-9 {
+                return Err(format!("line {line}: sphere requires positive radius (r={r})"));
+            }
             let mut segs = 32usize;
             if idx < tokens.len() && !is_opt_kw(tokens[idx]) {
                 segs = parse_f(tokens[idx], line)? as usize;
@@ -132,6 +144,9 @@ fn parse_prim(
             let maj = parse_f(tokens[idx], line)?;
             let min = parse_f(tokens[idx + 1], line)?;
             idx += 2;
+            if !maj.is_finite() || !min.is_finite() || maj <= 1e-9 || min <= 1e-9 {
+                return Err(format!("line {line}: torus requires positive major and minor radii"));
+            }
             forma_core::primitives::make_torus(maj, min, 32, 16, op_id)
         }
         "rev" => {
@@ -284,11 +299,16 @@ fn is_prim_kw(tok: &str) -> bool {
 }
 
 pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
+    let mut stmts = 0usize;
     for (li, raw_line) in src.lines().enumerate() {
         let line = li + 1;
         let stripped = raw_line.split('#').next().unwrap_or("").trim();
         if stripped.is_empty() {
             continue;
+        }
+        stmts += 1;
+        if scene.max_statements > 0 && stmts > scene.max_statements {
+            return Err(format!("script exceeds maximum statement limit ({})", scene.max_statements));
         }
         // Normalize commas around '@' while keeping `r,z` pairs intact
         let normalized = stripped.replace(" ,", ",").replace(", ", " , ");
