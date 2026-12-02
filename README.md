@@ -68,7 +68,7 @@ Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, 
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
 
-### MCP Server Setup (`forma-mcp` / `npx forma-3d-mcp`)
+### MCP Server Setup (`forma-mcp` / `npx -p forma-3d forma-3d-mcp`)
 
 Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o200k` tokens** total) to any MCP client:
 
@@ -77,7 +77,7 @@ Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o2
   "mcpServers": {
     "forma": {
       "command": "npx",
-      "args": ["-y", "forma-3d-mcp"]
+      "args": ["-y", "-p", "forma-3d", "forma-3d-mcp"]
     }
   }
 }
@@ -102,7 +102,7 @@ Install or run Forma's zero-dependency WebAssembly engine directly from npm ([**
 ```bash
 npm install forma-3d          # JS/TS ESM + WASM library + CLI + MCP server
 npx -y forma-3d eval --strict --out part.glb script.forma
-npx -y forma-3d-mcp           # stdio MCP server
+npx -y -p forma-3d forma-3d-mcp  # stdio MCP server
 ```
 
 ```js
