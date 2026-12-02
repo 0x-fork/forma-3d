@@ -263,10 +263,10 @@ impl Scene {
                     ),
                 });
             }
-            if inv.signed_volume <= 1e-12 || inv.volume <= 1e-12 {
+            if inv.has_negligible_volume() {
                 return Err(SceneError::InvariantViolation {
                     part: name,
-                    reason: format!("zero or negative volume solid (vol={:.3e})", inv.signed_volume),
+                    reason: format!("zero or negligible volume solid (vol={:.3e})", inv.signed_volume),
                 });
             }
             if inv.components > 1 && crate::boolean::has_overlapping_components(&mesh) {
@@ -543,11 +543,18 @@ impl Scene {
         let mut all_manifold = true;
         for (name, mesh) in &self.parts {
             let inv = MeshInvariants::compute(mesh);
-            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.volume <= 1e-12 {
+            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
                 all_manifold = false;
                 warnings.push(format!(
                     "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
                     inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
+                ));
+            }
+            if inv.components > 1 && crate::boolean::has_overlapping_components(mesh) {
+                all_manifold = false;
+                warnings.push(format!(
+                    "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
+                    inv.components
                 ));
             }
             if inv.degenerate_faces > 0 {

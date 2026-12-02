@@ -1,6 +1,6 @@
 # Forma
 
-> A 1.2 MB pure-Rust headless 3D polyhedral modeling engine built for AI agents — Unix CLI, WASM library, and minimal-schema MCP server. Single static binary, zero GPU required, strict watertight solid verification, ~16.9 ms cold-start eval + export.
+> A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — Unix CLI, WASM library, and minimal-schema MCP server. Single static binary, zero GPU required, strict watertight solid verification, ~16.9 ms cold-start eval + export.
 
 ## Repository Map
 
@@ -20,7 +20,7 @@
 ## Quick Commands
 
 ```bash
-# Build release binaries (~1.2 MB each)
+# Build release binaries (~1.7–1.8 MB stripped native)
 cargo build --release
 
 # Print the concise language spec (~355 tokens) or formal GBNF grammar

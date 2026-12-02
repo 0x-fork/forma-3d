@@ -772,3 +772,89 @@ fn test_batch_hole_rows_8_to_20_holes_all_scales() {
         );
     }
 }
+
+#[test]
+fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
+    use std::f64::consts::PI;
+
+    // 1. Scale-invariant negligible-volume check: tiny 1e-4 cube passes, giant pancake fails
+    let mut s_vol = Scene::new();
+    s_vol.strict_manifold = true;
+    let tiny_inv = s_vol.add_box("tiny", 1e-4, 1e-4, 1e-4, Vec3::ZERO).unwrap();
+    assert!(tiny_inv.is_valid_solid());
+    let pancake = forma_core::primitives::make_box(1000.0, 1000.0, 1e-10, 1);
+    assert!(MeshInvariants::compute(&pancake).has_negligible_volume());
+
+    // 2. Twisted rounded-triangle loft from Issues #10 & #11
+    let n = 48usize;
+    let levels = [0.0_f64, 0.10, 0.20, 0.30];
+    let make_ring = |r_base: f64, flip: bool| -> Vec<f64> {
+        let phase = if flip { PI } else { 0.0 };
+        (0..n)
+            .map(|i| {
+                let phi = 2.0 * PI * (i as f64) / (n as f64);
+                r_base * (1.0 + 0.22 * (3.0 * (phi + phase)).cos())
+            })
+            .collect()
+    };
+    let build_sections = |r_base: f64, z0: f64, ztop: f64, sub: usize| -> Vec<(f64, Vec<(f64, f64)>)> {
+        let ra = make_ring(r_base, false);
+        let rb = make_ring(r_base, true);
+        let mut raw: Vec<(f64, Vec<f64>)> = Vec::new();
+        for l in 0..(levels.len() - 1) {
+            for s in 0..sub {
+                let f = (s as f64) / (sub as f64);
+                let w = 0.5 - 0.5 * (PI * f).cos();
+                let (a, b) = if l % 2 == 0 { (&ra, &rb) } else { (&rb, &ra) };
+                let zl = (levels[l] + f * (levels[l + 1] - levels[l])).max(z0);
+                let rs: Vec<f64> = (0..n).map(|i| a[i] * (1.0 - w) + b[i] * w).collect();
+                raw.push((zl, rs));
+            }
+        }
+        let last = if (levels.len() - 1) % 2 == 0 { ra } else { rb };
+        raw.push((if ztop > levels[3] { ztop } else { levels[3] }, last));
+        let mut dedup: Vec<(f64, Vec<f64>)> = Vec::new();
+        for (z, r) in raw {
+            if let Some(prev) = dedup.last_mut() {
+                if (prev.0 - z).abs() < 1e-9 {
+                    *prev = (z, r);
+                    continue;
+                }
+            }
+            dedup.push((z, r));
+        }
+        dedup
+            .into_iter()
+            .map(|(z, rs)| {
+                let poly: Vec<(f64, f64)> = (0..n)
+                    .map(|i| {
+                        let phi = 2.0 * PI * (i as f64) / (n as f64);
+                        (rs[i] * phi.cos(), rs[i] * phi.sin())
+                    })
+                    .collect();
+                (z, poly)
+            })
+            .collect()
+    };
+
+    // Issue #10: shell(0.01, open_top=true) and solidify on SUB=1, 2 twisted loft -> g=0
+    for sub in [1usize, 2] {
+        let outer = forma_core::primitives::make_loft(&build_sections(0.065, 0.0, 0.30, sub), n, 10).unwrap();
+        let shelled = forma_core::ops::shell_solid(&outer, 0.01, true, 11).unwrap();
+        let sh_inv = MeshInvariants::compute(&shelled);
+        assert!(sh_inv.is_valid_solid() && sh_inv.genus == 0, "Issue #10 shell SUB={sub}: {sh_inv:?}");
+
+        let solidified = forma_core::deform::solidify_mesh(&outer, 0.01, -1.0, true, 12).unwrap();
+        let so_inv = MeshInvariants::compute(&solidified);
+        assert!(so_inv.is_valid_solid() && so_inv.genus == 0, "Issue #10 solidify SUB={sub}: {so_inv:?}");
+    }
+
+    // Issue #11: outer_loft | cut(inner_loft) at SUB=7, 8 -> WT=ok NM=0 g=0
+    for sub in [7usize, 8] {
+        let outer = forma_core::primitives::make_loft(&build_sections(0.065, 0.0, 0.30, sub), n, 20).unwrap();
+        let inner = forma_core::primitives::make_loft(&build_sections(0.055, 0.01, 0.32, sub), n, 21).unwrap();
+        let cut = forma_core::boolean::boolean_op(&outer, &inner, BoolOp::Difference, None, 22).unwrap();
+        let cinv = MeshInvariants::compute(&cut);
+        assert!(cinv.is_valid_solid() && cinv.genus == 0, "Issue #11 loft cut SUB={sub}: {cinv:?}");
+    }
+}

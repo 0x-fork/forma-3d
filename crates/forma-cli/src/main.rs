@@ -13,7 +13,7 @@ use std::process::{self, Command};
 
 fn print_help() {
     println!(
-        "forma 0.4.0 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
+        "forma 0.4.1 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
          \n\
          USAGE:\n\
            forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
@@ -71,7 +71,7 @@ fn main() {
 
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
-            println!("forma 0.4.0");
+            println!("forma 0.4.1");
             return;
         }
         "spec" => {

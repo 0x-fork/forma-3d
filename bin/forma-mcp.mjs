@@ -10,7 +10,7 @@ import { extname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadForma } from "../lib/index.mjs";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 
 function buildToolsSchema(specPipe) {
   return [

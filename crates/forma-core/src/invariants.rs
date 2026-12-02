@@ -41,6 +41,8 @@ pub struct MeshInvariants {
     pub components: usize,
     pub signed_volume: f64,
     pub volume: f64,
+    #[serde(default)]
+    pub surface_area: f64,
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
     pub size: [f64; 3],
@@ -66,6 +68,7 @@ impl MeshInvariants {
         let mut degenerate_faces = 0usize;
         let mut tris = 0usize;
         let mut vol6 = 0.0f64;
+        let mut surface_area = 0.0f64;
 
         for (fi, f) in mesh.faces.iter().enumerate() {
             let fv = &f.verts;
@@ -89,7 +92,9 @@ impl MeshInvariants {
                         vol6 += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
                     }
                 }
-                if 0.5 * area_vec.len() < 1e-12 {
+                let f_area = 0.5 * area_vec.len();
+                surface_area += f_area;
+                if f_area < 1e-12 {
                     degenerate_faces += 1;
                 }
             } else {
@@ -184,6 +189,7 @@ impl MeshInvariants {
             components,
             signed_volume,
             volume: signed_volume.abs(),
+            surface_area,
             bbox_min: bmin,
             bbox_max: bmax,
             size: sz,
@@ -191,12 +197,24 @@ impl MeshInvariants {
         }
     }
 
+    /// Scale-invariant check for zero or collapsed/pancake volume (`mean thickness <= 1e-9 * bbox_diag`).
+    pub fn has_negligible_volume(&self) -> bool {
+        if !(self.signed_volume.is_finite() && self.signed_volume > 0.0) {
+            return true;
+        }
+        let diag = (self.size[0] * self.size[0] + self.size[1] * self.size[1] + self.size[2] * self.size[2]).sqrt();
+        if !(diag.is_finite() && diag > 0.0 && self.surface_area.is_finite() && self.surface_area > 0.0) {
+            return true;
+        }
+        self.volume <= 1e-9 * self.surface_area * diag
+    }
+
     pub fn is_valid_solid(&self) -> bool {
         self.watertight
             && self.consistent_winding
             && self.non_manifold_edges == 0
             && self.nan_verts == 0
-            && self.signed_volume > 1e-12
+            && !self.has_negligible_volume()
     }
 
     pub fn summary_line(&self, name: &str) -> String {

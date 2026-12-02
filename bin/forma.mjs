@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * forma-3d CLI — cross-platform pure-WASM headless 3D B-rep modeling engine.
+ * forma-3d CLI — cross-platform pure-WASM headless 3D polyhedral modeling engine.
  * Supports: eval, render, draw, spec, mcp, version, --help
  */
 
@@ -9,11 +9,11 @@ import { extname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadForma } from "../lib/index.mjs";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 
 function printHelp() {
   process.stdout.write(
-    `forma ${VERSION} (WASM) — 1.2 MB pure-Rust rewrite of headless Blender for AI agents\n\n` +
+    `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
       `  forma-3d eval [--dialect pipe|compact] [--strict] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [file|-]\n` +
       `  forma-3d render [--size 512] --out preview.png [file|-]\n` +
