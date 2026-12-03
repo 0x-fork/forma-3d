@@ -2100,9 +2100,16 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
 /// Zero cost for single-component meshes; cleanly permits valid negative-volume inner cavities
 /// (e.g. closed `shell(..., open_top=false)`) whose triangles do not intersect the outer shell.
 pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
+    check_overlapping_components(mesh) == OverlapCheck::Overlap
+}
+
+/// Multi-shell overlap check in near-linear time: shells are labelled by union-find, then a
+/// single triangle BVH finds candidate pairs across shells. A work budget bounds pathological
+/// layouts; when it runs out the result is `Unverified` instead of a multi-minute stall.
+pub fn check_overlapping_components(mesh: &PolyMesh) -> OverlapCheck {
     let n_faces = mesh.faces.len();
     if n_faces < 2 {
-        return false;
+        return OverlapCheck::Clear;
     }
 
     // 1. Sort-based face-edge Union-Find to partition connected shell components
@@ -2159,89 +2166,260 @@ pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
 
     let nc = comp_faces.len();
     if nc <= 1 {
-        return false;
+        return OverlapCheck::Clear;
     }
 
-    // 2. Per-component AABB and signed volume (fast O(N) pass)
-    let mut comp_bbs: Vec<Aabb> = Vec::with_capacity(nc);
+    // 2. Per-component signed volume and global bounds (fast O(N) pass)
     let mut comp_vols: Vec<f64> = Vec::with_capacity(nc);
     let mut global_bb = Aabb::empty();
     for c_faces in &comp_faces {
-        let mut bb = Aabb::empty();
         let mut vol6 = 0.0;
         for &fi in c_faces {
             for &vi in &mesh.faces[fi].verts {
-                bb.include(mesh.verts[vi]);
+                global_bb.include(mesh.verts[vi]);
             }
             for [a, b, c] in mesh.triangulate_face(fi) {
                 vol6 += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
             }
         }
-        global_bb.min = global_bb.min.min(bb.min);
-        global_bb.max = global_bb.max.max(bb.max);
-        comp_bbs.push(bb);
         comp_vols.push(vol6 / 6.0);
     }
-
+    if !global_bb.is_valid() {
+        return OverlapCheck::Clear;
+    }
     let mesh_scale = global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z).max(1e-9);
-    let aabb_eps = 1e-6 * mesh_scale;
 
-    // 3. Lazy per-component triangle + BVH build ONLY for components with an AABB overlap
-    let mut comp_data: Vec<Option<(Vec<Tri>, TriBvh)>> = (0..nc).map(|_| None).collect();
-    let ensure_comp = |cid: usize, comp_data: &mut [Option<(Vec<Tri>, TriBvh)>]| {
-        if comp_data[cid].is_some() {
-            return;
+    // 3. One BVH over every triangle (tagged with its shell id) instead of a shell-pair loop:
+    //    O(T log T + candidate pairs). A first pass runs in world axes; if thin diagonal shells
+    //    make the axis-aligned boxes useless, a second pass runs in the mesh's dominant frame.
+    if let Some(r) = overlap_pass(mesh, &comp_faces, &comp_vols, mesh_scale, None, OVERLAP_WORLD_BUDGET) {
+        return r;
+    }
+    let frame = dominant_edge_frame(mesh);
+    match overlap_pass(mesh, &comp_faces, &comp_vols, mesh_scale, Some(frame), OVERLAP_FRAME_BUDGET) {
+        Some(r) => r,
+        None => OverlapCheck::Unverified,
+    }
+}
+
+/// Outcome of the multi-shell overlap check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlapCheck {
+    /// No two shells cross, overlap or contain each other.
+    Clear,
+    /// At least two shells cross, overlap coplanar, or one solid sits inside another.
+    Overlap,
+    /// The work budget ran out before the mesh could be cleared (pathological shell layout).
+    Unverified,
+}
+
+/// Candidate triangle-pair / BVH-node visits allowed for the world-axis pass.
+const OVERLAP_WORLD_BUDGET: u64 = 6_000_000;
+/// Candidate visits allowed for the retry in the dominant-direction frame.
+const OVERLAP_FRAME_BUDGET: u64 = 40_000_000;
+
+/// Orthonormal frame whose first axis is the dominant direction of the mesh's longest
+/// triangle edges (power iteration on their length-weighted covariance). Deterministic.
+fn dominant_edge_frame(mesh: &PolyMesh) -> [Vec3; 3] {
+    let mut c = [[0.0f64; 3]; 3];
+    for fi in 0..mesh.faces.len() {
+        for [a, b, cc] in mesh.triangulate_face(fi) {
+            let p = [mesh.verts[a], mesh.verts[b], mesh.verts[cc]];
+            let mut best = Vec3::ZERO;
+            for k in 0..3 {
+                let e = p[(k + 1) % 3] - p[k];
+                if e.len_sq() > best.len_sq() {
+                    best = e;
+                }
+            }
+            let l = best.len();
+            if !l.is_finite() || l < 1e-300 {
+                continue;
+            }
+            let d = [best.x, best.y, best.z];
+            for (r, row) in c.iter_mut().enumerate() {
+                for (s, cell) in row.iter_mut().enumerate() {
+                    *cell += d[r] * d[s] / l;
+                }
+            }
         }
-        let mut tris = Vec::with_capacity(comp_faces[cid].len() * 2);
-        for &fi in &comp_faces[cid] {
+    }
+    let mut v = Vec3::new(0.6123, 0.5231, 0.5929).normalized();
+    for _ in 0..64 {
+        let w = Vec3::new(
+            c[0][0] * v.x + c[0][1] * v.y + c[0][2] * v.z,
+            c[1][0] * v.x + c[1][1] * v.y + c[1][2] * v.z,
+            c[2][0] * v.x + c[2][1] * v.y + c[2][2] * v.z,
+        );
+        let l = w.len();
+        if !l.is_finite() || l < 1e-300 {
+            break;
+        }
+        v = w / l;
+    }
+    let helper = if v.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let u = v.cross(helper).normalized();
+    let w = v.cross(u).normalized();
+    [v, u, w]
+}
+
+/// One pass of the multi-shell overlap check. `None` means the work budget ran out.
+fn overlap_pass(
+    mesh: &PolyMesh,
+    comp_faces: &[Vec<usize>],
+    comp_vols: &[f64],
+    mesh_scale: f64,
+    frame: Option<[Vec3; 3]>,
+    budget: u64,
+) -> Option<OverlapCheck> {
+    let nc = comp_faces.len();
+    let aabb_eps = 1e-6 * mesh_scale;
+    let xf = |p: Vec3| -> Vec3 {
+        match &frame {
+            Some(f) => Vec3::new(p.dot(f[0]), p.dot(f[1]), p.dot(f[2])),
+            None => p,
+        }
+    };
+
+    // Shell id rides in `tag_idx`; `first_tri[c]` is the first triangle of shell c.
+    let mut tris: Vec<Tri> = Vec::with_capacity(mesh.faces.len() * 2);
+    let mut first_tri: Vec<u32> = vec![u32::MAX; nc];
+    for (cid, c_faces) in comp_faces.iter().enumerate() {
+        for &fi in c_faces {
             for [a, b, c] in mesh.triangulate_face(fi) {
-                if let Some(t) = Tri::from_verts(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0) {
+                if let Some(t) = Tri::from_verts(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]), cid as u32, 0, 0) {
+                    if first_tri[cid] == u32::MAX {
+                        first_tri[cid] = tris.len() as u32;
+                    }
                     tris.push(t);
                 }
             }
         }
-        let bvh = TriBvh::build(&tris);
-        comp_data[cid] = Some((tris, bvh));
-    };
+    }
+    let bvh = TriBvh::build(&tris);
+    let mut work: u64 = 0;
 
+    // Triangle-triangle crossing or coplanar face overlap between different shells
     let mut hits: Vec<u32> = Vec::with_capacity(32);
-    for ci in 0..nc {
-        for cj in (ci + 1)..nc {
-            if !comp_bbs[ci].overlaps(&comp_bbs[cj], aabb_eps) {
+    for (i, ta) in tris.iter().enumerate() {
+        bvh.query_aabb(&ta.aabb, aabb_eps, &mut hits);
+        work += hits.len() as u64 + 1;
+        for &j in &hits {
+            let j = j as usize;
+            if j <= i {
                 continue;
             }
-            ensure_comp(ci, &mut comp_data);
-            ensure_comp(cj, &mut comp_data);
-            let (tris_i, bvh_i) = comp_data[ci].as_ref().unwrap();
-            let (tris_j, bvh_j) = comp_data[cj].as_ref().unwrap();
+            let tb = &tris[j];
+            if tb.tag_idx != ta.tag_idx && tris_overlap_3d(ta, tb, mesh_scale) {
+                return Some(OverlapCheck::Overlap);
+            }
+        }
+        if work > budget {
+            return None;
+        }
+    }
 
-            // Check triangle-triangle crossing or coplanar face overlap
-            for ta in tris_i {
-                bvh_j.query_aabb(&ta.aabb, aabb_eps, &mut hits);
-                for &tb_idx in &hits {
-                    if tris_overlap_3d(ta, &tris_j[tb_idx as usize], mesh_scale) {
-                        return true;
+    // Solid-inside-solid full containment (valid negative-volume inner cavities are skipped):
+    // one ray per positive shell through the shared BVH, crossing parity counted per other shell.
+    const RAYS: [Vec3; 3] = [
+        Vec3 { x: 0.7310552815, y: 0.5178911243, z: 0.4442371891 },
+        Vec3 { x: 0.3917284512, y: 0.8129471638, z: 0.4309184726 },
+        Vec3 { x: 0.5521938476, y: 0.2917463851, z: 0.7809815432 },
+    ];
+    let n_pos = comp_vols.iter().filter(|v| **v > 1e-12).count();
+    if n_pos < 2 {
+        return Some(OverlapCheck::Clear);
+    }
+    let mut crossings: Vec<u32> = vec![0; nc];
+    let mut touched: Vec<u32> = Vec::new();
+    let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+    for ci in 0..nc {
+        if comp_vols[ci] <= 1e-12 || first_tri[ci] == u32::MAX {
+            continue;
+        }
+        let p = tris[first_tri[ci] as usize].centroid;
+        let mut resolved = false;
+        for ray_dir in &RAYS {
+            let inv_dir = Vec3::new(1.0 / ray_dir.x, 1.0 / ray_dir.y, 1.0 / ray_dir.z);
+            for &t in &touched {
+                crossings[t as usize] = 0;
+            }
+            touched.clear();
+            let mut grazing = false;
+            stack.clear();
+            if !bvh.nodes.is_empty() {
+                stack.push(0);
+            }
+            'walk: while let Some(ni) = stack.pop() {
+                work += 1;
+                let node = &bvh.nodes[ni as usize];
+                if !ray_hits_aabb(p, inv_dir, &node.aabb) {
+                    continue;
+                }
+                if node.count > 0 {
+                    let s = node.left as usize;
+                    let e = s + node.count as usize;
+                    for &ti in &bvh.indices[s..e] {
+                        let t = &tris[ti as usize];
+                        let cj = t.tag_idx as usize;
+                        if cj == ci || comp_vols[cj] <= 1e-12 {
+                            continue;
+                        }
+                        if !ray_hits_aabb_padded(p, inv_dir, &t.aabb, 1e-4) {
+                            continue;
+                        }
+                        match ray_tri_intersect(p, *ray_dir, t.v[0], t.v[1], t.v[2]) {
+                            RayHit::Hit => {
+                                if crossings[cj] == 0 {
+                                    touched.push(cj as u32);
+                                }
+                                crossings[cj] += 1;
+                            }
+                            RayHit::Graze => {
+                                grazing = true;
+                                break 'walk;
+                            }
+                            RayHit::Miss => {}
+                        }
                     }
+                } else {
+                    stack.push(node.left);
+                    stack.push(node.right);
                 }
             }
-
-            // Check solid-inside-solid full containment (skip valid negative-volume inner cavities!)
-            if comp_vols[ci] > 1e-12 && comp_vols[cj] > 1e-12 {
-                if let Some(t0) = tris_i.first() {
-                    if bvh_j.point_inside(tris_j, t0.centroid) {
-                        return true;
-                    }
+            if work > budget {
+                return None;
+            }
+            if !grazing {
+                resolved = true;
+                break;
+            }
+        }
+        if resolved {
+            if touched.iter().any(|&t| crossings[t as usize] & 1 == 1) {
+                return Some(OverlapCheck::Overlap);
+            }
+        } else {
+            // Every ray grazed an edge or vertex: exact generalized winding number per shell.
+            work += tris.len() as u64;
+            if work > budget {
+                return None;
+            }
+            let mut wn: Vec<f64> = vec![0.0; nc];
+            for t in &tris {
+                let cj = t.tag_idx as usize;
+                if cj == ci || comp_vols[cj] <= 1e-12 {
+                    continue;
                 }
-                if let Some(t0) = tris_j.first() {
-                    if bvh_i.point_inside(tris_i, t0.centroid) {
-                        return true;
-                    }
-                }
+                wn[cj] += winding_number(std::slice::from_ref(t), p);
+            }
+            if wn.iter().any(|w| w.abs() > 0.5) {
+                return Some(OverlapCheck::Overlap);
             }
         }
     }
 
-    false
+    Some(OverlapCheck::Clear)
 }
 
 /// Fast BVH-accelerated geometric self-intersection detector for a single mesh.

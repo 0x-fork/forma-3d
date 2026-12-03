@@ -269,11 +269,25 @@ impl Scene {
                     reason: format!("zero or negligible volume solid (vol={:.3e})", inv.signed_volume),
                 });
             }
-            if inv.components > 1 && crate::boolean::has_overlapping_components(&mesh) {
+            let overlap = if inv.components > 1 {
+                crate::boolean::check_overlapping_components(&mesh)
+            } else {
+                crate::boolean::OverlapCheck::Clear
+            };
+            if overlap == crate::boolean::OverlapCheck::Overlap {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
                         "overlapping/self-intersecting multi-shell mesh ({} components overlap; use union=true or separate instances)",
+                        inv.components
+                    ),
+                });
+            }
+            if overlap == crate::boolean::OverlapCheck::Unverified {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: format!(
+                        "shell overlap check exceeded its work budget ({} shells too densely interleaved to verify; union or split the part, or run without --strict)",
                         inv.components
                     ),
                 });
@@ -550,10 +564,21 @@ impl Scene {
                     inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
                 ));
             }
-            if inv.components > 1 && crate::boolean::has_overlapping_components(mesh) {
+            let overlap = if inv.components > 1 {
+                crate::boolean::check_overlapping_components(mesh)
+            } else {
+                crate::boolean::OverlapCheck::Clear
+            };
+            if overlap == crate::boolean::OverlapCheck::Overlap {
                 all_manifold = false;
                 warnings.push(format!(
                     "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
+                    inv.components
+                ));
+            }
+            if overlap == crate::boolean::OverlapCheck::Unverified {
+                warnings.push(format!(
+                    "part '{name}': shell overlap check skipped, work budget exceeded ({} shells too densely interleaved to verify)",
                     inv.components
                 ));
             }
