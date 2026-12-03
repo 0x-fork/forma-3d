@@ -19,7 +19,7 @@ Check that `npx forma-3d` runs cleanly:
 npx -y forma-3d --version
 ```
 
-You should see `forma 0.4.2`.
+You should see `forma 0.4.3`.
 
 ## Step 1: Create and verify a base plate
 
