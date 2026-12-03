@@ -35,6 +35,7 @@ pub enum SceneError {
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PolyMesh>>,
+    last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
 }
@@ -200,6 +201,7 @@ impl Scene {
     pub fn push_undo(&mut self) {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
+            last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
         });
@@ -218,6 +220,7 @@ impl Scene {
             name.to_string(),
             SceneSnapshot {
                 parts: self.parts.clone(),
+                last_modified: self.last_modified.clone(),
                 op_counter: self.op_counter,
                 unit: self.unit,
             },
@@ -232,6 +235,7 @@ impl Scene {
             .ok_or_else(|| SceneError::UnknownCheckpoint(name.to_string()))?;
         self.push_undo();
         self.parts = snap.parts;
+        self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         Ok(())
@@ -240,6 +244,7 @@ impl Scene {
     pub fn undo(&mut self) -> Result<(), SceneError> {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
+        self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         Ok(())
@@ -346,7 +351,11 @@ impl Scene {
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
         self.parts
             .remove(name)
-            .map(|_| ())
+            .map(|_| {
+                if self.last_modified.as_deref() == Some(name) {
+                    self.last_modified = None;
+                }
+            })
             .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
     }
 

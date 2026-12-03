@@ -15,10 +15,10 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--dialect pipe|compact] [--strict] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [file|-]\n` +
+      `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [file|-]\n` +
       `  forma-3d render [--size 512] --out preview.png [file|-]\n` +
       `  forma-3d draw --out blueprint.svg [file|-]\n` +
-      `  forma-3d spec [--dialect pipe|compact] [--gbnf]\n` +
+      `  forma-3d spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n` +
       `  forma-3d mcp\n` +
       `  forma-3d --version\n`
   );
@@ -55,14 +55,20 @@ async function main() {
   if (cmd === "spec") {
     let dialect = "pipe";
     let gbnf = false;
+    let topic = null;
     for (let i = 1; i < args.length; i++) {
       if ((args[i] === "--dialect" || args[i] === "-d") && i + 1 < args.length) {
         dialect = args[++i];
+      } else if ((args[i] === "--topic" || args[i] === "-t") && i + 1 < args.length) {
+        topic = args[++i];
       } else if (args[i] === "--gbnf") {
         gbnf = true;
+      } else if (!args[i].startsWith("-") && topic === null) {
+        topic = args[i];
       }
     }
-    process.stdout.write(engine.spec({ dialect, gbnf }) + "\n");
+    const out = topic !== null ? engine.specTopic(topic) : engine.spec({ dialect, gbnf });
+    process.stdout.write(out + "\n");
     return;
   }
 
@@ -74,6 +80,7 @@ async function main() {
   let dialect = "pipe";
   let strict = true;
   let asJson = false;
+  let exportScene = false;
   let outPath = null;
   let renderPath = null;
   let drawPath = null;
@@ -94,13 +101,20 @@ async function main() {
     } else if (a === "--draw") {
       drawPath = args[++i];
     } else if (a === "--size") {
-      renderSize = Number.parseInt(args[++i], 10) || 512;
+      const parsed = Number.parseInt(args[++i], 10);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        process.stderr.write("ERR: --size requires a positive integer\n");
+        process.exit(2);
+      }
+      renderSize = parsed;
     } else if (a === "--strict") {
       strict = true;
     } else if (a === "--no-strict") {
       strict = false;
     } else if (a === "--json") {
       asJson = true;
+    } else if (a === "--scene") {
+      exportScene = true;
     } else {
       inFile = a;
     }
@@ -116,8 +130,9 @@ async function main() {
     obs.text = obs.text.replace("[0.00ms]", `[${ms.toFixed(2)}ms]`);
 
     if (outPath) {
-      const ext = extname(outPath).replace(/^\./, "").toLowerCase();
-      const bytes = session.exportBytes(ext);
+      const bytes = exportScene
+        ? session.exportSceneBytes()
+        : session.exportBytes(extname(outPath).replace(/^\./, "").toLowerCase());
       await writeFile(outPath, bytes);
     }
     if (renderPath) {

@@ -450,12 +450,28 @@ impl PolyMesh {
     pub fn triangulated(&self) -> PolyMesh {
         let mut out = PolyMesh::new();
         out.verts = self.verts.clone();
+        out.materials = self.materials.clone();
+        out.smooth_angle_deg = self.smooth_angle_deg;
+        out.weighted_normals = self.weighted_normals;
         out.next_lineage = self.next_lineage;
         for (fi, f) in self.faces.iter().enumerate() {
-            for tri in self.triangulate_face(fi) {
-                let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
-                nf.tags = f.tags.clone();
-                out.faces.push(nf);
+            let has_uvs = f.uvs.len() == f.verts.len();
+            if has_uvs {
+                for [ca, cb, cc] in self.triangulate_face_corners(fi) {
+                    let tri = [f.verts[ca], f.verts[cb], f.verts[cc]];
+                    let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
+                    nf.tags = f.tags.clone();
+                    nf.mat_id = f.mat_id;
+                    nf.uvs = vec![f.uvs[ca], f.uvs[cb], f.uvs[cc]];
+                    out.faces.push(nf);
+                }
+            } else {
+                for tri in self.triangulate_face(fi) {
+                    let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
+                    nf.tags = f.tags.clone();
+                    nf.mat_id = f.mat_id;
+                    out.faces.push(nf);
+                }
             }
         }
         out
@@ -618,6 +634,11 @@ impl PolyMesh {
     pub fn append_mesh(&mut self, other: &PolyMesh) {
         let offset = self.verts.len();
         self.verts.extend_from_slice(&other.verts);
+        let default_other_mat = if other.materials.is_empty() && !self.materials.is_empty() && !other.faces.is_empty() {
+            Some(self.add_material(Material::default()))
+        } else {
+            None
+        };
         let mat_remap: Vec<u16> = if other.materials.is_empty() {
             Vec::new()
         } else {
@@ -633,6 +654,8 @@ impl PolyMesh {
             }
             if !mat_remap.is_empty() {
                 nf.mat_id = mat_remap.get(nf.mat_id as usize).copied().unwrap_or(0);
+            } else if let Some(def_id) = default_other_mat {
+                nf.mat_id = def_id;
             }
             nf.lineage = self.alloc_lineage();
             self.faces.push(nf);

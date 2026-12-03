@@ -28,8 +28,13 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "inspect",
-      description: "Compact bbox, volume, manifold invariants, and semantic face tags.",
-      inputSchema: { type: "object", properties: {} },
+      description: "Scene invariants/tags, or domain spec if topic set.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          topic: { type: "string" },
+        },
+      },
     },
     {
       name: "tx",
@@ -51,6 +56,7 @@ function buildToolsSchema(specPipe) {
         properties: {
           path: { type: "string" },
           part: { type: "string" },
+          scene: { type: "boolean" },
           size: { type: "integer" },
         },
         required: ["path"],
@@ -59,7 +65,7 @@ function buildToolsSchema(specPipe) {
   ];
 }
 
-async function handleToolCall(session, name, args) {
+async function handleToolCall(engine, session, name, args) {
   try {
     if (name === "eval") {
       if (typeof args?.code !== "string") {
@@ -73,6 +79,9 @@ async function handleToolCall(session, name, args) {
       return [false, text];
     }
     if (name === "inspect") {
+      if (typeof args?.topic === "string" && args.topic.trim().length > 0) {
+        return [false, engine.specTopic(args.topic)];
+      }
       const obs = session.inspect();
       return [false, obs.text];
     }
@@ -87,6 +96,12 @@ async function handleToolCall(session, name, args) {
         return [true, "ERR: missing 'path'"];
       }
       const p = args.path;
+      if (args.scene === true) {
+        const bytes = session.exportSceneBytes();
+        await writeFile(p, bytes);
+        const partsCount = Object.keys(session.inspect().parts ?? {}).length;
+        return [false, `OK exported multi-node scene '${p}' (${bytes.length} bytes, parts=${partsCount})`];
+      }
       const part = typeof args.part === "string" ? args.part : "";
       const ext = extname(p).replace(/^\./, "").toLowerCase();
       const size = Number.isInteger(args.size) ? args.size : 512;
@@ -157,7 +172,7 @@ async function runServer() {
     } else if (method === "tools/call") {
       const name = req.params?.name ?? "";
       const args = req.params?.arguments ?? {};
-      const [isError, text] = await handleToolCall(session, name, args);
+      const [isError, text] = await handleToolCall(engine, session, name, args);
       send({
         jsonrpc: "2.0",
         id,
