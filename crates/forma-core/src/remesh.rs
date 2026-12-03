@@ -68,25 +68,31 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
             let inv_det = 1.0 / det;
             let d1x = v1.x - v0.x;
             let d2x = v2.x - v0.x;
+            let delta = if det < 0.0 { 1 } else { -1 };
+
+            let a_u = d2z * inv_det;
+            let b_u = -d2y * inv_det;
+            let a_v = -d1z * inv_det;
+            let b_v = d1y * inv_det;
+            let du_dy = a_u * h;
+            let dv_dy = a_v * h;
+            let ry0 = (origin.y + eps_y - v0.y) + (y0 as f64) * h;
+            let rz_base = origin.z + eps_z - v0.z;
+            let u_base = ry0 * a_u;
+            let v_base = ry0 * a_v;
 
             for iz in z0..=z1 {
-                let pz = origin.z + (iz as f64) * h + eps_z;
-                let rz = pz - v0.z;
+                let rz = rz_base + (iz as f64) * h;
+                let mut u = u_base + rz * b_u;
+                let mut v = v_base + rz * b_v;
                 let row_off = iz * ny;
                 for iy in y0..=y1 {
-                    let py = origin.y + (iy as f64) * h + eps_y;
-                    let ry = py - v0.y;
-                    let u = (ry * d2z - rz * d2y) * inv_det;
-                    if u < 0.0 || u > 1.0 {
-                        continue;
+                    if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                        let x_hit = v0.x + u * d1x + v * d2x;
+                        scanlines[row_off + iy].push((x_hit, delta));
                     }
-                    let v = (d1y * rz - d1z * ry) * inv_det;
-                    if v < 0.0 || u + v > 1.0 {
-                        continue;
-                    }
-                    let x_hit = v0.x + u * d1x + v * d2x;
-                    let delta = if det < 0.0 { 1 } else { -1 };
-                    scanlines[row_off + iy].push((x_hit, delta));
+                    u += du_dy;
+                    v += dv_dy;
                 }
             }
         }

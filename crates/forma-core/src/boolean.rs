@@ -218,7 +218,7 @@ impl TriBvh {
             stack.push(0);
             while let Some(ni) = stack.pop() {
                 let node = &self.nodes[ni as usize];
-                let node_pad = 1e-4_f64.max(1e-5 * node.aabb.size().len());
+                let node_pad = aabb_ray_pad(&node.aabb);
                 if !ray_hits_aabb_padded(p, inv_dir, &node.aabb, node_pad) {
                     continue;
                 }
@@ -227,7 +227,7 @@ impl TriBvh {
                     let e = s + node.count as usize;
                     for &ti in &self.indices[s..e] {
                         let t = &tris[ti as usize];
-                        let tri_pad = 1e-4_f64.max(1e-5 * t.aabb.size().len());
+                        let tri_pad = aabb_ray_pad(&t.aabb);
                         if !ray_hits_aabb_padded(p, inv_dir, &t.aabb, tri_pad) {
                             continue;
                         }
@@ -272,19 +272,31 @@ fn ray_hits_aabb(p: Vec3, inv_d: Vec3, bb: &Aabb) -> bool {
     tmax >= tmin.max(0.0) - 1e-9
 }
 
+/// Exact equivalent of `1e-4_f64.max(1e-5 * bb.size().len())` without calling `sqrt()`
+/// when `len_sq <= 100.0` (the 99.9% case in normalized CSG space).
+#[inline]
+fn aabb_ray_pad(bb: &Aabb) -> f64 {
+    let len_sq = bb.size().len_sq();
+    if len_sq > 100.0 {
+        1e-5 * len_sq.sqrt()
+    } else {
+        1e-4
+    }
+}
+
 /// Conservative padded slab test (pad >> all ray_tri_intersect tolerances) used as a
 /// pure Miss-prefilter: never rejects a triangle that could report Hit or Graze.
 #[inline]
 fn ray_hits_aabb_padded(p: Vec3, inv_d: Vec3, bb: &Aabb, pad: f64) -> bool {
-    let tx0 = (bb.min.x - pad - p.x) * inv_d.x;
-    let tx1 = (bb.max.x + pad - p.x) * inv_d.x;
-    let ty0 = (bb.min.y - pad - p.y) * inv_d.y;
-    let ty1 = (bb.max.y + pad - p.y) * inv_d.y;
-    let tz0 = (bb.min.z - pad - p.z) * inv_d.z;
-    let tz1 = (bb.max.z + pad - p.z) * inv_d.z;
-    let tmin = tx0.max(ty0).max(tz0);
+    let tx0 = (bb.min.x - p.x - pad) * inv_d.x;
+    let tx1 = (bb.max.x - p.x + pad) * inv_d.x;
+    let ty0 = (bb.min.y - p.y - pad) * inv_d.y;
+    let ty1 = (bb.max.y - p.y + pad) * inv_d.y;
+    let tz0 = (bb.min.z - p.z - pad) * inv_d.z;
+    let tz1 = (bb.max.z - p.z + pad) * inv_d.z;
+    let tmin = tx0.max(ty0).max(tz0).max(0.0);
     let tmax = tx1.min(ty1).min(tz1);
-    tmax >= tmin.max(0.0)
+    tmax >= tmin
 }
 
 enum RayHit {
@@ -325,20 +337,27 @@ fn ray_tri_intersect(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Ray
     RayHit::Hit
 }
 
+/// Half solid angle `atan2(det, denom)` subtended by triangle `t` at `p`
+/// (Van Oosterom & Strackee; sum over a closed mesh equals `2*PI * winding_number`).
+#[inline]
+fn tri_half_solid_angle(t: &Tri, p: Vec3) -> f64 {
+    let a = t.v[0] - p;
+    let b = t.v[1] - p;
+    let c = t.v[2] - p;
+    let la = a.len();
+    let lb = b.len();
+    let lc = c.len();
+    let det = a.dot(b.cross(c));
+    let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+    det.atan2(denom)
+}
+
 fn winding_number(tris: &[Tri], p: Vec3) -> f64 {
     let mut sum = 0.0;
     for t in tris {
-        let a = t.v[0] - p;
-        let b = t.v[1] - p;
-        let c = t.v[2] - p;
-        let la = a.len();
-        let lb = b.len();
-        let lc = c.len();
-        let det = a.dot(b.cross(c));
-        let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-        sum += 2.0 * det.atan2(denom);
+        sum += tri_half_solid_angle(t, p);
     }
-    sum / (4.0 * PI)
+    sum / (2.0 * PI)
 }
 
 /// Compute the 1D interval `[min, max]` along `dir` where triangle `v` intersects a plane
@@ -921,76 +940,108 @@ fn process_csg_side(
     out_tris
 }
 
-fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_id: u32) -> (PolyMesh, usize) {
-    // Merge material palettes from A and B
-    let mut merged_mats = a.materials.clone();
-    let mut b_mat_remap: Vec<u16> = Vec::new();
-    if !b.materials.is_empty() {
-        if merged_mats.is_empty() && !a.faces.is_empty() {
-            merged_mats.push(crate::mesh::Material::default());
-        }
-        for bm in &b.materials {
-            if let Some(pos) = merged_mats.iter().position(|m| m == bm) {
-                b_mat_remap.push(pos as u16);
-            } else {
-                let idx = merged_mats.len() as u16;
-                merged_mats.push(bm.clone());
-                b_mat_remap.push(idx);
+/// Precomputed operand-A state (`tris_a`, `bvh_a`, material remap, tag table prefix) so
+/// perturbation retries only re-triangulate and re-index perturbed operand B.
+struct PreparedCsgA<'a> {
+    a: &'a PolyMesh,
+    tris_a: Vec<Tri>,
+    bvh_a: TriBvh,
+    tag_table: Vec<SmallVec<[String; 2]>>,
+    tag_table_a_len: usize,
+    merged_mats: Vec<crate::mesh::Material>,
+    b_mat_remap: Vec<u16>,
+}
+
+impl<'a> PreparedCsgA<'a> {
+    fn new(a: &'a PolyMesh, b: &PolyMesh) -> Self {
+        // Merge material palettes from A and B (invariant across vertex perturbations of B)
+        let mut merged_mats = a.materials.clone();
+        let mut b_mat_remap: Vec<u16> = Vec::new();
+        if !b.materials.is_empty() {
+            if merged_mats.is_empty() && !a.faces.is_empty() {
+                merged_mats.push(crate::mesh::Material::default());
+            }
+            for bm in &b.materials {
+                if let Some(pos) = merged_mats.iter().position(|m| m == bm) {
+                    b_mat_remap.push(pos as u16);
+                } else {
+                    let idx = merged_mats.len() as u16;
+                    merged_mats.push(bm.clone());
+                    b_mat_remap.push(idx);
+                }
             }
         }
+
+        let mut tag_table: Vec<SmallVec<[String; 2]>> = Vec::with_capacity(16);
+        let tris_a = extract_tris(a, None, &[], &mut tag_table);
+        let tag_table_a_len = tag_table.len();
+        let bvh_a = TriBvh::build(&tris_a);
+
+        Self {
+            a,
+            tris_a,
+            bvh_a,
+            tag_table,
+            tag_table_a_len,
+            merged_mats,
+            b_mat_remap,
+        }
     }
 
-    let mut tag_table: Vec<SmallVec<[String; 2]>> = Vec::with_capacity(16);
-    let tris_a = extract_tris(a, None, &[], &mut tag_table);
-    let tris_b = extract_tris(b, b_tag, &b_mat_remap, &mut tag_table);
-    if tris_a.is_empty() {
-        let m = match op {
-            BoolOp::Union => b.clone(),
-            BoolOp::Difference | BoolOp::Intersect => PolyMesh::new(),
-        };
-        let bad = count_bad_edges(&m);
-        return (m, bad);
-    }
-    if tris_b.is_empty() {
-        let m = match op {
-            BoolOp::Union | BoolOp::Difference => a.clone(),
-            BoolOp::Intersect => PolyMesh::new(),
-        };
-        let bad = count_bad_edges(&m);
-        return (m, bad);
-    }
+    fn run(&mut self, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_id: u32) -> (PolyMesh, usize) {
+        if self.tris_a.is_empty() {
+            let m = match op {
+                BoolOp::Union => b.clone(),
+                BoolOp::Difference | BoolOp::Intersect => PolyMesh::new(),
+            };
+            let bad = count_bad_edges(&m);
+            return (m, bad);
+        }
 
-    let bvh_a = TriBvh::build(&tris_a);
-    let bvh_b = TriBvh::build(&tris_b);
+        self.tag_table.truncate(self.tag_table_a_len);
+        let tris_b = extract_tris(b, b_tag, &self.b_mat_remap, &mut self.tag_table);
+        if tris_b.is_empty() {
+            let m = match op {
+                BoolOp::Union | BoolOp::Difference => self.a.clone(),
+                BoolOp::Intersect => PolyMesh::new(),
+            };
+            let bad = count_bad_edges(&m);
+            return (m, bad);
+        }
 
-    // Only spawn an OS thread for very large meshes (>=8,000 tris) on native targets (never wasm32).
-    #[cfg(not(target_arch = "wasm32"))]
-    let out_tris = if tris_a.len() + tris_b.len() >= 8_000 {
-        std::thread::scope(|s| {
-            let h_b = s.spawn(|| process_csg_side(&tris_b, &tris_a, &bvh_a, op, false));
-            let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
-            // A panic on the worker side must not turn into a silently missing half of the result.
-            let out_b = h_b.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        let bvh_b = TriBvh::build(&tris_b);
+        let tris_a = &self.tris_a;
+        let bvh_a = &self.bvh_a;
+
+        // Only spawn an OS thread for very large meshes (>=8,000 tris) on native targets (never wasm32).
+        #[cfg(not(target_arch = "wasm32"))]
+        let out_tris = if tris_a.len() + tris_b.len() >= 8_000 {
+            std::thread::scope(|s| {
+                let h_b = s.spawn(|| process_csg_side(&tris_b, tris_a, bvh_a, op, false));
+                let mut out_a = process_csg_side(tris_a, &tris_b, &bvh_b, op, true);
+                // A panic on the worker side must not turn into a silently missing half of the result.
+                let out_b = h_b.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+                out_a.extend(out_b);
+                out_a
+            })
+        } else {
+            let mut out_a = process_csg_side(tris_a, &tris_b, &bvh_b, op, true);
+            let out_b = process_csg_side(&tris_b, tris_a, bvh_a, op, false);
             out_a.extend(out_b);
             out_a
-        })
-    } else {
-        let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
-        let out_b = process_csg_side(&tris_b, &tris_a, &bvh_a, op, false);
-        out_a.extend(out_b);
-        out_a
-    };
-    #[cfg(target_arch = "wasm32")]
-    let out_tris = {
-        let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
-        let out_b = process_csg_side(&tris_b, &tris_a, &bvh_a, op, false);
-        out_a.extend(out_b);
-        out_a
-    };
+        };
+        #[cfg(target_arch = "wasm32")]
+        let out_tris = {
+            let mut out_a = process_csg_side(tris_a, &tris_b, &bvh_b, op, true);
+            let out_b = process_csg_side(&tris_b, tris_a, bvh_a, op, false);
+            out_a.extend(out_b);
+            out_a
+        };
 
-    let (mut m, bad) = assemble_clean_mesh(out_tris, &tag_table, op_id);
-    m.materials = merged_mats;
-    (m, bad)
+        let (mut m, bad) = assemble_clean_mesh(out_tris, &self.tag_table, op_id);
+        m.materials = self.merged_mats.clone();
+        (m, bad)
+    }
 }
 
 fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>], op_id: u32) -> (PolyMesh, usize) {
@@ -2125,7 +2176,8 @@ fn boolean_op_unchecked(
     };
 
     let tag_str = b_name.map(|n| format!("bool:{n}"));
-    let (res, _) = run_bvh_csg(a_ref, b_ref, op, tag_str.as_deref(), op_id);
+    let mut prep_a = PreparedCsgA::new(a_ref, b_ref);
+    let (res, _) = prep_a.run(b_ref, op, tag_str.as_deref(), op_id);
     let bad0 = count_bad_or_unoriented_edges(&res);
     if bad0 == 0 && !res.faces.is_empty() {
         return Ok(unnormalize(res));
@@ -2146,18 +2198,23 @@ fn boolean_op_unchecked(
     ];
     let mut best = res;
     let mut best_bad = bad0;
+    let c = b_ref.aabb().center();
+    let mut bp = b_ref.clone();
 
     for (shift, sc, (rx, ry, rz)) in perturbations {
-        let mut bp = b_ref.clone();
-        let c = bp.aabb().center();
-        for v in &mut bp.verts {
-            let mut rel = (*v - c) * sc;
-            if rx != 0.0 || ry != 0.0 || rz != 0.0 {
-                rel = rel.rotate_euler_xyz_deg(rx, ry, rz);
+        let rot = if rx != 0.0 || ry != 0.0 || rz != 0.0 {
+            Some(Vec3::euler_xyz_deg_matrix(rx, ry, rz))
+        } else {
+            None
+        };
+        for (dst, &src) in bp.verts.iter_mut().zip(&b_ref.verts) {
+            let mut rel = (src - c) * sc;
+            if let Some(ref m) = rot {
+                rel = rel.mul_mat3(m);
             }
-            *v = c + rel + shift;
+            *dst = c + rel + shift;
         }
-        let (cand, _) = run_bvh_csg(a_ref, &bp, op, tag_str.as_deref(), op_id);
+        let (cand, _) = prep_a.run(&bp, op, tag_str.as_deref(), op_id);
         let bad = count_bad_or_unoriented_edges(&cand);
         if bad == 0 && !cand.faces.is_empty() {
             // The tool was nudged by up to ~1e-4 of its size. A cut/intersect result no thicker
@@ -2766,9 +2823,10 @@ fn overlap_pass(
                 if cj == ci || comp_vols[cj] <= 1e-12 {
                     continue;
                 }
-                wn[cj] += winding_number(std::slice::from_ref(t), p);
+                wn[cj] += tri_half_solid_angle(t, p);
             }
-            if wn.iter().any(|w| w.abs() > 0.5) {
+            let inv_2pi = 1.0 / (2.0 * PI);
+            if wn.iter().any(|w| (w * inv_2pi).abs() > 0.5) {
                 return Some(OverlapCheck::Overlap);
             }
         }

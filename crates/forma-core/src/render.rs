@@ -63,10 +63,10 @@ impl Framebuffer {
         vp: (i32, i32, i32, i32), // (x0, y0, x1, y1)
     ) {
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
-        if area.abs() < 1e-4 {
+        let abs_area = area.abs();
+        if abs_area < 1e-4 {
             return;
         }
-        let inv_area = 1.0 / area;
 
         let min_x = p0[0].min(p1[0]).min(p2[0]).floor() as i32;
         let max_x = p0[0].max(p1[0]).max(p2[0]).ceil() as i32;
@@ -81,8 +81,8 @@ impl Framebuffer {
             return;
         }
 
-        let sign = if area > 0.0 { 1.0 } else { -1.0 };
-        let inv_area_s = inv_area * sign;
+        let sign = area.signum();
+        let inv_area_s = 1.0 / abs_area;
 
         // Precompute exact partial derivatives of w0, w1, w2 wrt px and py (Pineda half-space rasterizer)
         // w0(px,py) = ((p1.x - px)*(p2.y - py) - (p2.x - px)*(p1.y - py)) * sign
@@ -95,8 +95,8 @@ impl Framebuffer {
         let e2_dy = (p1[0] - p0[0]) * sign;
 
         let z0_s = p0[2];
-        let dz_da = p1[2] - p0[2];
-        let dz_db = p2[2] - p0[2];
+        let dz_dw1 = (p1[2] - p0[2]) * inv_area_s;
+        let dz_dw2 = (p2[2] - p0[2]) * inv_area_s;
 
         let px0 = x0 as f32 + 0.5;
         let py0 = y0 as f32 + 0.5;
@@ -111,9 +111,7 @@ impl Framebuffer {
             let mut w2 = w2_row;
             for x in x0..=x1 {
                 if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    let b = w1 * inv_area_s;
-                    let c = w2 * inv_area_s;
-                    let z = z0_s + b * dz_da + c * dz_db;
+                    let z = z0_s + w1 * dz_dw1 + w2 * dz_dw2;
                     let pi = row + x as usize;
                     if z < self.zbuf[pi] {
                         self.zbuf[pi] = z;
@@ -307,6 +305,7 @@ fn render_views_to_png(
         let u_span = (u_max - u_min).max(1e-4);
         let v_span = (v_max - v_min).max(1e-4);
         let d_span = (d_max - d_min).max(1e-4);
+        let inv_d_span = 1.0 / d_span;
         let label_pad = 22.0f64.min(vph * 0.12);
         let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
         let cx = vp.0 as f64 + 0.5 * vpw;
@@ -315,7 +314,7 @@ fn render_views_to_png(
         let project = |p: Vec3| -> [f32; 3] {
             let sx = cx + (p.dot(cam.right) - u_mid) * scale;
             let sy = cy - (p.dot(cam.up) - v_mid) * scale;
-            let sz = (p.dot(cam.fwd) - d_min) / d_span;
+            let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
             [sx as f32, sy as f32, sz as f32]
         };
 
@@ -498,7 +497,7 @@ fn apply_ssao_and_silhouettes(fb: &mut Framebuffer, vp: (i32, i32, i32, i32)) {
                 fb.rgb[ci + 2] = ((fb.rgb[ci + 2] as u16 * 3 + 52 * 5) / 8) as u8;
             } else if occl > 0.0 {
                 // Subtle cavity darkening in holes, grooves, and bevel seams
-                let factor = (1.0 - (occl * 2.8).min(0.32)).max(0.68);
+                let factor = 1.0 - (occl * 2.8).min(0.32);
                 fb.rgb[ci] = (fb.rgb[ci] as f32 * factor) as u8;
                 fb.rgb[ci + 1] = (fb.rgb[ci + 1] as f32 * factor) as u8;
                 fb.rgb[ci + 2] = (fb.rgb[ci + 2] as f32 * factor) as u8;
