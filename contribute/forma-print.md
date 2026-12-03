@@ -34,7 +34,7 @@
 | `formlabs_fuse_1p` | SLS | Laser Powder Bed | `165 × 165 × 300` | `~110 µm` laser | Zero supports; requires powder escape holes & ≥0.5 mm clearance |
 
 > [!NOTE]
-> **Critical Unit Bridge (`meters` → `millimeters`):** Core Forma uses Z-up **meters** (`3MF` writes `unit="meter"`, `STEP` writes `SI_UNIT($,.METRE.)`), whereas slicers expect **millimeters**. `forma-print` should expose `--unit m|mm|auto` / `--scale`, emitting `unit="millimeter"` in `.3mf` and `SI_UNIT(.MILLI.,.METRE.)` in `.step`.
+> **Unit Support Already in Core (`v0.4.2`):** Core Forma supports `units("mm")` / `--unit mm` (defaulting to metres), emitting `unit="millimeter"` in `.3mf`, `SI_UNIT(.MILLI.,.METRE.)` in `.step`, millimetre labels in `.svg`, and metre-scaled `.glb`. `forma-print` should read `Scene.unit` directly and convert coordinates to millimetres for printer DFM checks (defaulting to mm or warning if a meter-scaled model exceeds the build plate).
 
 ### 1.2 Printability Physics & Pure-Rust Detection Math
 
@@ -45,6 +45,7 @@
 | **Floating Islands (Z-Minima)** | Fatal without supports | **Catastrophic** (cured flake tears FEP/LCD) | N/A | Vertex-adjacency local Z-minima above `z_min` + `spatial::section_z` slice-to-slice XY overlap check (new loop with 0 overlap below = floating island). |
 | **Bridge Spans** | Safe `≤ 10–25 mm` (PLA/PETG), `≤ 8–12 mm` (ABS) | Poor (`≤ 2–3 mm`) | Unlimited | Horizontal downward planar clusters (`n.z < -0.98`, `z > z_min + layer_h`): classify supported vs open boundary edges and span width. |
 | **XY Clearances & Shrinkage** | Tight `0.15 mm`, snug `0.20 mm`, sliding/PIP `0.30–0.40 mm` | Tight `0.10 mm`, sliding `0.20–0.30 mm` | `≥ 0.50 mm` (powder clearing) | `forma_core::spatial::clearance(a, b)` on scene part pairs; flag fusing gaps `< min_clearance` or intersections. |
+| **Articulated / PIP Travel** | Rest `≥ 0.30–0.40 mm`; full travel `> 0`; pin axis aligned against layer shear | Rest `≥ 0.20–0.30 mm`; drain resin traps in knuckles | Rest `≥ 0.50 mm` for powder escape across joint | Stateless revolute/prismatic swept clearance (`swing_clear` / `slide_clear`) across full operating range + joint-axis orientation check against build Z. |
 | **Bed Adhesion & Tipping** | Elephant's foot `0.15–0.30 mm`; warn if contact `< 100 mm²` or `H / width > 4` | Usually angled 30–45° on raft | N/A | Bed-face area sum + 2D convex hull of bed footprint + divergence-theorem Center of Mass `(com.x, com.y)` inside-hull check. |
 | **SLA Suction Cups & Traps** | N/A | Vacuum tears layers / trapped liquid resin cracks part; needs ≥2 holes `Ø ≥ 3.5 mm` | Trapped powder; needs ≥2 holes `Ø ≥ 5.0 mm` | Track CW inner hole loops across `section_z` slices: closed-top downward-open cavity = **suction cup**; enclosed negative shell = **trapped cavity**. |
 | **AMS / MMU Swap Waste** | `~0.4–1.5 g` purge + `~45–90 s` per swap on single-nozzle AMS/MMU | Single vat | Single bed | Count unique `mat_id` transitions per Z-layer band; estimate purge grams and recommend orientation minimizing color-change layers. |
@@ -125,7 +126,8 @@ flowchart LR
 - **SLA Suction-Cup & Trapped-Cavity Detector:** Slice-graph tracking of CW inner loops across `section_z` + enclosed negative shells (`~20–60 ms`), plus **auto-hollow + lowest-Z drain & top vent holes** (`solidify_mesh` + boolean plugs).
 - **Multi-Part & Multi-Plate 2D Nesting (`nest.rs`):** Reuses `uv.rs`'s convex-hull rotating calipers + MaxRects packer (`< 10 ms` for 50 parts), including purge-tower exclusion zones and automatic multi-plate spillover (`plate_1.json`, `plate_2.json`, ...).
 - **Auto-Split Oversized Parts (`split.rs`):** Minimum-cross-section `bisect_mesh` + interlocking **15° dovetail** or **clearance-compensated alignment pin/socket** boolean joints.
-- **Print-Native Ops (`ops_print.rs`):** `teardrop()` horizontal holes, `counterbore_bridged()` sacrificial 1-layer ceilings, `heat_insert()` (M2–M5 CNC Kitchen/Voron specs), `thread_printable()` (45° flanks + clearance), `elephant_chamfer()`, `brim_ears()`, `snap_fit()`, and `modifier_part` tagging.
+- **Print-Native Ops & Functional PIP Mechanisms (`ops_print.rs`):** `teardrop()` horizontal holes, `counterbore_bridged()` sacrificial 1-layer ceilings, `heat_insert()` (M2–M5 CNC Kitchen/Voron specs), `thread_printable()` (45° flanks + clearance), `elephant_chamfer()`, `brim_ears()`, `snap_fit()`, `modifier_part` tagging, plus parametric print-in-place joints — `pip_hinge()` (45° chamfered conical pins, zero supports), `dovetail_rail()`, and `living_hinge()` — parameterized directly by active printer profile clearances.
+- **Coupled Mechanism DFM & Collision-First Mount Selection (`dfm.rs` / `orient.rs`):** Inspired by the mechanical grounding and swing-collision testing (`--hinge=auto`) of *Functionalization / GraFu* ([Zhao et al., SIGGRAPH Asia 2026](https://mingrui-zhao.github.io/Functionalization/), `arXiv:2605.18010`), verifies both **rest-pose anti-fusion clearance** (`>= profile.pip_clearance`) and **full-travel swept clearance** (`swing_clear` / `slide_clear`), flags weak layer-line shear on hinge pins / snap clips during `orient.rs`, and deterministically selects collision-free hinge/rail mount offsets without external template assets or ML weights.
 - **`@forma-3d/print` WASM package.**
 
 ### Tier 3 — Slicer CLI Bridge & LAN Fleet Dispatch (opt-in features)

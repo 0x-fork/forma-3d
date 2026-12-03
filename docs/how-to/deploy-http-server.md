@@ -33,7 +33,7 @@ Expected response:
 
 ## Option B: Deploy the `FROM scratch` Docker image (AWS, Cloudflare, Cloud Run, Fly.io)
 
-The repository [`Dockerfile`](../../Dockerfile) builds static `musl` binaries (`forma-server` and `forma` using `--profile static-release`) and copies them into `FROM scratch` (~2 MB final image) with `FORMA_BIND=0.0.0.0:8080` and port `8080` exposed:
+The repository [`Dockerfile`](../../Dockerfile) builds static `musl` binaries (`forma-server` and `forma` using `--profile static-release`) and copies them into `FROM scratch` (`< 5 MB` final image) with `FORMA_BIND=0.0.0.0:8080` and port `8080` exposed:
 
 ```bash
 docker build -t forma-server:0.4.2 .
@@ -80,14 +80,14 @@ Inspect the response headers for geometry telemetry:
 - `X-Forma-NonManifold`: count of non-manifold edges.
 - `X-Forma-Verts` / `X-Forma-Faces`: output vertex and face counts.
 
-Set `"format": "json"` (the default) when you only need `ok`, `elapsed_ms`, observation `text`, and `parts` invariants.
+Set `"format": "json"` (the default) when you want `ok`, `elapsed_ms`, `text`, `parts`, `diff`, and `warnings`, or `"format": "text"` for plain-text observations.
 
 ## Pass external meshes safely without host disk access
 
 Because `forma-server` sets `allow_fs_import = false`, `load("...")` only reads keys supplied in the request's `assets` base64 map:
 
 ```bash
-MESH_B64=$(base64 -w0 input.glb)
+MESH_B64=$(base64 < input.glb | tr -d '\n')
 curl -sS http://127.0.0.1:8080/v1/eval \
   -H 'Content-Type: application/json' \
   -d "{

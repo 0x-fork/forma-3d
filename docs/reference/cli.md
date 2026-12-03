@@ -22,12 +22,12 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 | Flag | Default | Native `forma` | WASM `forma-3d` | Behavior |
 | --- | --- | --- | --- | --- |
 | `--dialect`, `-d <pipe\|compact>` | `pipe` | Yes | Yes | Select `Forma-Pipe` (`pipe`) or `Forma-DSL` (`compact`). |
-| `--unit`, `-u <m\|cm\|mm\|um\|in\|ft>` | `m` | Yes | No | Set initial scene model unit before evaluating script. |
+| `--unit`, `-u <m\|cm\|mm\|um\|in\|ft>` | `m` | Yes | Yes | Set initial scene model unit before evaluating script. |
 | `--strict` | Enabled | Yes | Yes | Enforce watertightness, zero non-manifold edges, finite vertices, and non-degenerate volume. |
 | `--no-strict` | Disabled | Yes | Yes | Disable strict invariant rejection and exit code `3`. |
 | `--json` | Disabled | Yes | Yes | Print full `Observation` JSON to stdout instead of compact text. |
-| `--scene` | Disabled | Yes | Yes | Export all named parts as separate glTF 2.0 nodes when `--out` targets `.glb`. |
-| `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, plus `.blend` on native only). |
+| `--scene` | Disabled | Yes | Yes | Export all named parts as separate glTF 2.0 / Blender nodes when `--out` targets `.glb` or `.blend`. |
+| `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.blend` via Blender bridge). |
 | `--render <path.png>` | None | Yes | Yes | Render PNG preview alongside `eval`. |
 | `--view <view>` | `quad` | Yes | No | Camera view for native `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
 | `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (WASM `quad` renders 4-view preview at `size`). |
@@ -39,17 +39,16 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 ### `render`
 
 - Native: `forma render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
-- WASM: `forma-3d render [--dialect pipe|compact] [--size 512] --out preview.png [file|-]`
+- WASM: `forma-3d render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--size 512] --out preview.png [file|-]`
 
 ### `draw`
 
 - Native: `forma draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] --out blueprint.svg [file|-]`
-- WASM: `forma-3d draw [--dialect pipe|compact] --out blueprint.svg [file|-]`
+- WASM: `forma-3d draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] --out blueprint.svg [file|-]`
 
 ### `spec`
 
-- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene>] [--gbnf]`
-- Native `forma spec` also accepts the topic as a positional argument (`forma spec deform`).
+- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene>] [--gbnf]` (also accepts topic as a positional argument, e.g. `forma spec deform`).
 
 ## Exit codes
 
@@ -64,7 +63,7 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 
 | Variable | Surface | Default | Effect |
 | --- | --- | --- | --- |
-| `BLENDER_BIN` | Native `forma` only | `/Applications/Blender.app/Contents/MacOS/Blender` | Path to stock Blender binary invoked when `--out` ends with `.blend`. |
+| `BLENDER_BIN` | Native `forma`/`forma-mcp` and Node `forma-3d`/`forma-3d-mcp` | `blender` on `PATH` (or macOS `/Applications/Blender.app/Contents/MacOS/Blender`) | Path to local Blender binary invoked when exporting `.blend`. |
 | `FORMA_BIN` | `sandbox/forma.py` | Auto-discovered | Explicit path to static `forma` binary in air-gapped Python sandboxes. |
 
 ## Native vs WASM parity matrix
@@ -73,8 +72,8 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 | --- | --- | --- | --- |
 | `Forma-Pipe` and `Forma-DSL` evaluation | Yes | Yes | Identical `forma-lang` and `forma-core` code. |
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
-| CLI `--unit` / `-u` flag | Yes | No | Use `units("...")` in the script on WASM. |
+| CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | No | WASM always renders the 4-view `quad` PNG. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
-| `.blend` stock-Blender bridge export | Yes | No | Requires local Blender executable via `BLENDER_BIN`. |
-| Built-in `mcp` subcommand | No (use `forma-mcp`) | Yes (`forma-3d mcp`) | Native builds separate `forma` and `forma-mcp` binaries. |
+| `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
+| Built-in `mcp` subcommand | Separate binary (`forma-mcp`) | Yes (`forma-3d mcp`) | Native builds separate `forma` and `forma-mcp` binaries. |

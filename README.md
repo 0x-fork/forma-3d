@@ -12,10 +12,10 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 |---|---:|---:|---:|
 | **Cold-Start Eval + GLB Export** | 1,306.8 ms | **16.9 ms** (`5.4 ms` batch flange) | **~77×–89× faster** |
 | **Completion Tokens (12-model avg)** | 294,661 total | **84,551 total** | **3.49× fewer** (up to **15.5×**) |
-| **Pass Rate (12 models / 10 labs)** | 79.1% (`bpy`) | **95.5% – 100%** | **+16.4 pp** |
+| **Pass Rate (12 models / 9 labs)** | 79.1% (`bpy`) | **95.5% – 100%** | **+16.4 pp** |
 | **Binary / Install Footprint** | 953 MB | **~1.7–1.8 MB** native (**~0.8 MB** WASM) | **~530× smaller** |
 | **Peak Memory RSS** | 223 MB | **~6–14 MB** (`6.1 MB` macOS / `13.5 MB` Linux) | **~16×–36× less RAM** |
-| **MCP Tool Schema Budget** | — | **789 `o200k` tokens** (4 tools) | Strictly `< 800` |
+| **MCP Tool Schema Budget** | — | **723 `o200k` tokens** (4 tools) | Strictly `< 800` |
 
 ---
 
@@ -70,7 +70,7 @@ Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, 
 
 ### MCP Server Setup (`forma-mcp` / `npx -p forma-3d forma-3d-mcp`)
 
-Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o200k` tokens** total) to any MCP client:
+Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **723 `o200k` tokens** total) to any MCP client:
 
 ```json
 {
@@ -85,7 +85,7 @@ Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o2
 
 Or invoke directly from any shell-capable agent:
 ```bash
-forma spec                                       # ~355-token language reference
+forma spec                                       # ~485-token language reference
 forma eval --strict --out out.glb script.forma   # transactional eval + ~100-tok spatial diff
 forma render --out preview.png script.forma      # 4-view studio PNG (~4 ms, zero GPU)
 forma draw --out blueprint.svg script.forma      # dimensioned vector engineering blueprint
@@ -122,7 +122,7 @@ Because `wasm/forma.wasm` is a **~0.8 MB zero-import WebAssembly module** (zero 
 | Environment | Providers / Runtimes | How to Run |
 |---|---|---|
 | **Edge & Browsers** | Cloudflare Workers, Vercel Edge, Netlify Edge, Deno Deploy, Supabase Edge Functions, Fastly Compute, Chrome/Safari/Firefox | Zero-boilerplate on Cloudflare Workers (`workerd` auto-imports `forma.wasm`); `forma-3d/edge` + `forma-3d/forma.wasm` (or `fetch()`) everywhere else |
-| **Serverless & Containers** | AWS Lambda (`x86_64` & Graviton `aarch64`), ECS/Fargate, App Runner, Cloudflare Containers, Google Cloud Run, Fly.io, Azure, Railway, Render | `npm install forma-3d` on Node runtimes, static `musl` binary, or the ~2 MB `FROM scratch` [`Dockerfile`](Dockerfile) (`forma-server`) |
+| **Serverless & Containers** | AWS Lambda (`x86_64` & Graviton `aarch64`), ECS/Fargate, App Runner, Cloudflare Containers, Google Cloud Run, Fly.io, Azure, Railway, Render | `npm install forma-3d` on Node runtimes, static `musl` binary, or the `< 5 MB` `FROM scratch` [`Dockerfile`](Dockerfile) (`forma-server`) |
 | **Agent VMs & Notebooks** | `boat.dev`, Modal, E2B, Daytona, Google Colab, Kaggle, Codespaces, Gitpod | `npx -y forma-3d`, `cargo build --release`, or static Linux binary |
 | **No-Network Sandboxes** | ChatGPT VM (Code Interpreter / Custom GPTs), air-gapped AWS Lambda & containers | Upload `forma-sandbox-linux-x86_64.zip` from GitHub Releases (static `forma` + zero-dep [`sandbox/forma.py`](sandbox/forma.py) + `SKILL.md`) |
 
@@ -198,7 +198,7 @@ All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)
   <img src="assets/readme_benchmarks.png" alt="12-Model Benchmark Results: Forma vs Stock Blender 5.3" width="100%" />
 </p>
 
-### 1. Cross-Lab Results — 12 Models Across 10 Labs (`low` reasoning)
+### 1. Cross-Lab Results — 12 Models Across 9 Labs (`low` reasoning)
 
 | Model | `bpy` Pass (P@1 / P@3) | **Forma Pass (P@1 / P@3)** | `bpy` Tokens (API / Comp) | **Forma Tokens (API / Comp)** | `bpy` Mean IoU | **Forma Mean IoU** | Comp Token Reduction |
 |---|---:|---:|---:|---:|---:|---:|---:|

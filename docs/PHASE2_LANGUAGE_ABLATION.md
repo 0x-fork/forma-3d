@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived benchmark snapshot (v0.1 dialect ablation study).** Token counts and specs reflect the v0.1 ablation experiment; for current `Forma-Pipe` and MCP specs, see [docs/reference/language-and-formats.md](reference/language-and-formats.md) and [docs/reference/apis.md](reference/apis.md).
+
 # Phase 2.4 — Empirical Command Language Ablation & Pareto Frontier Report
 
 ## 1. Hypothesis Tested

@@ -13,19 +13,19 @@ enclosure = box(100, 60, 25, z0=0)
   | shell(2.4, open_top=true)
 ```
 
-If you use the native Rust CLI (`forma`) or `forma-server` (`POST /v1/eval`), you can also set the starting unit from outside the script:
+You can also set the starting unit from outside the script via `--unit` on both CLIs (`forma` and `forma-3d`), `{ unit: "mm" }` in the JS/TS API, or `"unit": "mm"` in `forma-server` (`POST /v1/eval`):
 
 ```bash
 forma eval --unit mm --out enclosure.3mf enclosure.forma
+npx forma-3d eval --unit mm --out enclosure.3mf enclosure.forma
 ```
-
-Note that `forma-3d` (the npm WASM CLI) does not expose a `--unit` CLI flag; use `units("mm")` inside the script when targeting WASM.
 
 ## Verify how each exporter handles your declared unit
 
 - `.3mf`: embeds `model/@unit` (`millimeter`, `meter`, `centimeter`, `micron`, `inch`, or `foot`) so slicers open the part at true physical scale.
 - `.step`: declares the model length unit inside the STEP AP214 header.
 - `.glb`: automatically scales vertex positions by `unit.meters_per_unit()` because the glTF 2.0 specification requires meters (and converts Z-up to glTF Y-up).
+- `.svg`: labels orthographic dimension callouts, size, and volume with your declared unit symbol (`mm`, `in`, `m`, etc.).
 - `.stl` and `.obj`: have no standard unit metadata field and are written in raw model units.
 
 ## Import, normalize, and decimate an existing mesh
@@ -55,7 +55,7 @@ forma eval --strict --out clean.glb --render preview.png cleanup.forma
 
 ## Normalize assets over HTTP without writing a script
 
-If you run `forma-server`, use `POST /v1/process` to perform Y-up to Z-up conversion (`"yup": true`), uniform scaling (`"scale"`), resting on `z = 0` (`"center_z0": true`), and QEM decimation (`"decimate"` or `"target_faces"`) in a single request. See [How to deploy Forma](deploy-http-server.md).
+If you run `forma-server`, use `POST /v1/process` to perform Y-up to Z-up conversion (`"yup": true`), uniform or per-axis scaling (`"scale": 0.001` or `"scale": [sx, sy, sz]`), resting on `z = 0` (`"center_z0": true`), and QEM decimation (`"decimate"` and/or `"target_faces"`) in a single request. See [How to deploy Forma](deploy-http-server.md).
 
 ## Related references
 

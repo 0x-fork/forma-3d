@@ -1,13 +1,13 @@
-# Extended Benchmark Report: 12 Recent (Late-2026) Models Across 10 Labs & Reasoning-Effort Scaling
+# Extended Benchmark Report: 12 Recent (Late-2026) Models Across 9 Labs & Reasoning-Effort Scaling
 
 ## 1. Scope & Methodology
-All models tested are recent **Sept–Dec 2026** releases spanning **10 distinct labs** (Anthropic, Google, OpenAI, Tencent, Alibaba/Qwen, Z.ai, DeepSeek, xAI, Mistral) and multiple size tiers (flagship, mid-tier, flash/mini). Every model is evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)** vs. **`Forma-Pipe`** on the 6-task cross-category benchmark (`flange_plate`, `pipe_tee`, `beveled_enclosure`, `hex_nut`, `subdiv_mug`, `pedestal_bowl`), up to 3 turns each, verified independently with `trimesh` + `scipy` (Chamfer, Hausdorff-99, Generalized Winding Number Volumetric IoU, watertight/0-non-manifold checks).
+All models tested are recent **Sept–Dec 2026** releases spanning **9 distinct labs** (Anthropic, Google, OpenAI, Tencent, Alibaba/Qwen, Z.ai, DeepSeek, xAI, Mistral) and multiple size tiers (flagship, mid-tier, flash/mini). Every model is evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)** vs. **`Forma-Pipe`** on the 6-task cross-category benchmark (`flange_plate`, `pipe_tee`, `beveled_enclosure`, `hex_nut`, `subdiv_mug`, `pedestal_bowl`), up to 3 turns each, verified independently with `trimesh` + `scipy` (Chamfer, Hausdorff-99, Generalized Winding Number Volumetric IoU, watertight/0-non-manifold checks).
 
 Total empirical trials logged in [`bench/results/matrix_trials.jsonl`](../bench/results/matrix_trials.jsonl) + Phase 1–2 suites: **254 paired matrix trials** (plus 144 earlier 12-task ablation trials).
 
 ---
 
-## 2. Part A — Cross-Lab Generalization (12 Late-2026 Models, 10 Labs)
+## 2. Part A — Cross-Lab Generalization (12 Late-2026 Models, 9 Labs)
 
 | Model (Release Date) | Level | `bpy` P1/P3 | `bpy` API / Comp | `bpy` IoU | `Forma` P1/P3 | `Forma` API / Comp | `Forma` IoU | API Gain | Comp Gain |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|

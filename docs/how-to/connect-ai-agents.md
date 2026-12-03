@@ -4,7 +4,7 @@ Use this guide to connect an AI coding agent, cloud VM, or local LLM to Forma ov
 
 ## Option A: Connect via MCP (recommended for interactive agents)
 
-Forma exposes a stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) with four tools (`eval`, `inspect`, `tx`, `export`) totaling `789` `o200k` tokens.
+Forma exposes a stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) with four tools (`eval`, `inspect`, `tx`, `export`) totaling `721` `o200k` tokens.
 
 ### Zero-install setup with npm (`forma-3d-mcp`)
 
@@ -23,7 +23,7 @@ Add the following entry to your MCP client configuration (`.mcp.json` for Claude
 
 ### Native Rust binary setup (`forma-mcp`)
 
-If you built the native workspace (`cargo build --release`), point the client at `target/release/forma-mcp` for lower startup latency and native `.blend` bridge support:
+If you built the native workspace (`cargo build --release`), point the client at `target/release/forma-mcp` for lower startup latency (both `forma-mcp` and `forma-3d-mcp` support `.blend` export whenever Blender is installed locally):
 
 ```json
 {
@@ -48,18 +48,17 @@ printf '%s\n%s\n' \
 
 Expected result: two JSON-RPC response lines where `id: 2` lists `eval`, `inspect`, `tx`, and `export`.
 
-## Use checkpoints and progressive topic specs in an agent session
+## Token-efficient agent sessions (batching, checkpoints, and progressive topic specs)
 
-1. Call `tx` with `{"action": "checkpoint", "tag": "base"}` before attempting complex booleans or deformers.
-2. Call `eval` with `{"code": "...", "strict": true}`. If any operation fails or violates watertightness (`WT!=ok`, `NM>0`, `NaN`, or degenerate volume), Forma automatically rolls back the scene and returns an error message without corrupting previous parts.
-3. If an edit succeeds syntactically but does not match your design intent, revert to the named snapshot with `tx` (`{"action": "rollback", "tag": "base"}`) or step back one evaluation with `{"action": "undo"}`.
-4. Load specialized operators on demand without bloating the base system prompt by calling `inspect` with a `topic` argument:
-   - `{"topic": "deform"}`: `solidify`, `deform("bend"|"twist"|"taper"|"curve")`.
-   - `{"topic": "curves"}`: `bezier`, `nurbs`, `extrude2d(..., holes=...)`.
+1. **Batch complete parts or assemblies into 1–2 `eval` calls** with `{"code": "...", "strict": true}`. Scalar variables persist across MCP `eval` calls (and roll back with `tx`), `def name(p1, p2=default) = expr` and `[expr for i in range(n)]` avoid repetitive code, `_`-prefixed mesh variables (`_tmp = ...`) stay local without polluting `scene.parts`, and `del("name")` removes obsolete parts. If any statement fails or violates watertightness (`WT!=ok`, `NM>0`, `NaN`, or degenerate volume), Forma automatically rolls back both geometry and scalars.
+2. **Use checkpoints selectively.** Because `eval` already auto-rolls back on error, only call `tx` with `{"action": "checkpoint", "tag": "base"}` before genuinely exploratory edits you may want to discard even if they succeed. Revert with `{"action": "rollback", "tag": "base"}` or step back one evaluation with `{"action": "undo"}`.
+3. **Load specialized operators on demand** without bloating the base system prompt by calling `inspect` with a `topic` argument:
+   - `{"topic": "deform"}`: `solidify`, `deform("bend"|"twist"|"taper"|"curve"|"lattice")`.
+   - `{"topic": "curves"}`: `bezier`, `nurbs`, `extrude2d(..., holes=...)`, `sweep`.
    - `{"topic": "uv"}` (alias `"normals"`): `smooth`, `flat`, `unwrap`, `decimate`.
    - `{"topic": "remesh"}`: `remesh`, `bisect`, `load`.
-   - `{"topic": "scene"}`: multi-node glTF scene export (`export(..., scene: true)`).
-5. Export visual checks before finalizing: call `export` with `{"path": "preview.png", "size": 512}` or `{"path": "blueprint.svg"}`, then export the final asset (`{"path": "model.glb"}` or `{"path": "scene.glb", "scene": true}`).
+   - `{"topic": "scene"}`: multi-part scene export & rendering (`export(..., scene: true)` for `.glb`, `.blend`, `.png`, and `.svg`), `_tmp` locals, and `del("name")`.
+4. **Preview once and export:** Call `export` with `{"path": "preview.png", "scene": true, "size": 512}` (or `{"path": "blueprint.svg", "scene": true}`) to visually verify all named scene parts together with their materials — no dummy boolean-merged assembly needed — then export the final asset (`{"path": "model.glb"}`, `{"path": "model.blend"}`, or `{"path": "scene.glb", "scene": true}`).
 
 ## Option B: Drive Forma from a shell-capable agent or VM (`boat.dev`, E2B, Modal)
 
