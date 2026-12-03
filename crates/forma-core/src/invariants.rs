@@ -5,6 +5,9 @@ use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Smallest `volume / surface_area^1.5` a solid may have; see [`MeshInvariants::compactness`].
+pub(crate) const MIN_COMPACTNESS: f64 = 1e-9;
+
 #[inline]
 pub(crate) fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
     while parent[x as usize] != x {
@@ -197,16 +200,19 @@ impl MeshInvariants {
         }
     }
 
-    /// Scale-invariant check for zero or collapsed/pancake volume (`mean thickness <= 1e-9 * bbox_diag`).
+    /// `volume / surface_area^1.5`, a number with no unit: 0.068 for a cube, 0.094 for a sphere and
+    /// about `thickness / (2.8 * width)` for a sheet. It does not change when the part is scaled, until a
+    /// face area stops fitting in an f64 at sizes around 1e77.
+    pub(crate) fn compactness(&self) -> f64 {
+        self.signed_volume / self.surface_area.powf(1.5)
+    }
+
+    /// True for a part with no volume to build on: empty, inside out, or a sheet whose thickness is about
+    /// a billionth of its width (`compactness() <= MIN_COMPACTNESS`). A 0.1 mm cube passes where an absolute
+    /// floor such as `1e-12` cubic units would refuse it, and so do a long thin bar and copies far apart,
+    /// which a floor on the bounding box would refuse.
     pub fn has_negligible_volume(&self) -> bool {
-        if !(self.signed_volume.is_finite() && self.signed_volume > 0.0) {
-            return true;
-        }
-        let diag = (self.size[0] * self.size[0] + self.size[1] * self.size[1] + self.size[2] * self.size[2]).sqrt();
-        if !(diag.is_finite() && diag > 0.0 && self.surface_area.is_finite() && self.surface_area > 0.0) {
-            return true;
-        }
-        self.volume <= 1e-9 * self.surface_area * diag
+        !(self.signed_volume.is_finite() && self.surface_area > 0.0 && self.compactness() > MIN_COMPACTNESS)
     }
 
     pub fn is_valid_solid(&self) -> bool {

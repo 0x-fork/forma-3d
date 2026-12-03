@@ -858,3 +858,70 @@ fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
         assert!(cinv.is_valid_solid() && cinv.genus == 0, "Issue #11 loft cut SUB={sub}: {cinv:?}");
     }
 }
+
+#[test]
+fn test_strict_volume_floor_is_relative_to_the_part() {
+    use forma_core::primitives::make_box;
+    let strict = || {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        s
+    };
+
+    // A real solid passes at any size, down to a 0.1 mm cube that an absolute 1e-12 floor refused.
+    for size in [1e-5, 1e-4, 1e-2, 1.0, 1e3, 1e30] {
+        strict()
+            .set_part("cube", make_box(size, size, size, 1))
+            .unwrap_or_else(|e| panic!("cube of {size} refused: {e:?}"));
+    }
+    // Long and thin is not flat.
+    for (x, y, z) in [(1000.0, 1.0, 0.001), (1e5, 1.0, 1.0), (1e6, 1e-3, 1e-3)] {
+        strict()
+            .set_part("bar", make_box(x, y, z, 1))
+            .unwrap_or_else(|e| panic!("{x} x {y} x {z} refused: {e:?}"));
+    }
+    // Copies far apart are small next to their bounding box, but each one is solid.
+    for gap in [1e3, 1e6, 1e9, 1e12] {
+        let mut s = strict();
+        s.add_box("b", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+        let inv = s
+            .array_linear("b", 3, Vec3::new(gap, 0.0, 0.0), true)
+            .unwrap_or_else(|e| panic!("3 copies {gap} apart refused: {e:?}"));
+        assert_eq!(inv.components, 3);
+    }
+    // A sheet is refused once its thickness drops under about a billionth of its width. The first three
+    // pairs sit a factor of ten either side of that line, the last pair about 1.8 above and 1.4 below.
+    for (side, thick) in [(1000.0, 1e-5), (1e4, 1e-4), (100.0, 1e-6), (1000.0, 5e-6)] {
+        strict()
+            .set_part("sheet", make_box(side, side, thick, 1))
+            .unwrap_or_else(|e| panic!("{side} x {side} x {thick} refused: {e:?}"));
+    }
+    for (side, thick) in [(1000.0, 1e-6), (1e4, 1e-5), (100.0, 1e-7), (1000.0, 2e-6)] {
+        let err = strict().set_part("sheet", make_box(side, side, thick, 1)).unwrap_err();
+        assert!(format!("{err:?}").contains("negligible volume"), "{side} x {side} x {thick}: {err:?}");
+    }
+
+    // Without strict the part is kept, and only the sheet is warned about.
+    let mut s = Scene::new();
+    s.set_part("cube", make_box(1e-4, 1e-4, 1e-4, 1)).unwrap();
+    s.set_part("sheet", make_box(1e3, 1e3, 1e-6, 1)).unwrap();
+    let obs = s.observe(0.0, None);
+    assert!(obs.warnings.iter().any(|w| w.contains("part 'sheet' invalid solid")), "{:?}", obs.warnings);
+    assert!(!obs.warnings.iter().any(|w| w.contains("part 'cube'")), "{:?}", obs.warnings);
+
+    // The library predicate agrees with strict.
+    assert!(MeshInvariants::compute(&make_box(1e-4, 1e-4, 1e-4, 1)).is_valid_solid());
+    assert!(!MeshInvariants::compute(&make_box(1e3, 1e3, 1e-6, 1)).is_valid_solid());
+    // An inside-out solid has negative volume, which is not a volume to build on.
+    let mut inside_out = make_box(1.0, 1.0, 1.0, 1);
+    inside_out.flip_winding();
+    assert!(MeshInvariants::compute(&inside_out).has_negligible_volume());
+    // A volume that is not a number, or an area of zero, is never a volume to build on.
+    let mut inv = MeshInvariants::compute(&make_box(1.0, 1.0, 1.0, 1));
+    assert!(!inv.has_negligible_volume());
+    inv.signed_volume = f64::INFINITY;
+    assert!(inv.has_negligible_volume());
+    inv.signed_volume = 1.0;
+    inv.surface_area = 0.0;
+    assert!(inv.has_negligible_volume());
+}
