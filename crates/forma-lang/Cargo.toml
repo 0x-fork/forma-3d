@@ -2,6 +2,7 @@
 name = "forma-lang"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 forma-core = { path = "../forma-core" }

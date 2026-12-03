@@ -1,8 +1,8 @@
 [package]
 name = "forma-server"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
-license = "MIT"
+license = "GPL-3.0-or-later"
 description = "Zero-dependency headless multi-threaded HTTP microservice for Forma 3D synthesis & runtime asset processing"
 
 [[bin]]

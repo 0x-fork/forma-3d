@@ -5,7 +5,7 @@
 //! asset processing (import .glb/.obj/.stl -> decimate/transform/boolean -> export).
 //!
 //! Endpoints:
-//!   GET  /health          -> {"status":"ok","version":"0.4.1","workers":N}
+//!   GET  /health          -> {"status":"ok","version":"0.4.2","workers":N}
 //!   GET  /spec[?gbnf=1]   -> Forma-Pipe language spec or GBNF grammar
 //!   POST /v1/eval         -> Evaluate Forma-Pipe with optional base64 in-memory `assets`
 //!   POST /v1/process      -> Direct asset processor (import -> decimate/scale/center_z0 -> export)
@@ -21,7 +21,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.4.1";
+const VERSION: &str = "0.4.2";
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB request cap
 
 struct Config {
