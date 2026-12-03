@@ -27,6 +27,7 @@ pub mod selector;
 pub mod spatial;
 pub mod units;
 pub mod uv;
+pub mod uv_policy;
 
 pub use invariants::MeshInvariants;
 pub use mesh::{Face, LineageId, Material, PolyMesh};
