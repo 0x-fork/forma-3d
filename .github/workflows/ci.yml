@@ -40,3 +40,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y binaryen
       - name: Build WASM and run npm smoke tests
         run: npm run build:wasm && npm test
+
+  local-path-guard:
+    name: Local path guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tracked files for hardcoded local paths
+        run: python3 scripts/check_local_paths.py
