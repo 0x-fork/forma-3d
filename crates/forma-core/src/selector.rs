@@ -206,7 +206,15 @@ impl EdgeSelector {
         }
         match self {
             Self::All => true,
-            Self::Vertical => d.z.abs() > 0.7 * len,
+            Self::Vertical => {
+                if d.z.abs() <= 0.7 * len {
+                    false
+                } else if faces.len() == 2 {
+                    mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 20.0
+                } else {
+                    true
+                }
+            }
             Self::Horizontal => d.z.abs() < 0.2 * len,
             Self::TopRim => (pu.z - bmax.z).abs() < eps && (pv.z - bmax.z).abs() < eps,
             Self::BottomRim => (pu.z - bmin.z).abs() < eps && (pv.z - bmin.z).abs() < eps,
