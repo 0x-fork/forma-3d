@@ -1209,9 +1209,11 @@ fn bevel_general_polyhedron(
         out.faces[out_fi].mat_id = f.mat_id;
     }
 
-    // Bridge bevel quads across every edge touching affected vertices
+    // Bridge bevel quads across every edge touching affected vertices (sorted for deterministic output)
     let adj = mesh.build_adjacency();
-    for (&(u, v), inc_faces) in &adj.edge_faces {
+    let mut sorted_edges: Vec<_> = adj.edge_faces.iter().collect();
+    sorted_edges.sort_unstable_by_key(|(&k, _)| k);
+    for (&(u, v), inc_faces) in sorted_edges {
         if inc_faces.len() != 2 {
             continue;
         }
@@ -1250,8 +1252,8 @@ fn bevel_general_polyhedron(
         }
     }
 
-    // Fill vertex corner patches for every affected vertex
-    let mut v_to_faces: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Fill vertex corner patches for every affected vertex (BTreeMap for deterministic order)
+    let mut v_to_faces: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for &vi in &f.verts {
             if affected_verts.contains(&vi) {

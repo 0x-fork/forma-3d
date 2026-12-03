@@ -99,16 +99,21 @@ pub fn solidify_mesh(
     let bb = mesh.aabb();
     let z_tol = (1e-4 * bb.size().z).max(1e-9);
     let mut keep_faces: Vec<usize> = Vec::with_capacity(mesh.faces.len());
+    let mut skipped_top = 0usize;
     for (fi, f) in mesh.faces.iter().enumerate() {
         if open_top {
             let n = mesh.face_normal(fi);
             let z_avg = f.verts.iter().map(|&vi| mesh.verts[vi].z).sum::<f64>() / (f.verts.len().max(1) as f64);
             let all_at_top = f.verts.iter().all(|&vi| (mesh.verts[vi].z - bb.max.z).abs() < z_tol);
             if (n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol) || (n.len_sq() < 1e-12 && all_at_top) {
+                skipped_top += 1;
                 continue;
             }
         }
         keep_faces.push(fi);
+    }
+    if open_top && skipped_top == 0 {
+        return Err("open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)".into());
     }
     if keep_faces.is_empty() {
         return Err("solidify: no faces left after removing top".into());
