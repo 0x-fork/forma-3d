@@ -966,7 +966,8 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
         std::thread::scope(|s| {
             let h_b = s.spawn(|| process_csg_side(&tris_b, &tris_a, &bvh_a, op, false));
             let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
-            let out_b = h_b.join().unwrap_or_default();
+            // A panic on the worker side must not turn into a silently missing half of the result.
+            let out_b = h_b.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
             out_a.extend(out_b);
             out_a
         })
@@ -1400,6 +1401,9 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 if ab_len_sq < end_tol_sq * 4.0 {
                     continue;
                 }
+                // Endpoint exclusion as a fraction of the edge, capped to an absolute length so a
+                // very long edge (large part, small cutter) still accepts seam vertices near its ends.
+                let t_eps = (1e-5_f64).min(1e-5 / ab_len_sq.sqrt());
                 let mut hits: SmallVec<[(f64, usize); 4]> = SmallVec::new();
                 for &(_, bv) in &bx[lo..hi] {
                     if bv == tri[0] || bv == tri[1] || bv == tri[2] {
@@ -1414,7 +1418,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                         continue;
                     }
                     let t = (q - a).dot(ab) / ab_len_sq;
-                    if t > 1e-5 && t < 1.0 - 1e-5 {
+                    if t > t_eps && t < 1.0 - t_eps {
                         let proj = a + ab * t;
                         if (q - proj).len_sq() < seg_tol_sq {
                             hits.push((t, bv));
@@ -1746,7 +1750,140 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh) -> usize {
 
 /// Execute a scale-invariant, tolerance-guided BVH-localized CSG boolean operation
 /// between two closed solids, with post-assembly manifold repair and perturbation retries.
+/// Largest combined-extent / thinnest-operand-dimension ratio handled by normalizing to the
+/// combined extent. Past it the operands are normalized to the thin feature instead.
+const BOOL_FEATURE_RATIO: f64 = 32.0;
+/// Upper bound on normalized coordinates (keeps absolute tolerances far above f64 round-off).
+const BOOL_MAX_NORM_EXTENT: f64 = 1.0e6;
+
 pub fn boolean_op(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let res = boolean_op_unchecked(a, b, op, b_name, op_id)?;
+    if let Some(msg) = silent_noop_reason(a, b, op, &res) {
+        return Err(msg);
+    }
+    Ok(res)
+}
+
+/// Safety net against a boolean that silently returns operand A untouched (or nothing) although
+/// the geometry contradicts it. Only runs when the result looks unchanged or empty, so it is
+/// free otherwise.
+fn silent_noop_reason(a: &PolyMesh, b: &PolyMesh, op: BoolOp, res: &PolyMesh) -> Option<String> {
+    if a.faces.is_empty() || b.faces.is_empty() {
+        return None;
+    }
+    if res.faces.is_empty() {
+        return match op {
+            // Everything removed: wrong if some of A lies measurably outside B.
+            BoolOp::Difference => surface_sample_decisive(b, a, false).map(|_| {
+                "cut: removed the whole part although it extends outside the cutter (boolean failed; rescale or split the operation)".to_string()
+            }),
+            BoolOp::Intersect => surface_sample_decisive(a, b, true).map(|ratio| {
+                format!("intersect: returned nothing although the operands overlap (size ratio {ratio:.1e} is beyond what the boolean tolerance resolves; rescale or split the operation)")
+            }),
+            BoolOp::Union => None,
+        };
+    }
+    let unchanged = !matches!(op, BoolOp::Intersect)
+        && res.verts.len() == a.verts.len()
+        && res.faces.len() <= a.faces.len().max(1) * 2
+        && {
+            let (va, vr) = (a.signed_volume(), res.signed_volume());
+            (va - vr).abs() <= 1e-12 * va.abs()
+        };
+    if !unchanged {
+        return None;
+    }
+    // For cut the evidence is a point of B well inside A; for union, well outside A.
+    let want_inside = matches!(op, BoolOp::Difference);
+    let ratio = surface_sample_decisive(a, b, want_inside)?;
+    let (name, what) = if want_inside {
+        ("cut", "removed no material although the cutter penetrates the part")
+    } else {
+        ("add", "added nothing although the tool extends outside the part")
+    };
+    Some(format!(
+        "{name}: {what} (part/tool size ratio {ratio:.1e} is beyond what the boolean tolerance resolves; rescale or split the operation)"
+    ))
+}
+
+/// Looks for a surface sample of `probe` (vertices and face centroids) that is decisively inside
+/// (`want_inside`) or outside `container`: on the wanted side and at least 0.1% of the probe's
+/// thinnest dimension away from the container's surface, so touching or coincident surfaces
+/// never count. Returns the container/probe size ratio when such a sample exists.
+fn surface_sample_decisive(container: &PolyMesh, probe: &PolyMesh, want_inside: bool) -> Option<f64> {
+    let (bb_c, bb_p) = (container.aabb(), probe.aabb());
+    if !bb_c.is_valid() || !bb_p.is_valid() || probe.signed_volume().abs() <= 0.0 || container.signed_volume().abs() <= 0.0 {
+        return None;
+    }
+    let sp = bb_p.size();
+    let p_max = sp.x.max(sp.y).max(sp.z);
+    if !(p_max > 0.0) || !p_max.is_finite() {
+        return None;
+    }
+    let mut p_min = p_max;
+    for d in [sp.x, sp.y, sp.z] {
+        if d > p_max * 1e-12 && d < p_min {
+            p_min = d;
+        }
+    }
+    // Work in probe-sized coordinates so the ray tolerances are small against the probe.
+    let c = bb_p.center();
+    let inv = 1.0 / p_min;
+    let to_local = |p: Vec3| (p - c) * inv;
+    let mut tris: Vec<Tri> = Vec::with_capacity(container.faces.len() * 2);
+    for fi in 0..container.faces.len() {
+        for [i, j, k] in container.triangulate_face(fi) {
+            if let Some(t) = Tri::from_verts(
+                to_local(container.verts[i]),
+                to_local(container.verts[j]),
+                to_local(container.verts[k]),
+                0,
+                0,
+                0,
+            ) {
+                tris.push(t);
+            }
+        }
+    }
+    let bvh = TriBvh::build(&tris);
+    let delta = 1e-3;
+    let mut near: Vec<u32> = Vec::new();
+    let v_stride = (probe.verts.len() / 48).max(1);
+    let f_stride = (probe.faces.len() / 48).max(1);
+    let samples = probe
+        .verts
+        .iter()
+        .step_by(v_stride)
+        .copied()
+        .chain((0..probe.faces.len()).step_by(f_stride).map(|fi| probe.face_centroid(fi)));
+    for p in samples {
+        if !p.is_finite() {
+            continue;
+        }
+        let q = to_local(p);
+        if bvh.point_inside(&tris, q) != want_inside {
+            continue;
+        }
+        bvh.query_aabb(&Aabb { min: q, max: q }, delta, &mut near);
+        let clear = near.iter().all(|&ti| {
+            let t = &tris[ti as usize];
+            (crate::spatial::closest_pt_on_tri(q, t.v[0], t.v[1], t.v[2]) - q).len_sq() > delta * delta
+        });
+        if clear {
+            let sc = bb_c.size();
+            return Some(sc.x.max(sc.y).max(sc.z) / p_min);
+        }
+    }
+    None
+}
+
+fn boolean_op_unchecked(
     a: &PolyMesh,
     b: &PolyMesh,
     op: BoolOp,
@@ -1792,6 +1929,28 @@ pub fn boolean_op(
     // the geometry is far from unit scale or far from the origin, keeping all boolean
     // tolerances scale-invariant while avoiding unnecessary floating-point churn at unit scale.
     let needs_norm = scale < 0.25 || scale > 8.0 || center.len() > 1e3;
+    // The kernel's weld/coplanarity tolerances are absolute in normalized space, so they must
+    // be small against the smallest operand feature, not against the combined extent: a 2 mm
+    // cutter in a 10 m part normalized to the part would fall below them and be dropped whole.
+    // When the extents are far apart, normalize to the thinnest operand dimension instead.
+    let feature = {
+        let floor = scale * 1e-12;
+        let mut f = scale;
+        for bb in [&bb_a, &bb_b] {
+            let s = bb.size();
+            for d in [s.x, s.y, s.z] {
+                if d > floor && d < f {
+                    f = d;
+                }
+            }
+        }
+        f
+    };
+    let scale = if scale > BOOL_FEATURE_RATIO * feature {
+        (feature * BOOL_FEATURE_RATIO).max(scale / BOOL_MAX_NORM_EXTENT)
+    } else {
+        scale
+    };
     let (an_buf, bn_buf);
     let (a_ref, b_ref): (&PolyMesh, &PolyMesh) = if needs_norm {
         let inv_scale = 1.0 / scale;
@@ -1825,6 +1984,12 @@ pub fn boolean_op(
     if bad0 == 0 && !res.faces.is_empty() {
         return Ok(unnormalize(res));
     }
+    // A clean empty result is a real answer for cut/intersect (the tool swallows the part, or the
+    // operands only touch). Perturbing the tool here would leave a zero-thickness skin behind.
+    // `silent_noop_reason` separately rejects an empty result that the geometry contradicts.
+    if bad0 == 0 && res.faces.is_empty() && !matches!(op, BoolOp::Union) {
+        return Ok(res);
+    }
 
     // Deterministic perturbation retry on grazing curved seams (only reached when exact pass has bad/unoriented edges)
     let perturbations = [
@@ -1849,6 +2014,18 @@ pub fn boolean_op(
         let (cand, _) = run_bvh_csg(a_ref, &bp, op, tag_str.as_deref(), op_id);
         let bad = count_bad_or_unoriented_edges(&cand);
         if bad == 0 && !cand.faces.is_empty() {
+            // The tool was nudged by up to ~1e-4 of its size. A cut/intersect result no thicker
+            // than that nudge is the nudge itself (coincident or merely touching operands), not
+            // geometry: the true result is empty.
+            if !matches!(op, BoolOp::Union) {
+                let area: f64 = (0..cand.faces.len()).map(|fi| cand.face_area(fi)).sum();
+                let bs = bp.aabb().size();
+                let b_ext = bs.x.max(bs.y).max(bs.z);
+                let thickness = 2.0 * cand.signed_volume().abs() / area.max(1e-300);
+                if thickness < 5e-4 * b_ext + 1e-4 {
+                    return Ok(PolyMesh::new());
+                }
+            }
             return Ok(unnormalize(cand));
         }
         if bad < best_bad {
@@ -2100,9 +2277,16 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
 /// Zero cost for single-component meshes; cleanly permits valid negative-volume inner cavities
 /// (e.g. closed `shell(..., open_top=false)`) whose triangles do not intersect the outer shell.
 pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
+    check_overlapping_components(mesh) == OverlapCheck::Overlap
+}
+
+/// Multi-shell overlap check in near-linear time: shells are labelled by union-find, then a
+/// single triangle BVH finds candidate pairs across shells. A work budget bounds pathological
+/// layouts; when it runs out the result is `Unverified` instead of a multi-minute stall.
+pub fn check_overlapping_components(mesh: &PolyMesh) -> OverlapCheck {
     let n_faces = mesh.faces.len();
     if n_faces < 2 {
-        return false;
+        return OverlapCheck::Clear;
     }
 
     // 1. Sort-based face-edge Union-Find to partition connected shell components
@@ -2159,101 +2343,298 @@ pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
 
     let nc = comp_faces.len();
     if nc <= 1 {
-        return false;
+        return OverlapCheck::Clear;
     }
 
-    // 2. Per-component AABB and signed volume (fast O(N) pass)
-    let mut comp_bbs: Vec<Aabb> = Vec::with_capacity(nc);
+    // 2. Per-component signed volume and global bounds (fast O(N) pass)
     let mut comp_vols: Vec<f64> = Vec::with_capacity(nc);
     let mut global_bb = Aabb::empty();
     for c_faces in &comp_faces {
-        let mut bb = Aabb::empty();
         let mut vol6 = 0.0;
         for &fi in c_faces {
             for &vi in &mesh.faces[fi].verts {
-                bb.include(mesh.verts[vi]);
+                global_bb.include(mesh.verts[vi]);
             }
             for [a, b, c] in mesh.triangulate_face(fi) {
                 vol6 += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
             }
         }
-        global_bb.min = global_bb.min.min(bb.min);
-        global_bb.max = global_bb.max.max(bb.max);
-        comp_bbs.push(bb);
         comp_vols.push(vol6 / 6.0);
     }
-
+    if !global_bb.is_valid() {
+        return OverlapCheck::Clear;
+    }
     let mesh_scale = global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z).max(1e-9);
-    let aabb_eps = 1e-6 * mesh_scale;
 
-    // 3. Lazy per-component triangle + BVH build ONLY for components with an AABB overlap
-    let mut comp_data: Vec<Option<(Vec<Tri>, TriBvh)>> = (0..nc).map(|_| None).collect();
-    let ensure_comp = |cid: usize, comp_data: &mut [Option<(Vec<Tri>, TriBvh)>]| {
-        if comp_data[cid].is_some() {
-            return;
+    // 3. One BVH over every triangle (tagged with its shell id) instead of a shell-pair loop:
+    //    O(T log T + candidate pairs). A first pass runs in world axes; if thin diagonal shells
+    //    make the axis-aligned boxes useless, a second pass runs in the mesh's dominant frame.
+    if let Some(r) = overlap_pass(mesh, &comp_faces, &comp_vols, mesh_scale, None, OVERLAP_WORLD_BUDGET) {
+        return r;
+    }
+    let frame = dominant_edge_frame(mesh);
+    match overlap_pass(mesh, &comp_faces, &comp_vols, mesh_scale, Some(frame), OVERLAP_FRAME_BUDGET) {
+        Some(r) => r,
+        None => OverlapCheck::Unverified,
+    }
+}
+
+/// Outcome of the multi-shell overlap check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlapCheck {
+    /// No two shells cross, overlap or contain each other.
+    Clear,
+    /// At least two shells cross, overlap coplanar, or one solid sits inside another.
+    Overlap,
+    /// The work budget ran out before the mesh could be cleared (pathological shell layout).
+    Unverified,
+}
+
+/// Candidate triangle-pair / BVH-node visits allowed for the world-axis pass.
+const OVERLAP_WORLD_BUDGET: u64 = 6_000_000;
+/// Candidate visits allowed for the retry in the dominant-direction frame.
+const OVERLAP_FRAME_BUDGET: u64 = 40_000_000;
+
+/// Orthonormal frame whose first axis is the dominant direction of the mesh's longest
+/// triangle edges (power iteration on their length-weighted covariance). Deterministic.
+fn dominant_edge_frame(mesh: &PolyMesh) -> [Vec3; 3] {
+    let mut c = [[0.0f64; 3]; 3];
+    for fi in 0..mesh.faces.len() {
+        for [a, b, cc] in mesh.triangulate_face(fi) {
+            let p = [mesh.verts[a], mesh.verts[b], mesh.verts[cc]];
+            let mut best = Vec3::ZERO;
+            for k in 0..3 {
+                let e = p[(k + 1) % 3] - p[k];
+                if e.len_sq() > best.len_sq() {
+                    best = e;
+                }
+            }
+            let l = best.len();
+            if !l.is_finite() || l < 1e-300 {
+                continue;
+            }
+            let d = [best.x, best.y, best.z];
+            for (r, row) in c.iter_mut().enumerate() {
+                for (s, cell) in row.iter_mut().enumerate() {
+                    *cell += d[r] * d[s] / l;
+                }
+            }
         }
-        let mut tris = Vec::with_capacity(comp_faces[cid].len() * 2);
-        for &fi in &comp_faces[cid] {
+    }
+    let mut v = Vec3::new(0.6123, 0.5231, 0.5929).normalized();
+    for _ in 0..64 {
+        let w = Vec3::new(
+            c[0][0] * v.x + c[0][1] * v.y + c[0][2] * v.z,
+            c[1][0] * v.x + c[1][1] * v.y + c[1][2] * v.z,
+            c[2][0] * v.x + c[2][1] * v.y + c[2][2] * v.z,
+        );
+        let l = w.len();
+        if !l.is_finite() || l < 1e-300 {
+            break;
+        }
+        v = w / l;
+    }
+    let helper = if v.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let u = v.cross(helper).normalized();
+    let w = v.cross(u).normalized();
+    [v, u, w]
+}
+
+/// One pass of the multi-shell overlap check. `None` means the work budget ran out.
+fn overlap_pass(
+    mesh: &PolyMesh,
+    comp_faces: &[Vec<usize>],
+    comp_vols: &[f64],
+    mesh_scale: f64,
+    frame: Option<[Vec3; 3]>,
+    budget: u64,
+) -> Option<OverlapCheck> {
+    let nc = comp_faces.len();
+    let aabb_eps = 1e-6 * mesh_scale;
+    let xf = |p: Vec3| -> Vec3 {
+        match &frame {
+            Some(f) => Vec3::new(p.dot(f[0]), p.dot(f[1]), p.dot(f[2])),
+            None => p,
+        }
+    };
+
+    // Shell id rides in `tag_idx`; `first_tri[c]` is the first triangle of shell c.
+    let mut tris: Vec<Tri> = Vec::with_capacity(mesh.faces.len() * 2);
+    let mut first_tri: Vec<u32> = vec![u32::MAX; nc];
+    for (cid, c_faces) in comp_faces.iter().enumerate() {
+        for &fi in c_faces {
             for [a, b, c] in mesh.triangulate_face(fi) {
-                if let Some(t) = Tri::from_verts(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0) {
+                if let Some(t) = Tri::from_verts(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]), cid as u32, 0, 0) {
+                    if first_tri[cid] == u32::MAX {
+                        first_tri[cid] = tris.len() as u32;
+                    }
                     tris.push(t);
                 }
             }
         }
-        let bvh = TriBvh::build(&tris);
-        comp_data[cid] = Some((tris, bvh));
-    };
+    }
+    let bvh = TriBvh::build(&tris);
+    let mut work: u64 = 0;
 
+    // Triangle-triangle crossing or coplanar face overlap between different shells
     let mut hits: Vec<u32> = Vec::with_capacity(32);
-    for ci in 0..nc {
-        for cj in (ci + 1)..nc {
-            if !comp_bbs[ci].overlaps(&comp_bbs[cj], aabb_eps) {
+    for (i, ta) in tris.iter().enumerate() {
+        bvh.query_aabb(&ta.aabb, aabb_eps, &mut hits);
+        work += hits.len() as u64 + 1;
+        for &j in &hits {
+            let j = j as usize;
+            if j <= i {
                 continue;
             }
-            ensure_comp(ci, &mut comp_data);
-            ensure_comp(cj, &mut comp_data);
-            let (tris_i, bvh_i) = comp_data[ci].as_ref().unwrap();
-            let (tris_j, bvh_j) = comp_data[cj].as_ref().unwrap();
+            let tb = &tris[j];
+            if tb.tag_idx != ta.tag_idx && tris_overlap_3d(ta, tb, mesh_scale) {
+                return Some(OverlapCheck::Overlap);
+            }
+        }
+        if work > budget {
+            return None;
+        }
+    }
 
-            // Check triangle-triangle crossing or coplanar face overlap
-            for ta in tris_i {
-                bvh_j.query_aabb(&ta.aabb, aabb_eps, &mut hits);
-                for &tb_idx in &hits {
-                    if tris_overlap_3d(ta, &tris_j[tb_idx as usize], mesh_scale) {
-                        return true;
+    // Solid-inside-solid full containment (valid negative-volume inner cavities are skipped):
+    // one ray per positive shell through the shared BVH, crossing parity counted per other shell.
+    const RAYS: [Vec3; 3] = [
+        Vec3 { x: 0.7310552815, y: 0.5178911243, z: 0.4442371891 },
+        Vec3 { x: 0.3917284512, y: 0.8129471638, z: 0.4309184726 },
+        Vec3 { x: 0.5521938476, y: 0.2917463851, z: 0.7809815432 },
+    ];
+    let n_pos = comp_vols.iter().filter(|v| **v > 1e-12).count();
+    if n_pos < 2 {
+        return Some(OverlapCheck::Clear);
+    }
+    let mut crossings: Vec<u32> = vec![0; nc];
+    let mut touched: Vec<u32> = Vec::new();
+    let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+    for ci in 0..nc {
+        if comp_vols[ci] <= 1e-12 || first_tri[ci] == u32::MAX {
+            continue;
+        }
+        let p = tris[first_tri[ci] as usize].centroid;
+        let mut resolved = false;
+        for ray_dir in &RAYS {
+            let inv_dir = Vec3::new(1.0 / ray_dir.x, 1.0 / ray_dir.y, 1.0 / ray_dir.z);
+            for &t in &touched {
+                crossings[t as usize] = 0;
+            }
+            touched.clear();
+            let mut grazing = false;
+            stack.clear();
+            if !bvh.nodes.is_empty() {
+                stack.push(0);
+            }
+            'walk: while let Some(ni) = stack.pop() {
+                work += 1;
+                let node = &bvh.nodes[ni as usize];
+                if !ray_hits_aabb(p, inv_dir, &node.aabb) {
+                    continue;
+                }
+                if node.count > 0 {
+                    let s = node.left as usize;
+                    let e = s + node.count as usize;
+                    for &ti in &bvh.indices[s..e] {
+                        let t = &tris[ti as usize];
+                        let cj = t.tag_idx as usize;
+                        if cj == ci || comp_vols[cj] <= 1e-12 {
+                            continue;
+                        }
+                        if !ray_hits_aabb_padded(p, inv_dir, &t.aabb, 1e-4) {
+                            continue;
+                        }
+                        match ray_tri_intersect(p, *ray_dir, t.v[0], t.v[1], t.v[2]) {
+                            RayHit::Hit => {
+                                if crossings[cj] == 0 {
+                                    touched.push(cj as u32);
+                                }
+                                crossings[cj] += 1;
+                            }
+                            RayHit::Graze => {
+                                grazing = true;
+                                break 'walk;
+                            }
+                            RayHit::Miss => {}
+                        }
                     }
+                } else {
+                    stack.push(node.left);
+                    stack.push(node.right);
                 }
             }
-
-            // Check solid-inside-solid full containment (skip valid negative-volume inner cavities!)
-            if comp_vols[ci] > 1e-12 && comp_vols[cj] > 1e-12 {
-                if let Some(t0) = tris_i.first() {
-                    if bvh_j.point_inside(tris_j, t0.centroid) {
-                        return true;
-                    }
+            if work > budget {
+                return None;
+            }
+            if !grazing {
+                resolved = true;
+                break;
+            }
+        }
+        if resolved {
+            if touched.iter().any(|&t| crossings[t as usize] & 1 == 1) {
+                return Some(OverlapCheck::Overlap);
+            }
+        } else {
+            // Every ray grazed an edge or vertex: exact generalized winding number per shell.
+            work += tris.len() as u64;
+            if work > budget {
+                return None;
+            }
+            let mut wn: Vec<f64> = vec![0.0; nc];
+            for t in &tris {
+                let cj = t.tag_idx as usize;
+                if cj == ci || comp_vols[cj] <= 1e-12 {
+                    continue;
                 }
-                if let Some(t0) = tris_j.first() {
-                    if bvh_i.point_inside(tris_i, t0.centroid) {
-                        return true;
-                    }
-                }
+                wn[cj] += winding_number(std::slice::from_ref(t), p);
+            }
+            if wn.iter().any(|w| w.abs() > 0.5) {
+                return Some(OverlapCheck::Overlap);
             }
         }
     }
 
-    false
+    Some(OverlapCheck::Clear)
 }
 
 /// Fast BVH-accelerated geometric self-intersection detector for a single mesh.
 /// Checks every pair of non-adjacent triangles (sharing zero vertex indices and no coincident
 /// vertex coordinates) whose AABBs overlap, returning `true` if any pair crosses or overlaps in 3D.
 pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
+    check_self_intersections(mesh, u64::MAX) == OverlapCheck::Overlap
+}
+
+/// Candidate triangle-pair visits the strict/observe self-intersection check may spend.
+pub const SELF_INTERSECTION_BUDGET: u64 = 40_000_000;
+
+/// `has_self_intersections` with a work budget (candidate triangle pairs visited). Returns
+/// `Unverified` when the budget runs out before the mesh could be cleared.
+pub fn check_self_intersections(mesh: &PolyMesh, budget: u64) -> OverlapCheck {
+    // World axes first; thin diagonal geometry that defeats axis-aligned boxes gets a second
+    // pass in the mesh's dominant edge frame before the check gives up.
+    let first = self_intersection_pass(mesh, None, budget.min(OVERLAP_WORLD_BUDGET));
+    if first != OverlapCheck::Unverified || budget <= OVERLAP_WORLD_BUDGET {
+        return first;
+    }
+    self_intersection_pass(mesh, Some(dominant_edge_frame(mesh)), budget)
+}
+
+fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> OverlapCheck {
+    let mut work: u64 = 0;
+    let xf = |p: Vec3| -> Vec3 {
+        match &frame {
+            Some(f) => Vec3::new(p.dot(f[0]), p.dot(f[1]), p.dot(f[2])),
+            None => p,
+        }
+    };
     if mesh.faces.len() < 2 {
-        return false;
+        return OverlapCheck::Clear;
     }
     let bb = mesh.aabb();
     if !bb.is_valid() {
-        return false;
+        return OverlapCheck::Clear;
     }
     let mesh_scale = bb.size().x.max(bb.size().y).max(bb.size().z).max(1e-9);
     let aabb_eps = 1e-6 * mesh_scale;
@@ -2266,7 +2647,7 @@ pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
             if a == b || b == c || c == a {
                 continue;
             }
-            if let Some(t) = Tri::from_verts(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0) {
+            if let Some(t) = Tri::from_verts(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]), 0, 0, 0) {
                 tris.push(t);
                 tri_v.push([a, b, c]);
             }
@@ -2274,7 +2655,7 @@ pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
     }
     let nt = tris.len();
     if nt < 2 {
-        return false;
+        return OverlapCheck::Clear;
     }
     let bvh = TriBvh::build(&tris);
     let mut hits: Vec<u32> = Vec::with_capacity(32);
@@ -2283,6 +2664,10 @@ pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
         let vi = tri_v[i];
         let ti = &tris[i];
         bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
+        work = work.saturating_add(hits.len() as u64 + 1);
+        if work > budget {
+            return OverlapCheck::Unverified;
+        }
         for &j_u32 in &hits {
             let j = j_u32 as usize;
             if j <= i {
@@ -2311,9 +2696,9 @@ pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
                 continue;
             }
             if tris_overlap_3d(ti, tj, mesh_scale) {
-                return true;
+                return OverlapCheck::Overlap;
             }
         }
     }
-    false
+    OverlapCheck::Clear
 }

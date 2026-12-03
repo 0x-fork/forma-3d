@@ -37,6 +37,20 @@ pub fn extrude_faces(
         return Err("extrude: selected faces have zero average normal".into());
     }
     let offset = avg_normal * dist;
+    if !offset.is_finite() {
+        return Err(format!("extrude: distance must be finite (got {dist})"));
+    }
+
+    // Inward extrusion (offset against the selected faces' own normals) cannot be built by
+    // stitching walls: they would fold back through the solid and the moved cap would pass
+    // through it. It is a pocket: subtract the swept prism from the part instead.
+    let mut own_normal = Vec3::ZERO;
+    for &fi in &selected {
+        own_normal = own_normal + mesh.face_normal(fi) * mesh.face_area(fi);
+    }
+    if offset.dot(own_normal) < 0.0 {
+        return extrude_inward_pocket(mesh, &selected, offset, dist, op_id);
+    }
 
     let mut out = mesh.clone();
     // Collect boundary directed edges of the selected region
@@ -86,8 +100,71 @@ pub fn extrude_faces(
     Ok(out)
 }
 
-/// Inset each selected face toward its centroid by `amount` (metric distance clamped safely),
-/// optionally offsetting the inner face along its normal by `depth`.
+/// Inward `extrude`: removes the prism swept by the selected faces along `offset`.
+fn extrude_inward_pocket(
+    mesh: &PolyMesh,
+    selected: &HashSet<usize>,
+    offset: Vec3,
+    dist: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let mut sel_sorted: Vec<usize> = selected.iter().copied().collect();
+    sel_sorted.sort_unstable();
+    let mut tool = PolyMesh::new();
+    let mut top: HashMap<usize, usize> = HashMap::new();
+    let mut bot: HashMap<usize, usize> = HashMap::new();
+    let mut dir_edges: HashSet<(usize, usize)> = HashSet::new();
+    for &fi in &sel_sorted {
+        let fv = &mesh.faces[fi].verts;
+        let n = fv.len();
+        for i in 0..n {
+            let v = fv[i];
+            if !top.contains_key(&v) {
+                let t = tool.add_vert(mesh.verts[v]);
+                let b = tool.add_vert(mesh.verts[v] + offset);
+                top.insert(v, t);
+                bot.insert(v, b);
+            }
+            dir_edges.insert((v, fv[(i + 1) % n]));
+        }
+    }
+    for &fi in &sel_sorted {
+        let fv = &mesh.faces[fi].verts;
+        let up: SmallVec<[usize; 4]> = fv.iter().map(|v| top[v]).collect();
+        let down: SmallVec<[usize; 4]> = fv.iter().rev().map(|v| bot[v]).collect();
+        tool.add_face(up, op_id, None);
+        tool.add_face(down, op_id, None);
+    }
+    let mut walls: Vec<(usize, usize)> = dir_edges.iter().copied().filter(|&(u, v)| !dir_edges.contains(&(v, u))).collect();
+    walls.sort_unstable();
+    for (u, v) in walls {
+        tool.add_face(smallvec![top[&v], top[&u], bot[&u], bot[&v]], op_id, None);
+    }
+    let tool_vol = tool.signed_volume();
+    if !tool_vol.is_finite() || tool_vol.abs() < 1e-300 {
+        return Err(format!("extrude: distance {dist} sweeps no volume (selected faces are parallel to the extrusion direction)"));
+    }
+    if tool_vol < 0.0 {
+        tool.flip_winding();
+    }
+    let mut out = crate::boolean::boolean_op(mesh, &tool, crate::boolean::BoolOp::Difference, Some("extrude"), op_id)
+        .map_err(|e| format!("extrude: inward distance {dist} could not be cut as a pocket ({e})"))?;
+    if out.faces.is_empty() {
+        return Err(format!("extrude: inward distance {dist} pushes the selected faces through the whole part (nothing would remain)"));
+    }
+    let dir = offset.normalized();
+    for fi in 0..out.faces.len() {
+        if out.faces[fi].has_tag("bool:extrude") {
+            let tag = if out.face_normal(fi).dot(dir) < -0.5 { "cap" } else { "wall" };
+            out.faces[fi].add_tag(tag);
+        }
+    }
+    Ok(out)
+}
+
+/// Inset each selected face by a uniform border `amount` wide (every edge offset inward by
+/// `amount` in the face plane), optionally offsetting the inner face along its normal by `depth`.
+/// Errors when the amount is not positive or does not fit the face.
 pub fn inset_faces(
     mesh: &PolyMesh,
     sel: &FaceSelector,
@@ -99,6 +176,12 @@ pub fn inset_faces(
     if selected.is_empty() {
         return Err("inset: face selector matched 0 faces".into());
     }
+    if !amount.is_finite() || amount <= 0.0 {
+        return Err(format!("inset: amount must be a finite distance > 0 (got {amount})"));
+    }
+    if !depth.is_finite() {
+        return Err(format!("inset: depth must be finite (got {depth})"));
+    }
     let sel_set: HashSet<usize> = selected.iter().copied().collect();
     let mut out = PolyMesh::new();
     out.verts = mesh.verts.clone();
@@ -108,25 +191,52 @@ pub fn inset_faces(
             out.faces.push(f.clone());
             continue;
         }
-        let c = mesh.face_centroid(fi);
         let nrm = mesh.face_normal(fi);
         let n = f.verts.len();
-        // Compute max safe inset fraction from min centroid-to-vertex distance
-        let min_r = f
-            .verts
-            .iter()
-            .map(|&vi| (mesh.verts[vi] - c).len())
-            .fold(f64::INFINITY, f64::min);
-        let frac = if min_r > 1e-6 {
-            (amount / min_r).clamp(0.02, 0.92)
-        } else {
-            0.2
-        };
+        // True polygon offset: every edge moves inward by `amount` in the face plane, so the
+        // border is `amount` wide on every side (mitered corners).
+        let mut edge_dir: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
+        let mut edge_len: SmallVec<[f64; 4]> = SmallVec::with_capacity(n);
+        for i in 0..n {
+            let e = mesh.verts[f.verts[(i + 1) % n]] - mesh.verts[f.verts[i]];
+            // Keep the direction in the face plane (faces may be slightly non-planar).
+            let e = e - nrm * e.dot(nrm);
+            let l = e.len();
+            if n < 3 || !l.is_finite() || l < 1e-12 || nrm.len_sq() < 0.5 {
+                return Err(format!("inset: face {fi} is degenerate (zero-length edge or zero area)"));
+            }
+            edge_dir.push(e / l);
+            edge_len.push(l);
+        }
+        // Per-unit-amount displacement of each corner (miter of its two edge offsets).
+        let mut corner: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
+        for i in 0..n {
+            let n_prev = nrm.cross(edge_dir[(i + n - 1) % n]);
+            let n_next = nrm.cross(edge_dir[i]);
+            let denom = 1.0 + n_prev.dot(n_next);
+            if denom < 1e-6 {
+                return Err(format!("inset: face {fi} has a corner that folds back on itself; it cannot be offset"));
+            }
+            corner.push((n_prev + n_next) / denom);
+        }
+        // Each edge shrinks linearly with the amount; the first edge to reach zero sets the limit.
+        let mut max_amount = f64::INFINITY;
+        for i in 0..n {
+            let rate = (corner[(i + 1) % n] - corner[i]).dot(edge_dir[i]);
+            if rate < -1e-12 {
+                max_amount = max_amount.min(edge_len[i] / -rate);
+            }
+        }
+        if amount >= max_amount * (1.0 - 1e-9) {
+            return Err(format!(
+                "inset: amount {amount} does not fit face {fi} (a uniform border on it must be narrower than {max_amount:.6})"
+            ));
+        }
 
         let mut inner_verts: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
-        for &vi in &f.verts {
+        for (i, &vi) in f.verts.iter().enumerate() {
             let p = mesh.verts[vi];
-            let np = p.lerp(c, frac) + nrm * depth;
+            let np = p + corner[i] * amount + nrm * depth;
             inner_verts.push(out.add_vert(np));
         }
         // Rim quads

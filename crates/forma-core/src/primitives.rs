@@ -201,6 +201,14 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
+    if let Some((i, &(r, z))) = profile.iter().enumerate().find(|(_, p)| !p.0.is_finite() || !p.1.is_finite()) {
+        return Err(format!("revolve: profile point {i} ({r}, {z}) is not finite"));
+    }
+    if let Some((i, &(r, z))) = profile.iter().enumerate().find(|(_, p)| p.0 < 0.0) {
+        return Err(format!(
+            "revolve: profile point {i} ({r}, {z}) has a negative radius; radii must be >= 0 (the profile is (r, z) on one side of the axis)"
+        ));
+    }
     let segs = segs.clamp(6, 128);
     // Clean consecutive duplicates and build explicit list starting/ending at r=0 if needed
     let mut pts: Vec<(f64, f64)> = Vec::new();
@@ -289,6 +297,30 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     if points.len() > 256 {
         return Err("tube path exceeds maximum of 256 points".into());
     }
+    if let Some(bad) = points.iter().position(|p| !p.is_finite()) {
+        return Err(format!("tube: path point {bad} is not finite"));
+    }
+    // Repeated consecutive points carry no direction and would stack two rings on one spot;
+    // a path that returns to its first point is a closed loop (no caps), not two overlapping ends.
+    let same_tol_sq = (radius * 1e-6).powi(2);
+    let mut cleaned: Vec<Vec3> = Vec::with_capacity(points.len());
+    for &p in points {
+        if cleaned.last().map_or(true, |q| (p - *q).len_sq() > same_tol_sq) {
+            cleaned.push(p);
+        }
+    }
+    let mut closed = closed;
+    if cleaned.len() >= 3 && (cleaned[0] - cleaned[cleaned.len() - 1]).len_sq() <= same_tol_sq {
+        cleaned.pop();
+        closed = true;
+    }
+    if cleaned.len() < 2 || (closed && cleaned.len() < 3) {
+        return Err(format!(
+            "tube: path has only {} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)",
+            cleaned.len()
+        ));
+    }
+    let points: &[Vec3] = &cleaned;
     let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
     let mut tangents = Vec::with_capacity(n);
@@ -365,6 +397,11 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
         m.add_face(end_cap, op_id, Some("cap_end"));
     }
     m.ensure_outward_winding();
+    if crate::boolean::has_self_intersections(&m) {
+        return Err(format!(
+            "tube: sweep self-intersects (the path folds back or turns tighter than radius {radius} allows; widen the turn or reduce r)"
+        ));
+    }
     Ok(m)
 }
 
@@ -766,7 +803,7 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
     if text.chars().count() > 64 {
         return Err("text3d exceeds maximum of 64 characters".into());
     }
-    if height <= 1e-5 || depth <= 1e-5 {
+    if !height.is_finite() || !depth.is_finite() || height <= 1e-5 || depth <= 1e-5 {
         return Err("text3d height and depth must be positive".into());
     }
     let glyph = |ch: char| -> [u8; 7] {
@@ -816,6 +853,24 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
     };
 
     let chars: Vec<char> = text.chars().collect();
+    // A character outside the built-in 5x7 font would render as a blank cell: refuse it by name
+    // instead of silently dropping part of the text.
+    let mut unsupported: Vec<char> = Vec::new();
+    for &ch in &chars {
+        if ch != ' ' && glyph(ch) == [0; 7] && !unsupported.contains(&ch) {
+            unsupported.push(ch);
+        }
+    }
+    if !unsupported.is_empty() {
+        let list: Vec<String> = unsupported
+            .iter()
+            .map(|c| if c.is_control() { format!("'{}'", c.escape_default()) } else { format!("'{c}'") })
+            .collect();
+        return Err(format!(
+            "text3d: unsupported character(s) {} (the built-in font has A-Z, 0-9, space and - . _ : only)",
+            list.join(" ")
+        ));
+    }
     let cell = height / 7.0;
     let pitch_x = cell * 6.0;
     let total_w = (chars.len() as f64) * pitch_x - cell;

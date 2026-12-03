@@ -95,7 +95,7 @@ fn aabb_dist_sq(a: &Aabb, b: &Aabb) -> f64 {
 
 /// Closest point on triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
 #[inline]
-fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+pub(crate) fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
