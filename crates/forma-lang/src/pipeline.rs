@@ -287,6 +287,93 @@ fn warn_if_clamped(scene: &mut Scene, op: &str, param: &str, requested: usize, l
     }
 }
 
+/// Most positional arguments each function reads. More than this used to be dropped silently.
+fn max_call_positional(name: &str) -> Option<usize> {
+    Some(match name {
+        "sqrt" | "sin" | "cos" | "asin" | "acos" | "abs" | "deg" | "rad" => 1,
+        "bezier" => 2,
+        "nurbs" | "bspline" => 3,
+        "clearance" | "section" => 2,
+        "checkpoint" | "rollback" | "del" | "remove" => 1,
+        "undo" => 0,
+        "box" => 3,
+        "cyl" | "cylinder" | "prism" => 4,
+        "cone" | "frustum" => 4,
+        "sphere" => 2,
+        "torus" => 3,
+        "revolve" => 2,
+        "arc_tube" => 7,
+        "tube" => 3,
+        "extrude2d" => 3,
+        "pipe" | "hollow_cyl" => 5,
+        "loft" => 2,
+        "thread" | "helix" => 5,
+        "sweep" => 2,
+        "text3d" | "text" => 3,
+        "load" | "import" => 2,
+        _ => return None,
+    })
+}
+
+/// Most positional arguments each pipeline op reads (not counting the piped mesh).
+fn max_pipe_positional(op_name: &str) -> Option<usize> {
+    Some(match op_name {
+        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => 1,
+        "bevel" => 3,
+        "shell" | "extrude" | "subsurf" | "subdiv" => 2,
+        "inset" => 3,
+        "move" | "translate" | "rot" | "rotate" | "scale" | "color" => 3,
+        "align_z0" => 1,
+        "align" => 3,
+        "on" | "place_on" => 2,
+        "mat" | "material" => 4,
+        "mirror" => 2,
+        "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
+        "decimate" | "lod" | "textures" | "tex" | "paint" | "remesh" => 1,
+        "lit" | "flat" => 0,
+        "smooth" | "unwrap" | "uv" => 2,
+        "solidify" | "deform" | "bisect" => 3,
+        _ => return None,
+    })
+}
+
+fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&str]>, ctx: &str) -> Result<(), String> {
+    let Some(max) = max else { return Ok(()) };
+    if n <= max {
+        return Ok(());
+    }
+    let kws = match allowed_kw {
+        Some(k) if !k.is_empty() => format!("; keywords: {}", k.join(", ")),
+        _ => String::new(),
+    };
+    Err(format!("{ctx}: takes at most {max} positional argument(s), got {n}{kws}"))
+}
+
+const CALL_NAMES: &[&str] = &[
+    "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
+    "pipe", "hollow_cyl", "loft", "thread", "helix", "sweep", "text3d", "text", "load", "import", "bezier", "nurbs",
+    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "del", "remove", "sqrt", "sin", "cos", "asin",
+    "acos", "abs", "deg", "rad",
+];
+
+const PIPE_OP_NAMES: &[&str] = &[
+    "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
+    "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
+    "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "textures", "tex",
+    "paint", "lit", "smooth", "flat", "solidify", "deform", "unwrap", "uv", "remesh", "bisect",
+];
+
+/// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
+fn unknown_name_hint(name: &str, known: &[&str]) -> String {
+    let lower = name.to_lowercase();
+    let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
+    let suggestion = match best {
+        Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
+        _ => String::new(),
+    };
+    format!("{suggestion}; accepted: {}", known.join(", "))
+}
+
 fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "asin" | "acos" | "abs" | "deg" | "rad" => &["x"],
@@ -622,6 +709,7 @@ impl<'a> Parser<'a> {
         if let Some(allowed) = allowed_call_kwargs(name) {
             check_allowed_kwargs(&kw, allowed, &ctx)?;
         }
+        check_positional_count(pos.len(), max_call_positional(name), allowed_call_kwargs(name), &ctx)?;
         let get_num_any = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
             for &k in keys {
                 if let Some(v) = kw.get(k) {
@@ -963,7 +1051,11 @@ impl<'a> Parser<'a> {
                     .load_asset_mesh_with_opts(path_or_key, yup)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
-            _ => return Err(format!("{ctx}: unknown function '{name}'")),
+            _ => {
+                let mut known: Vec<&str> = CALL_NAMES.to_vec();
+                known.extend_from_slice(PIPE_OP_NAMES);
+                return Err(format!("{ctx}: unknown function '{name}'{}", unknown_name_hint(name, &known)));
+            }
         };
 
         // Optional placement kwargs common to all primitives: rot=, at= (single OR multi-point!), z0=
@@ -1020,6 +1112,7 @@ impl<'a> Parser<'a> {
         if let Some(allowed) = allowed_pipe_kwargs(op_name) {
             check_allowed_kwargs(&kw, allowed, &ctx)?;
         }
+        check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), &ctx)?;
         let op_id = self.scene.next_op();
         match op_name {
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" => {
@@ -1313,7 +1406,7 @@ impl<'a> Parser<'a> {
                 let clear_inner = kw.get("clear_inner").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
-            _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'")),
+            _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'{}", unknown_name_hint(op_name, PIPE_OP_NAMES))),
         }
     }
 }

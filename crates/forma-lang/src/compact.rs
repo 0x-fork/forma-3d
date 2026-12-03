@@ -317,6 +317,48 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
             continue;
         }
         let cmd = tokens[0];
+        // Trailing tokens on fixed-arity commands used to be dropped silently.
+        let fixed_arity: Option<(usize, &str)> = match cmd {
+            "bev" => Some((5, "bev ID edge_sel w [segs]")),
+            "fil" => Some((5, "fil ID edge_sel r [segs]")),
+            "shl" => Some((4, "shl ID t [open|closed]")),
+            "ext" => Some((4, "ext ID face_sel d")),
+            "ins" => Some((5, "ins ID face_sel a [d]")),
+            "subdiv" => Some((3, "subdiv ID n")),
+            "mov" => Some((5, "mov ID dx dy dz")),
+            "rot" => Some((5, "rot ID rx ry rz")),
+            "scl" => Some((5, "scl ID sx sy sz")),
+            "z0" => Some((3, "z0 ID z")),
+            "mir" => Some((3, "mir ID x|y|z")),
+            "del" => Some((2, "del ID")),
+            "ckpt" => Some((2, "ckpt ID")),
+            "rb" => Some((2, "rb ID")),
+            "undo" => Some((1, "undo")),
+            _ => None,
+        };
+        if let Some((max_tokens, usage)) = fixed_arity {
+            if tokens.len() > max_tokens {
+                return Err(format!(
+                    "line {line}: {cmd}: unexpected trailing token '{}' (usage: {usage})",
+                    tokens[max_tokens]
+                ));
+            }
+        }
+        if cmd == "shl" && tokens.len() > 3 && tokens[3] != "open" && tokens[3] != "closed" {
+            return Err(format!("line {line}: shl: expected open or closed, got '{}' (usage: shl ID t [open|closed])", tokens[3]));
+        }
+        if cmd == "mir" && tokens.len() > 2 && !matches!(tokens[2], "x" | "y" | "z") {
+            return Err(format!("line {line}: mir: invalid axis '{}' (usage: mir ID x|y|z)", tokens[2]));
+        }
+        if matches!(cmd, "bev" | "fil" | "subdiv") {
+            let (idx, what) = if cmd == "subdiv" { (2, "n") } else { (4, "segs") };
+            if let Some(tok) = tokens.get(idx) {
+                let v = parse_f(tok, line)?;
+                if !(v >= 0.0 && v <= 1024.0 && v.fract() == 0.0) {
+                    return Err(format!("line {line}: {cmd}: {what} must be a whole number >= 0 (got {tok})"));
+                }
+            }
+        }
         match cmd {
             "new" => {
                 if tokens.len() < 3 {
@@ -469,7 +511,11 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                 }
                 scene.set_part(id, mesh).map_err(|e| format!("line {line}: {e}"))?;
             }
-            other => return Err(format!("line {line}: unknown command '{other}'")),
+            other => {
+                return Err(format!(
+                    "line {line}: unknown command '{other}' (accepted: new, add, sub, int, bev, fil, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo)"
+                ))
+            }
         }
     }
     Ok(())
