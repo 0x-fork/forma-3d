@@ -2379,7 +2379,8 @@ fn tri_plane_overlap_interval(tri: &[Vec3; 3], dists: [f64; 3], line_dir: Vec3, 
 }
 
 fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
-    let plane_eps = 1e-7 * scale.max(1e-9);
+    let s = scale.max(1e-9);
+    let plane_eps = 1e-7 * s;
     let da = [
         b.normal.dot(a.v[0]) - b.w,
         b.normal.dot(a.v[1]) - b.w,
@@ -2401,19 +2402,33 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
         return false;
     }
     let line_dir = a.normal.cross(b.normal);
-    if line_dir.len_sq() < 1e-10 {
+    if line_dir.len_sq() < 1e-6 {
+        // Parallel or nearly parallel planes: only count as overlapping if genuinely coplanar
+        // and their 2D projections share positive area.
+        if da.iter().any(|d| d.abs() > plane_eps) || db.iter().any(|d| d.abs() > plane_eps) {
+            return false;
+        }
         let area = coplanar_tris_overlap_area(&a.v, &b.v, a.normal);
-        let area_eps = 1e-10 * scale * scale;
+        let area_eps = 1e-10 * s * s;
         return area > area_eps;
     }
+    // Non-parallel planes: a triangle strictly on one side of the other's plane cannot intersect it.
+    if (da[0] > 0.0 && da[1] > 0.0 && da[2] > 0.0)
+        || (da[0] < 0.0 && da[1] < 0.0 && da[2] < 0.0)
+        || (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0)
+        || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0)
+    {
+        return false;
+    }
     let d = line_dir.normalized();
-    let Some((ta0, ta1)) = tri_plane_overlap_interval(&a.v, da, d, plane_eps) else {
+    let exact_eps = 1e-12 * s;
+    let Some((ta0, ta1)) = tri_plane_overlap_interval(&a.v, da, d, exact_eps) else {
         return false;
     };
-    let Some((tb0, tb1)) = tri_plane_overlap_interval(&b.v, db, d, plane_eps) else {
+    let Some((tb0, tb1)) = tri_plane_overlap_interval(&b.v, db, d, exact_eps) else {
         return false;
     };
-    ta0.max(tb0) < ta1.min(tb1) - 1e-7 * scale.max(1e-9)
+    ta0.max(tb0) < ta1.min(tb1) - plane_eps
 }
 
 /// Fast per-component AABB + BVH inter-shell overlap check for multi-component meshes.

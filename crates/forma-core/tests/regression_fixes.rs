@@ -219,8 +219,8 @@ fn test_renderer_per_view_tight_framing_on_elongated_prop() {
 }
 
 #[test]
-fn test_issue_17_sweep_and_prune_many_disjoint_shells_fast_and_accurate() {
-    // 10 x 10 x 10 = 1,000 disjoint shells (previously O(S^2) = 500k AABB pairs)
+fn test_sweep_and_prune_many_disjoint_shells_fast_and_accurate() {
+    // 10 x 10 x 10 = 1,000 disjoint shells verified via sweep-and-prune broadphase.
     let mut grid = PolyMesh::new();
     let unit = make_box(0.5, 0.5, 0.5, 1);
     for ix in 0..10 {

@@ -1,7 +1,7 @@
 //! Model length units.
 //!
 //! Forma geometry is unitless internally: a coordinate of `1.0` means "one model unit".
-//! The model unit defaults to the metre (historic behaviour) and can be set to anything
+//! The model unit defaults to the metre and can be set to anything
 //! the export formats can describe (e.g. millimetres for a 3D-printed case). Exporters that
 //! carry a unit (3MF, STEP) declare it; glTF (always metres by spec) is scaled from it;
 //! OBJ/STL have no unit field and are written in model units.

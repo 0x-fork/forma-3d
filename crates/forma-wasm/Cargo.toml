@@ -1,8 +1,8 @@
 [package]
 name = "forma-wasm"
-version = "0.4.2"
-edition = "2021"
-license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Zero-dependency WebAssembly core for Forma (Node.js, Deno, Bun, and browsers)"
 
 [lib]

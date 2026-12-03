@@ -1,5 +1,5 @@
-//! Fast native exporters: Binary glTF 2.0 (.glb), Wavefront (.obj), Binary (.stl),
-//! and optional stock-Blender .blend bridge.
+//! Native exporters: Binary glTF 2.0 (.glb), Wavefront (.obj), Binary (.stl),
+//! 3MF (.3mf), faceted STEP (.step/.stp), and Blender (.blend via optional Blender CLI bridge).
 
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -936,13 +936,117 @@ pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: Unit) -> Re
     }
 }
 
-/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp), treating model coordinates as metres.
+/// Convert glTF 2.0 binary (`.glb`) bytes into a native Blender `.blend` file via Blender CLI.
+///
+/// Locates Blender via `BLENDER_BIN`, then `blender` on `PATH`, and on macOS falls back to
+/// `/Applications/Blender.app/Contents/MacOS/Blender`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let abs_out = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir: {e}"))?
+            .join(out)
+    };
+    if let Some(parent) = abs_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+        }
+    }
+
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_glb = std::env::temp_dir().join(format!(
+        "forma_blend_bridge_{}_{}.glb",
+        std::process::id(),
+        seq
+    ));
+    std::fs::write(&tmp_glb, glb_bytes)
+        .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
+
+    let py = format!(
+        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
+         bpy.ops.import_scene.gltf(filepath={:?}); \
+         bpy.ops.wm.save_as_mainfile(filepath={:?})",
+        tmp_glb.to_string_lossy(),
+        abs_out.to_string_lossy()
+    );
+
+    let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
+        Ok(v) if !v.trim().is_empty() => vec![v],
+        _ => {
+            let mut list = vec!["blender".to_string()];
+            #[cfg(target_os = "macos")]
+            list.push("/Applications/Blender.app/Contents/MacOS/Blender".to_string());
+            list
+        }
+    };
+
+    let mut last_not_found = false;
+    let mut result = None;
+    for bin in &candidates {
+        match Command::new(bin)
+            .args(["--background", "--factory-startup", "--python-expr", &py])
+            .output()
+        {
+            Ok(output) => {
+                result = Some((bin.as_str(), output));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_not_found = true;
+                continue;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_glb);
+                return Err(format!("failed to invoke Blender bridge ({bin}): {e}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_glb);
+
+    let Some((bin, output)) = result else {
+        let tried = candidates.join(", ");
+        let hint = if last_not_found {
+            "install Blender or set BLENDER_BIN=/path/to/blender"
+        } else {
+            "set BLENDER_BIN=/path/to/blender"
+        };
+        return Err(format!(
+            "Blender executable not found for .blend export (tried: {tried}; {hint})"
+        ));
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        return Err(format!("Blender .blend export failed ({bin}): {detail}"));
+    }
+    Ok(())
+}
+
+/// Export a PolyMesh to a Blender `.blend` file via the optional Blender CLI bridge.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_blend_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
+    let glb_bytes = write_glb_bytes_with_unit(mesh, true, unit)?;
+    write_blend_from_glb_bytes(&glb_bytes, path)
+}
+
+/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native),
+/// treating model coordinates as metres.
 pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     export_mesh_with_unit(mesh, path, Unit::Meter)
 }
 
-/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp) for a model authored in `unit`
-/// (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
+/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native)
+/// for a model authored in `unit` (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
 pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
     let ext = path
         .extension()
@@ -955,6 +1059,14 @@ pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf_with_unit(mesh, path, unit),
         "step" | "stp" => write_step_with_unit(mesh, path, unit),
-        _ => Err(format!("unsupported export extension '.{ext}' (supported: .glb, .obj, .stl, .3mf, .step)")),
+        #[cfg(not(target_arch = "wasm32"))]
+        "blend" => write_blend_with_unit(mesh, path, unit),
+        _ => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let supported = ".glb, .obj, .stl, .3mf, .step, .blend";
+            #[cfg(target_arch = "wasm32")]
+            let supported = ".glb, .obj, .stl, .3mf, .step";
+            Err(format!("unsupported export extension '.{ext}' (supported: {supported})"))
+        }
     }
 }

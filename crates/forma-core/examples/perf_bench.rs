@@ -1,5 +1,5 @@
-//! Microsecond-precision kernel benchmark & invariant gate for autoresearch hill-climbing.
-//! Run with: cargo run --release --offline -p forma-core --example perf_bench
+//! Microsecond-precision kernel benchmark & manifold invariant check.
+//! Run with: cargo run --release -p forma-core --example perf_bench
 
 use forma_core::boolean::BoolOp;
 use forma_core::export::write_glb_bytes;
@@ -25,7 +25,7 @@ fn bench_us<F: FnMut()>(iters: usize, mut f: F) -> f64 {
 }
 
 fn main() {
-    let mut total_12_ms = 0.0;
+    let mut total_suite_ms = 0.0;
 
     // --- Microbenchmarks of individual primitives & ops ---
     let us_box = bench_us(200, || { let _ = make_box(2.0, 2.0, 2.0, 1); });
@@ -74,7 +74,7 @@ fn main() {
     println!("  write_glb:    {:8.1} us", us_glb);
     println!("  render_512px: {:8.1} us", us_png);
 
-    // --- Full end-to-end macro benchmarks (the 6 hardest modeling tasks + invariant assertions) ---
+    // --- Full end-to-end macro benchmarks (8 canonical modeling tasks + invariant assertions) ---
     println!("\n=== FULL MODELING PIPELINE LATENCY (ms, median of 3, strict WT=true NM=0) ===");
     let run_case = |name: &str, exp_vol: f64, f: &dyn Fn() -> Scene| -> f64 {
         let mut times = Vec::new();
@@ -93,7 +93,7 @@ fn main() {
         let inv = last_inv.unwrap();
         assert!(
             inv.watertight && inv.non_manifold_edges == 0 && (inv.volume - exp_vol).abs() < 0.03,
-            "INVARIANT REGRESSION on {name}: WT={} NM={} B={} vol={:.4} (exp {:.4})",
+            "INVARIANT FAILURE on {name}: WT={} NM={} B={} vol={:.4} (exp {:.4})",
             inv.watertight, inv.non_manifold_edges, inv.boundary_edges, inv.volume, exp_vol
         );
         println!("  {:18} {:8.2} ms  V={:5} F={:5}  vol={:.4}  WT=ok", name, med, inv.verts, inv.faces, inv.volume);
@@ -113,9 +113,9 @@ fn main() {
         }
         s
     });
-    total_12_ms += flange_seq;
+    total_suite_ms += flange_seq;
 
-    total_12_ms += run_case("l_bracket", 1.2847, &|| {
+    total_suite_ms += run_case("l_bracket", 1.2847, &|| {
         let mut s = Scene::new();
         s.add_box("h", 2.0, 1.0, 0.4, Vec3::new(0.0, 0.0, -0.8)).unwrap();
         s.add_box("v", 0.4, 1.0, 2.0, Vec3::new(-0.8, 0.0, 0.0)).unwrap();
@@ -127,7 +127,7 @@ fn main() {
         s
     });
 
-    total_12_ms += run_case("pipe_tee", 3.1074, &|| {
+    total_suite_ms += run_case("pipe_tee", 3.1074, &|| {
         let mut s = Scene::new();
         s.add_cyl("h", 0.6, 4.0, 28, Vec3::ZERO, 'x').unwrap();
         s.add_cyl("v", 0.5, 2.0, 28, Vec3::new(0.0, 0.0, 1.0), 'z').unwrap();
@@ -139,7 +139,7 @@ fn main() {
         s
     });
 
-    total_12_ms += run_case("beveled_enclosure", 1.5106, &|| {
+    total_suite_ms += run_case("beveled_enclosure", 1.5106, &|| {
         let mut s = Scene::new();
         s.add_box("enc", 2.4, 1.6, 1.0, Vec3::new(0.0, 0.0, 0.5)).unwrap();
         s.bevel("enc", &EdgeSelector::Vertical, 0.15, 3).unwrap();
@@ -147,7 +147,7 @@ fn main() {
         s
     });
 
-    total_12_ms += run_case("hex_nut", 1.3965, &|| {
+    total_suite_ms += run_case("hex_nut", 1.3965, &|| {
         let mut s = Scene::new();
         s.add_cyl("nut", 1.0, 0.8, 6, Vec3::ZERO, 'z').unwrap();
         s.bevel("nut", &EdgeSelector::OuterRim, 0.1, 1).unwrap();
@@ -156,7 +156,7 @@ fn main() {
         s
     });
 
-    total_12_ms += run_case("subdiv_mug", 0.6884, &|| {
+    total_suite_ms += run_case("subdiv_mug", 0.6884, &|| {
         let mut s = Scene::new();
         s.add_cyl("cup", 0.6, 1.4, 32, Vec3::new(0.0, 0.0, 0.7), 'z').unwrap();
         s.add_arc_tube("handle", Vec3::new(0.55, 0.0, 0.70), 0.42, 0.35, -90.0, 90.0, 0.08, 16, 12).unwrap();
@@ -166,7 +166,7 @@ fn main() {
         s
     });
 
-    total_12_ms += run_case("arched_bridge", 5.3759, &|| {
+    total_suite_ms += run_case("arched_bridge", 5.3759, &|| {
         let mut s = Scene::new();
         s.add_box("blk", 4.0, 1.2, 1.6, Vec3::new(0.0, 0.0, 0.8)).unwrap();
         s.bevel("blk", &EdgeSelector::TopRim, 0.1, 2).unwrap();
@@ -175,7 +175,7 @@ fn main() {
         s
     });
 
-    total_12_ms += run_case("table_frame", 0.4539, &|| {
+    total_suite_ms += run_case("table_frame", 0.4539, &|| {
         let mut s = Scene::new();
         s.add_box("top", 2.4, 1.4, 0.12, Vec3::new(0.0, 0.0, 0.94)).unwrap();
         for &sx in &[-1.04, 1.04] {
@@ -188,7 +188,7 @@ fn main() {
     });
 
     println!("--------------------------------------------------------");
-    println!("TOTAL SUITE SCORE (lower is better): {:.2} ms", total_12_ms);
+    println!("TOTAL SUITE SCORE (lower is better): {:.2} ms", total_suite_ms);
 
     // Also benchmark batch CSG on flange_plate (5 disjoint holes in 1 BVH pass!)
     let batch_flange = run_case("flange_batch_5h", 2.5773, &|| {

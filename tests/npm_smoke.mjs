@@ -131,9 +131,10 @@ section(flange, 0.0)
   console.log("PASS 2/5: Edge / Cloudflare Workers / Browser API (WebAssembly.Module, Response, trap recovery, zero node:*)");
 
   // 2. CLI bin/forma.mjs
+  const pkgVersion = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8")).version;
   const cli = join(ROOT, "bin", "forma.mjs");
   const ver = execFileSync(process.execPath, [cli, "--version"], { encoding: "utf-8" }).trim();
-  assert.ok(ver.startsWith("forma 0.4"), ver);
+  assert.equal(ver, `forma ${pkgVersion}`, ver);
 
   const cliGlb = join(tmp, "cli.glb");
   const cliPng = join(tmp, "cli.png");
@@ -145,7 +146,27 @@ section(flange, 0.0)
   );
   assert.ok(cliOut.includes("WT=ok") && cliOut.includes("NM=0"), cliOut);
   assert.ok(statSync(cliGlb).size > 500 && statSync(cliPng).size > 1000 && statSync(cliSvg).size > 500);
-  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict + .glb/.png/.svg)");
+
+  // CLI --unit flag and unit-labeled SVG blueprints
+  const mmSvg = join(tmp, "mm.svg");
+  const mmOut = execFileSync(
+    process.execPath,
+    [cli, "eval", "--strict", "--unit", "mm", "--draw", mmSvg],
+    { input: "p = box(100, 50, 20)\n", encoding: "utf-8" }
+  );
+  assert.ok(mmOut.includes("unit=mm"), mmOut);
+  const mmSvgText = readFileSync(mmSvg, "utf-8");
+  assert.ok(mmSvgText.includes("100.000 mm") && mmSvgText.includes("mm^3"), "SVG labels reflect --unit mm");
+
+  // Unknown CLI flags exit with status 2 (usage error)
+  let badFlagCode = 0;
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--bogus-flag"], { input: "p = box(1,1,1)\n", stdio: "pipe" });
+  } catch (err) {
+    badFlagCode = err.status;
+  }
+  assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
+  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict, --unit mm, exit codes, .glb/.png/.svg)");
 
   // 3. Test every recipe inside SKILL.md via npm WASM CLI
   const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");

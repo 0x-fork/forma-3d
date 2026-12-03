@@ -4,24 +4,44 @@
  * Supports: eval, render, draw, spec, mcp, version, --help
  */
 
+import { readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { extname } from "node:path";
-import { performance } from "node:perf_hooks";
 import { loadForma } from "../lib/index.mjs";
+import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
 
-const VERSION = "0.4.2";
+const VERSION = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf-8")
+).version;
 
 function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [file|-]\n` +
+      `  forma-3d eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--draw blueprint.svg] [file|-]\n` +
       `  forma-3d render [--size 512] --out preview.png [file|-]\n` +
       `  forma-3d draw --out blueprint.svg [file|-]\n` +
       `  forma-3d spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n` +
       `  forma-3d mcp\n` +
-      `  forma-3d --version\n`
+      `  forma-3d version | --version | -V\n\n` +
+      `EXIT CODES:\n` +
+      `  0  Success\n` +
+      `  1  Script, I/O, or export error\n` +
+      `  2  Invalid CLI usage or flag\n` +
+      `  3  Strict manifold/invariant check failed\n`
   );
+}
+
+function usageErr(msg) {
+  process.stderr.write(`ERR: ${msg}\n`);
+  process.exit(2);
+}
+
+function requireVal(args, i, flag, hint) {
+  if (i + 1 >= args.length) {
+    usageErr(`${flag} requires ${hint}`);
+  }
+  return args[i + 1];
 }
 
 async function readStdin() {
@@ -57,27 +77,36 @@ async function main() {
     let gbnf = false;
     let topic = null;
     for (let i = 1; i < args.length; i++) {
-      if ((args[i] === "--dialect" || args[i] === "-d") && i + 1 < args.length) {
-        dialect = args[++i];
-      } else if ((args[i] === "--topic" || args[i] === "-t") && i + 1 < args.length) {
-        topic = args[++i];
-      } else if (args[i] === "--gbnf") {
+      const a = args[i];
+      if (a === "--dialect" || a === "-d") {
+        dialect = requireVal(args, i++, a, "value (pipe|compact)");
+      } else if (a === "--topic" || a === "-t") {
+        topic = requireVal(args, i++, a, "value (deform|curves|uv|remesh|scene)");
+      } else if (a === "--gbnf") {
         gbnf = true;
-      } else if (!args[i].startsWith("-") && topic === null) {
-        topic = args[i];
+      } else if (a.startsWith("-")) {
+        usageErr(`unknown flag '${a}' for 'forma-3d spec'. Run 'forma-3d --help'.`);
+      } else if (topic === null) {
+        topic = a;
+      } else {
+        usageErr(`unexpected argument '${a}' for 'forma-3d spec'. Run 'forma-3d --help'.`);
       }
     }
-    const out = topic !== null ? engine.specTopic(topic) : engine.spec({ dialect, gbnf });
-    process.stdout.write(out + "\n");
-    return;
+    try {
+      const out = topic !== null ? engine.specTopic(topic) : engine.spec({ dialect, gbnf });
+      process.stdout.write(out + "\n");
+      return;
+    } catch (err) {
+      usageErr(err instanceof Error ? err.message : String(err));
+    }
   }
 
   if (cmd !== "eval" && cmd !== "render" && cmd !== "draw") {
-    process.stderr.write(`ERR: unknown subcommand '${cmd}'. Run 'forma-3d --help'.\n`);
-    process.exit(2);
+    usageErr(`unknown subcommand '${cmd}'. Run 'forma-3d --help'.`);
   }
 
   let dialect = "pipe";
+  let unit = null;
   let strict = true;
   let asJson = false;
   let exportScene = false;
@@ -90,21 +119,23 @@ async function main() {
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (a === "--dialect" || a === "-d") {
-      dialect = args[++i];
+      dialect = requireVal(args, i++, a, "value (pipe|compact)");
+    } else if (a === "--unit" || a === "-u") {
+      unit = requireVal(args, i++, a, "value (m|cm|mm|um|in|ft)");
     } else if (a === "--out" || a === "-o") {
-      const p = args[++i];
+      const p = requireVal(args, i++, a, "output path");
       if (cmd === "render") renderPath = p;
       else if (cmd === "draw") drawPath = p;
       else outPath = p;
     } else if (a === "--render") {
-      renderPath = args[++i];
+      renderPath = requireVal(args, i++, a, "PNG path");
     } else if (a === "--draw") {
-      drawPath = args[++i];
+      drawPath = requireVal(args, i++, a, "SVG path");
     } else if (a === "--size") {
-      const parsed = Number.parseInt(args[++i], 10);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        process.stderr.write("ERR: --size requires a positive integer\n");
-        process.exit(2);
+      const raw = requireVal(args, i++, a, "positive pixel integer");
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== raw.trim()) {
+        usageErr(`invalid --size '${raw}': expected positive integer`);
       }
       renderSize = parsed;
     } else if (a === "--strict") {
@@ -115,33 +146,55 @@ async function main() {
       asJson = true;
     } else if (a === "--scene") {
       exportScene = true;
+    } else if (a.startsWith("-") && a !== "-") {
+      usageErr(`unknown flag '${a}'. Run 'forma-3d --help'.`);
+    } else if (inFile !== null) {
+      usageErr(`unexpected extra input file '${a}' (only one script file is accepted)`);
     } else {
       inFile = a;
     }
   }
 
+  if (cmd === "render" && !renderPath) {
+    usageErr("'forma-3d render' requires '--out preview.png'");
+  }
+  if (cmd === "draw" && !drawPath) {
+    usageErr("'forma-3d draw' requires '--out blueprint.svg'");
+  }
+
   const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
   const session = engine.createSession();
-  const t0 = performance.now();
   try {
+    if (unit !== null) {
+      try {
+        session.setUnit(unit);
+      } catch (err) {
+        usageErr(err instanceof Error ? err.message : String(err));
+      }
+    }
     const obs = session.eval(src, { dialect, strict });
-    const ms = performance.now() - t0;
-    obs.elapsed_ms = Number(ms.toFixed(2));
-    obs.text = obs.text.replace("[0.00ms]", `[${ms.toFixed(2)}ms]`);
 
     if (outPath) {
-      const bytes = exportScene
-        ? session.exportSceneBytes()
-        : session.exportBytes(extname(outPath).replace(/^\./, "").toLowerCase());
-      await writeFile(outPath, bytes);
+      const ext = extname(outPath).replace(/^\./, "").toLowerCase();
+      if (exportScene) {
+        if (ext === "blend") {
+          await writeBlendFromGlbBytes(session.exportSceneBytes(), outPath);
+        } else if (ext === "glb") {
+          await writeFile(outPath, session.exportSceneBytes());
+        } else {
+          throw new Error(`multi-node scene export requires .glb or .blend (got '.${ext}')`);
+        }
+      } else if (ext === "blend") {
+        await writeBlendFromGlbBytes(session.exportBytes("glb"), outPath);
+      } else {
+        await writeFile(outPath, session.exportBytes(ext));
+      }
     }
     if (renderPath) {
-      const bytes = session.exportBytes("png", { size: renderSize });
-      await writeFile(renderPath, bytes);
+      await writeFile(renderPath, session.exportBytes("png", { size: renderSize }));
     }
     if (drawPath) {
-      const bytes = session.exportBytes("svg");
-      await writeFile(drawPath, bytes);
+      await writeFile(drawPath, session.exportBytes("svg"));
     }
 
     if (asJson) {

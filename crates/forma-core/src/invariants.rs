@@ -207,10 +207,10 @@ impl MeshInvariants {
         self.signed_volume / self.surface_area.powf(1.5)
     }
 
-    /// True for a part with no volume to build on: empty, inside out, or a sheet whose thickness is about
-    /// a billionth of its width (`compactness() <= MIN_COMPACTNESS`). A 0.1 mm cube passes where an absolute
-    /// floor such as `1e-12` cubic units would refuse it, and so do a long thin bar and copies far apart,
-    /// which a floor on the bounding box would refuse.
+    /// True for a part with negligible solid volume: empty, inverted, or a sheet thinner than
+    /// `MIN_COMPACTNESS` (`signed_volume / surface_area^1.5`). Using dimensionless compactness
+    /// makes the check scale-invariant across model sizes (from sub-millimetre parts to multi-metre
+    /// assemblies and thin beams).
     pub fn has_negligible_volume(&self) -> bool {
         let c = self.compactness();
         !(self.signed_volume.is_finite()

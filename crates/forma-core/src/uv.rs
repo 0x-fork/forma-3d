@@ -725,8 +725,8 @@ fn try_pack_single(
     Some(placed)
 }
 
-/// Multi-strategy MaxRects packer: evaluates 3 sort orders (MaxSide, Area, Perimeter) x
-/// 3 heuristics (BSSF, BAF, BL), returning the first feasible packing at target bin size!
+/// Multi-strategy MaxRects packer: evaluates 6 sort orders across 4 heuristics (BSSF, BAF, BL, CP)
+/// plus deterministic 2-opt swaps, returning the first feasible packing at the target bin size.
 fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64) -> Option<Vec<(f64, f64, bool)>> {
     let n = sizes.len();
     let mut ord_max: Vec<usize> = (0..n).collect();

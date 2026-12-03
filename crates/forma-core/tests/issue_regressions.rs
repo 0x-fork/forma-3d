@@ -1,4 +1,5 @@
-//! Regression tests for upstream issues (one or more tests per issue number).
+//! Kernel invariant tests for multi-shell overlap checks, extreme-ratio CSG,
+//! self-intersection guards, exact inset geometry, text3d glyph validation, and revolve bounds.
 use forma_core::boolean::{check_overlapping_components, has_overlapping_components, OverlapCheck};
 use forma_core::invariants::MeshInvariants;
 use forma_core::math::Vec3;
@@ -20,8 +21,8 @@ fn add_tet(m: &mut PolyMesh, a: Vec3, b: Vec3, c: Vec3, d: Vec3) {
     }
 }
 
-/// Issue #17 repro: N long thin parallel tetrahedra along (1,1,0). No two intersect,
-/// but every pair of axis-aligned shell boxes overlaps.
+/// N long thin parallel tetrahedra along (1,1,0): no two intersect, though every pair of
+/// axis-aligned shell bounding boxes overlaps.
 fn sliver_mesh(n: usize) -> PolyMesh {
     let mut m = PolyMesh::new();
     let l = 10.0;
@@ -65,9 +66,8 @@ fn loose_shell_mesh(n: usize) -> PolyMesh {
 }
 
 #[test]
-fn issue17_overlap_check_is_near_linear_on_thousands_of_shells() {
-    // 8,000 diagonal slivers took 35 s in the shell-pair loop; 6,000 loose shells are the
-    // shape of an imported mesh made of many small pieces. Both must clear in well under a second each.
+fn overlap_check_is_near_linear_on_thousands_of_shells() {
+    // Parallel diagonal slivers (overlapping AABBs) and jittered loose shells must both clear rapidly.
     let slivers = sliver_mesh(8000);
     let t0 = Instant::now();
     let r = check_overlapping_components(&slivers);
@@ -80,15 +80,15 @@ fn issue17_overlap_check_is_near_linear_on_thousands_of_shells() {
     let dt_loose = t1.elapsed().as_secs_f64();
     assert_eq!(r2, OverlapCheck::Clear, "jittered grid shells do not overlap");
 
-    println!("issue17: 8000 slivers {dt_sliver:.3}s, 6000 loose shells {dt_loose:.3}s");
+    println!("overlap_check: 8000 slivers {dt_sliver:.3}s, 6000 loose shells {dt_loose:.3}s");
     let sliver_limit = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
     let loose_limit = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
-    assert!(dt_sliver < sliver_limit, "8000 slivers took {dt_sliver:.2}s (was ~35 s)");
-    assert!(dt_loose < loose_limit, "6000 loose shells took {dt_loose:.2}s");
+    assert!(dt_sliver < sliver_limit, "8000 slivers took {dt_sliver:.2}s (limit {sliver_limit:.1}s)");
+    assert!(dt_loose < loose_limit, "6000 loose shells took {dt_loose:.2}s (limit {loose_limit:.1}s)");
 }
 
 #[test]
-fn issue17_strict_eval_path_on_slivers_is_fast_and_ok() {
+fn strict_eval_path_on_slivers_is_fast_and_ok() {
     let mut s = Scene::new();
     s.strict_manifold = true;
     let t0 = Instant::now();
@@ -98,11 +98,11 @@ fn issue17_strict_eval_path_on_slivers_is_fast_and_ok() {
     assert_eq!(inv.components, 4000);
     assert!(obs.warnings.iter().all(|w| !w.contains("overlap")), "{:?}", obs.warnings);
     let eval_limit = if cfg!(debug_assertions) { 15.0 } else { 2.0 };
-    assert!(dt < eval_limit, "strict set_part + observe on 4000 slivers took {dt:.2}s (was ~7 s)");
+    assert!(dt < eval_limit, "strict set_part + observe on 4000 slivers took {dt:.2}s (limit {eval_limit:.1}s)");
 }
 
 #[test]
-fn issue17_overlap_check_still_detects_crossing_contained_and_coplanar_shells() {
+fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
     // Crossing shells among thousands of clean ones.
     let mut m = loose_shell_mesh(3000);
     let o = Vec3::new(0.05, 0.05, 0.05);
@@ -136,11 +136,11 @@ fn issue17_overlap_check_still_detects_crossing_contained_and_coplanar_shells() 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Issue #23: `cut` silently did nothing at large part/cutter size ratios.
+// Extreme part-to-cutter size ratios in boolean difference
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn issue23_cut_resolves_small_cutter_in_large_part() {
+fn cut_resolves_small_cutter_in_large_part() {
     use forma_core::boolean::BoolOp;
     // 32-gon prism area for r = 1.
     let ngon_area = 0.5 * 32.0 * (2.0 * std::f64::consts::PI / 32.0).sin();
@@ -164,7 +164,7 @@ fn issue23_cut_resolves_small_cutter_in_large_part() {
 }
 
 #[test]
-fn issue23_millimetre_plate_small_hole_is_clean() {
+fn millimetre_plate_small_hole_is_clean() {
     use forma_core::boolean::{has_self_intersections, BoolOp};
     let mut s = Scene::new();
     s.strict_manifold = true;
@@ -177,7 +177,7 @@ fn issue23_millimetre_plate_small_hole_is_clean() {
 }
 
 #[test]
-fn issue23_unresolvable_ratio_fails_loudly_never_silently() {
+fn unresolvable_ratio_fails_loudly_never_silently() {
     use forma_core::boolean::BoolOp;
     // Far past f64-resolvable ratios the cut must either work or say why: never return the box.
     for size in [1.0e9, 1.0e12, 1.0e15] {
@@ -199,11 +199,11 @@ fn issue23_unresolvable_ratio_fails_loudly_never_silently() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Issue #24: strict missed single-shell self-intersection (negative extrude, tube paths).
+// Single-shell self-intersection guards (deformed meshes, negative extrude, tube paths, empty CSG)
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn issue24_strict_rejects_single_shell_self_intersection() {
+fn strict_rejects_single_shell_self_intersection() {
     use forma_core::boolean::has_self_intersections;
     // One closed, consistently wound shell whose corner is dragged through the opposite faces.
     let mut m = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
@@ -231,7 +231,7 @@ fn issue24_strict_rejects_single_shell_self_intersection() {
 }
 
 #[test]
-fn issue24_negative_extrude_cuts_a_pocket_instead_of_folding_walls() {
+fn negative_extrude_cuts_a_pocket_instead_of_folding_walls() {
     use forma_core::boolean::has_self_intersections;
     use forma_core::selector::FaceSelector;
     let mut s = Scene::new();
@@ -259,7 +259,7 @@ fn issue24_negative_extrude_cuts_a_pocket_instead_of_folding_walls() {
 }
 
 #[test]
-fn issue24_tube_repeated_closing_and_foldback_paths() {
+fn tube_repeated_closing_and_foldback_paths() {
     use forma_core::boolean::has_self_intersections;
     use forma_core::primitives::make_tube;
     let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
@@ -289,10 +289,10 @@ fn issue24_tube_repeated_closing_and_foldback_paths() {
     }
 }
 
-// New bug found while fixing #24: a cut or intersect whose true result is empty returned the
-// perturbation skin (a watertight zero-thickness shell) and strict accepted it.
+/// A cut or intersect whose true result is empty must return an empty mesh rather than a
+/// zero-thickness perturbation skin.
 #[test]
-fn hunt_cut_or_intersect_with_empty_true_result_never_returns_a_skin() {
+fn cut_or_intersect_with_empty_result_never_returns_a_skin() {
     use forma_core::boolean::{boolean_op, BoolOp};
     let a = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
     let same = boolean_op(&a, &a.clone(), BoolOp::Difference, None, 2).unwrap();
@@ -313,11 +313,11 @@ fn hunt_cut_or_intersect_with_empty_true_result_never_returns_a_skin() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Issue #25: inset(amt) moved vertices by a clamped centroid fraction.
+// Exact edge-offset inset geometry and bounds validation
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn issue25_inset_border_is_exactly_amount_wide_on_every_side() {
+fn inset_border_is_exactly_amount_wide_on_every_side() {
     use forma_core::selector::FaceSelector;
     // 4 x 1 top face, border 0.3, floor 0.5 down: the floor is exactly 3.4 x 0.4 and the rim
     // slopes from the face outline to it, so the pocket is a prismatoid.
@@ -328,7 +328,7 @@ fn issue25_inset_border_is_exactly_amount_wide_on_every_side() {
     let expect_vol = 4.0 - 0.5 / 6.0 * (4.0 * 1.0 + 4.0 * (3.7 * 0.7) + 3.4 * 0.4);
     assert!((inv.volume - expect_vol).abs() < 1e-9, "vol {} expected {expect_vol}", inv.volume);
     let sec = s.section_z("p", 0.75).unwrap();
-    // Half way down the opening is 3.7 x 0.7: wall area 1.41 (the issue measured 0.56).
+    // Halfway down the opening is 3.7 x 0.7 (wall area = 1.41).
     assert!((sec.area - (4.0 - 3.7 * 0.7)).abs() < 1e-6, "wall area {} expected {}", sec.area, 4.0 - 3.7 * 0.7);
 
     // The inner face corners sit exactly 0.3 from both adjacent edges.
@@ -344,7 +344,7 @@ fn issue25_inset_border_is_exactly_amount_wide_on_every_side() {
         assert!((p.x.abs() - 1.7).abs() < 1e-12 && (p.y.abs() - 0.2).abs() < 1e-12, "{p:?}");
     }
 
-    // A tiny amount stays tiny (it used to be raised to 2% of the face).
+    // Small positive inset amounts are preserved verbatim without silent clamping.
     let b = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
     let tiny = forma_core::ops::inset_faces(&b, &FaceSelector::Top, 1e-4, 0.0, 2).unwrap();
     let max_x = tiny.faces.iter().filter(|f| f.has_tag("inner")).flat_map(|f| f.verts.iter().map(|&v| tiny.verts[v].x)).fold(0.0, f64::max);
@@ -352,10 +352,10 @@ fn issue25_inset_border_is_exactly_amount_wide_on_every_side() {
 }
 
 #[test]
-fn issue25_inset_that_cannot_fit_or_is_not_positive_is_an_error() {
+fn inset_that_cannot_fit_or_is_not_positive_is_an_error() {
     use forma_core::selector::FaceSelector;
     let b = forma_core::primitives::make_box(4.0, 1.0, 1.0, 1);
-    // 0.5 would close the 1-wide face completely; it used to be clamped silently.
+    // 0.5 collapses the 1-wide face completely and must return an error.
     let err = forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.5, 0.0, 2).unwrap_err();
     assert!(err.starts_with("inset:") && err.contains("does not fit") && err.contains("0.5"), "{err}");
     assert!(forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.49, 0.0, 2).is_ok());
@@ -367,11 +367,11 @@ fn issue25_inset_that_cannot_fit_or_is_not_positive_is_an_error() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Issue #26: text3d blanked unsupported glyphs; revolve accepted negative radii.
+// Input validation for text3d glyphs and revolve radii
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn issue26_text3d_names_unsupported_characters() {
+fn text3d_names_unsupported_characters() {
     use forma_core::primitives::make_text_3d;
     assert!(make_text_3d("Acao 12-3.4_5:6", 0.5, 0.1, 1).is_ok());
     let err = make_text_3d("A\u{e7}\u{e3}o \u{f1} \u{20ac}", 0.5, 0.1, 1).unwrap_err();
@@ -385,7 +385,7 @@ fn issue26_text3d_names_unsupported_characters() {
 }
 
 #[test]
-fn issue26_revolve_rejects_negative_and_non_finite_radii() {
+fn revolve_rejects_negative_and_non_finite_radii() {
     use forma_core::primitives::make_revolve;
     let err = make_revolve(&[(0.0, 0.0), (1.0, 0.0), (-0.5, 1.0), (0.0, 1.0)], 32, 1).unwrap_err();
     assert!(err.starts_with("revolve:") && err.contains("negative radius") && err.contains("point 2"), "{err}");

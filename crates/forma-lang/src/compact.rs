@@ -1,4 +1,4 @@
-//! Candidate B (Forma-DSL): Compact EBNF-specified positional line-oriented DSL.
+//! Forma-DSL: Compact EBNF-specified positional line-oriented modeling dialect.
 
 use forma_core::boolean::BoolOp;
 use forma_core::math::Vec3;
@@ -6,7 +6,7 @@ use forma_core::selector::{EdgeSelector, FaceSelector};
 use forma_core::{PolyMesh, Scene};
 
 fn parse_f(s: &str, line: usize) -> Result<f64, String> {
-    // Support simple +/-/*// expressions like `2.0/3` or `1.4-0.2`
+    // Support simple literal ratios and products like `2.0/3` or `0.5*2`.
     if let Ok(v) = s.parse::<f64>() {
         return Ok(v);
     }
@@ -317,7 +317,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
             continue;
         }
         let cmd = tokens[0];
-        // Trailing tokens on fixed-arity commands used to be dropped silently.
+        // Enforce exact arity on fixed-argument commands so stray trailing tokens error explicitly.
         let fixed_arity: Option<(usize, &str)> = match cmd {
             "bev" => Some((5, "bev ID edge_sel w [segs]")),
             "shl" => Some((4, "shl ID t [open|closed]")),

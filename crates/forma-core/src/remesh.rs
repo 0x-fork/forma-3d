@@ -315,7 +315,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     }
 
     out.ensure_outward_winding();
-    // Exact 1-step surface-normal volume calibration (matches input volume with 0 topology change!)
+    // Two-pass damped surface-normal volume calibration to match input volume with zero topology change.
     let target_vol = mesh.signed_volume().abs();
     let vol_cal_gain: f64 = 0.9641;
     let vol_cal_gain2: f64 = 0.9641;

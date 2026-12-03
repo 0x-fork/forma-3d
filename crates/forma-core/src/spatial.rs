@@ -337,8 +337,8 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
 
 /// Exact 2D horizontal cross-section query at elevation `Z = z`.
 pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
-    // Slightly nudge z by 1e-7 if needed? No — use exact half-open [z, +inf) classification
-    // so horizontal triangles at exact z don't double-count edges!
+    // Use exact half-open [z, +inf) vertex classification so horizontal faces at exact z
+    // do not double-count cross-section edges.
     let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;

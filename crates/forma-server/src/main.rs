@@ -5,13 +5,13 @@
 //! asset processing (import .glb/.obj/.stl -> decimate/transform/boolean -> export).
 //!
 //! Endpoints:
-//!   GET  /health          -> {"status":"ok","version":"0.4.2","workers":N}
-//!   GET  /spec[?gbnf=1]   -> Forma-Pipe language spec or GBNF grammar
-//!   POST /v1/eval         -> Evaluate Forma-Pipe with optional base64 in-memory `assets` and model `unit` (default m)
-//!   POST /v1/process      -> Direct asset processor (import -> decimate/scale/center_z0 -> export; optional `unit`)
+//!   GET  /health                              -> {"status":"ok","version":"...","workers":N}
+//!   GET  /spec[?dialect=compact|gbnf=1|topic=] -> Forma-Pipe/DSL spec, topic spec, or GBNF grammar
+//!   POST /v1/eval                             -> Evaluate Forma-Pipe with optional base64 `assets` and `unit` (default m)
+//!   POST /v1/process                          -> Direct asset processor (import -> scale/center_z0/decimate -> export; optional `unit`)
 
 use forma_core::{MeshInvariants, Scene};
-use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,7 +21,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.4.2";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB request cap
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024; // 16 KB per HTTP request/header line
 
@@ -84,7 +84,7 @@ fn parse_args() -> Config {
                      USAGE: forma-server [--bind 127.0.0.1:8080] [--workers 4]\n\
                      ENDPOINTS:\n\
                        GET  /health\n\
-                       GET  /spec[?gbnf=1]\n\
+                       GET  /spec[?dialect=compact|gbnf=1|topic=deform|curves|uv|remesh|scene]\n\
                        POST /v1/eval\n\
                        POST /v1/process"
                 );
@@ -245,12 +245,19 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     };
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    if format == "json" || format == "text" {
+    if format == "text" {
+        let mut resp = HttpResponse::text(200, "OK", obs.text);
+        resp.headers.push(("X-Forma-Exec-Ms".into(), format!("{ms:.2}")));
+        return resp;
+    }
+    if format == "json" {
         let mut resp = HttpResponse::json(200, "OK", json!({
             "ok": obs.ok,
             "elapsed_ms": (ms * 100.0).round() / 100.0,
             "text": obs.text,
             "parts": obs.parts,
+            "diff": obs.diff,
+            "warnings": obs.warnings,
         }));
         resp.headers.push(("X-Forma-Exec-Ms".into(), format!("{ms:.2}")));
         return resp;
@@ -263,7 +270,8 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match format.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
-        "svg" => forma_core::render::render_blueprint_svg_string(&mesh, part.unwrap_or("FORMA PART")).map(|s| s.into_bytes()),
+        "svg" => forma_core::render::render_blueprint_svg_string_with_unit(&mesh, part.unwrap_or("FORMA PART"), scene.unit)
+            .map(|s| s.into_bytes()),
         other => scene.export_mesh_bytes(&mesh, other),
     };
     match out_bytes {
@@ -312,21 +320,42 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
     };
 
-    if let Some(arr) = req.get("scale").and_then(|v| v.as_array()).filter(|a| a.len() == 3) {
-        let sx = arr[0].as_f64().unwrap_or(1.0);
-        let sy = arr[1].as_f64().unwrap_or(1.0);
-        let sz = arr[2].as_f64().unwrap_or(1.0);
-        if sx.is_finite() && sy.is_finite() && sz.is_finite() && sx.abs() > 1e-6 && sy.abs() > 1e-6 && sz.abs() > 1e-6 {
-            mesh.scale(forma_core::math::Vec3::new(sx, sy, sz));
+    if let Some(scale_val) = req.get("scale") {
+        let scale_vec = if let Some(s) = scale_val.as_f64() {
+            Some((s, s, s))
+        } else if let Some(arr) = scale_val.as_array().filter(|a| a.len() == 3) {
+            match (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64()) {
+                (Some(sx), Some(sy), Some(sz)) => Some((sx, sy, sz)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some((sx, sy, sz)) = scale_vec else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                json!({ "ok": false, "error": "'scale' must be a non-zero number or 3-element array [sx, sy, sz]" }),
+            );
+        };
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx.abs() <= 1e-6 || sy.abs() <= 1e-6 || sz.abs() <= 1e-6 {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                json!({ "ok": false, "error": "'scale' values must be finite and non-zero" }),
+            );
         }
+        mesh.scale(forma_core::math::Vec3::new(sx, sy, sz));
     }
     if req.get("center_z0").and_then(|v| v.as_bool()).unwrap_or(false) {
         let bb = mesh.aabb();
         let c = bb.center();
         mesh.translate(forma_core::math::Vec3::new(-c.x, -c.y, -bb.min.z));
     }
-    if let Some(ratio) = req.get("decimate").and_then(|v| v.as_f64()) {
-        let target_faces = req.get("target_faces").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let decimate_ratio = req.get("decimate").and_then(|v| v.as_f64());
+    let target_faces = req.get("target_faces").and_then(|v| v.as_u64()).map(|n| n as usize);
+    if decimate_ratio.is_some() || target_faces.is_some() {
+        let ratio = decimate_ratio.unwrap_or(1.0);
         mesh = match forma_core::ops::decimate_mesh(&mesh, ratio, target_faces, 1) {
             Ok(m) => m,
             Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
@@ -343,7 +372,8 @@ fn handle_process(body: &[u8]) -> HttpResponse {
     let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match out_fmt.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
-        "svg" => forma_core::render::render_blueprint_svg_string(&mesh, "PROCESSED ITEM").map(|s| s.into_bytes()),
+        "svg" => forma_core::render::render_blueprint_svg_string_with_unit(&mesh, "PROCESSED ITEM", out_unit)
+            .map(|s| s.into_bytes()),
         other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, out_unit),
     };
     match out_bytes {
@@ -450,9 +480,16 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             "workers": workers,
         })),
         ("GET", "/spec") => {
-            if target.contains("gbnf=1") {
+            let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let topic_val = query.split('&').find_map(|kv| kv.strip_prefix("topic="));
+            if let Some(topic) = topic_val.filter(|s| !s.is_empty()) {
+                match spec_topic(topic) {
+                    Ok(s) => HttpResponse::text(200, "OK", s.to_string()),
+                    Err(e) => HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
+                }
+            } else if query.split('&').any(|kv| kv == "gbnf=1") {
                 HttpResponse::text(200, "OK", SPEC_PIPE_GBNF.to_string())
-            } else if target.contains("dialect=compact") {
+            } else if query.split('&').any(|kv| kv == "dialect=compact") {
                 HttpResponse::text(200, "OK", SPEC_COMPACT.to_string())
             } else {
                 HttpResponse::text(200, "OK", SPEC_PIPE.to_string())

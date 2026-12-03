@@ -26,8 +26,6 @@ name = "forma-lang"
 version = "0.4.2"
 dependencies = [
  "forma-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -36,7 +34,6 @@ version = "0.4.2"
 dependencies = [
  "forma-core",
  "forma-lang",
- "serde",
  "serde_json",
 ]
 

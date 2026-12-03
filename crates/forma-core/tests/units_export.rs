@@ -94,9 +94,13 @@ fn default_exports_stay_metres() {
         assert_eq!(
             export_mesh_bytes(&m, ext).unwrap(),
             export_mesh_bytes_with_unit(&m, ext, Unit::Meter).unwrap(),
-            "legacy `.{ext}` export must equal explicit metre export"
+            "default `.{ext}` export must equal explicit metre export"
         );
     }
+    let svg_mm = forma_core::render::render_blueprint_svg_string_with_unit(&m, "slab", Unit::Millimeter).unwrap();
+    assert!(svg_mm.contains("100.000 mm"), "expected mm dimensions in blueprint SVG");
+    assert!(svg_mm.contains("mm^3"), "expected mm^3 volume in blueprint SVG");
+    assert!(!svg_mm.contains("100.000 m<"), "blueprint SVG must not label mm dimensions as metres");
 }
 
 fn glb_position_extent(glb: &[u8]) -> [f64; 3] {

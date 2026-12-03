@@ -7,7 +7,7 @@ use std::time::Instant;
 
 #[test]
 fn test_coplanar_union_exact_watertight() {
-    // Classic failure case where Blender 5.3 FLOAT boolean fails (vol=8, NM=22)
+    // Coplanar-face union of two touching cubes must merge cleanly with zero non-manifold edges.
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
@@ -242,7 +242,7 @@ fn test_all_12_benchmark_geometries_and_export() {
 
 #[test]
 fn test_chained_top_and_bottom_rim_bevel_matches_outer_rim() {
-    // Regression test for the #1 empirical LLM Pass@1 failure (hex_nut bevel shrinkage bug)
+    // Chaining bevel(top_rim) then bevel(bottom_rim) must preserve rim dimensions identically to bevel(outer_rim).
     let build = |mode: u8| -> MeshInvariants {
         let mut s = Scene::new();
         s.strict_manifold = true;
@@ -348,7 +348,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
 }
 
 #[test]
-fn test_v03_pipe_loft_thread_creased_subsurf_and_3mf_export() {
+fn test_pipe_loft_thread_creased_subsurf_and_3mf_export() {
     // 1. Pipe primitive: exact genus=1, watertight, 0 non-manifold edges
     let pipe = forma_core::primitives::make_pipe(0.6, 0.4, 2.0, 32, 1).unwrap();
     let pinv = MeshInvariants::compute(&pipe);
@@ -388,7 +388,7 @@ fn test_v03_pipe_loft_thread_creased_subsurf_and_3mf_export() {
 }
 
 #[test]
-fn test_v04_step_blueprint_svg_sweep_and_text3d() {
+fn test_step_blueprint_svg_sweep_and_text3d() {
     // 1. Arbitrary 2D profile sweep along 3D L-rail
     let prof = [(-0.1, -0.05), (0.1, -0.05), (0.1, 0.05), (-0.1, 0.05)];
     let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)];
@@ -416,7 +416,7 @@ fn test_v04_step_blueprint_svg_sweep_and_text3d() {
 }
 
 #[test]
-fn test_issue_1_strict_patterns_zero_vol_and_scale_invariant_csg() {
+fn test_strict_patterns_zero_vol_and_scale_invariant_csg() {
     // 1. Overlapping linear pattern: union=true merges cleanly; union=false rejected under strict
     let mut s = Scene::new();
     s.strict_manifold = true;
@@ -533,9 +533,7 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
     assert!((rt_zup.aabb().min - orig_bb.min).len() < 1e-4);
     assert!((rt_zup.aabb().max - orig_bb.max).len() < 1e-4);
 
-    // Legacy forma-core 0.2 GLB (without extras.forma_yup) stays Z-up by default
-    let mut legacy_json = gltf.clone();
-    legacy_json["asset"] = serde_json::json!({"version": "2.0", "generator": "forma-core 0.2"});
+    // Older forma-core GLBs without extras.forma_yup stay Z-up on import
     let glb_raw_z = write_glb_bytes(&orig, false).unwrap();
     let ljlen = u32::from_le_bytes([glb_raw_z[12], glb_raw_z[13], glb_raw_z[14], glb_raw_z[15]]) as usize;
     let bin_part = &glb_raw_z[20 + ljlen..];
@@ -600,7 +598,7 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
 
 #[test]
 fn test_ergonomics_radial_axis_disjoint_array_caps_and_high_segs() {
-    // 1. High-resolution wheel rim (segs=96, previously clamped at 48)
+    // 1. High-resolution wheel rim (segs=96)
     let rim = forma_core::primitives::make_pipe(1.0, 0.88, 0.14, 96, 1).unwrap();
     let rinv = MeshInvariants::compute(&rim);
     assert!(rinv.is_valid_solid() && rinv.genus == 1 && rinv.faces == 96 * 4, "rim={rinv:?}");
@@ -619,7 +617,7 @@ fn test_ergonomics_radial_axis_disjoint_array_caps_and_high_segs() {
     let ybb = ring_y.aabb();
     assert!((ybb.size().y - 0.04).abs() < 1e-4 && ybb.size().x > 1.8 && ybb.size().z > 1.8, "axis=y ring should lie in XZ plane: {ybb:?}");
 
-    // 3. 100-instance disjoint linear array passes via O(1) AABB fast-path (previously capped at 32)
+    // 3. 100-instance disjoint linear array passes via O(1) AABB fast-path
     let plank = forma_core::primitives::make_box(0.05, 1.0, 0.02, 5);
     let deck = forma_core::ops::array_linear(&plank, 100, Vec3::new(0.1, 0.0, 0.0), true, 6).unwrap();
     let dinv = MeshInvariants::compute(&deck);
@@ -680,11 +678,11 @@ fn test_bevel_xy_clamping_solidify_guard_and_bvh_self_intersection() {
 }
 
 #[test]
-fn test_issue_5_rim_breaking_scallop_cuts() {
+fn test_rim_breaking_scallop_cuts() {
     use forma_core::boolean::boolean_batch;
     use forma_core::primitives::make_cylinder;
 
-    // Exact Issue #5 base: cyl(0.6, 0.5, segs=48) | cut(cyl(0.25, 1))
+    // Hollow ring base: cyl(0.6, 0.5, segs=48) | cut(cyl(0.25, 1))
     let mut base_s = Scene::new();
     base_s.strict_manifold = true;
     base_s.add_cyl("ring", 0.6, 0.5, 48, Vec3::ZERO, 'z').unwrap();
@@ -706,7 +704,7 @@ fn test_issue_5_rim_breaking_scallop_cuts() {
     c120.translate(pts[2]);
     let single = forma_core::boolean::boolean_op(&base, &c120, BoolOp::Difference, None, 11).unwrap();
     let sinv = MeshInvariants::compute(&single);
-    assert!(sinv.is_valid_solid() && sinv.genus == 1, "Issue #5 single 120-deg cut failed: {sinv:?}");
+    assert!(sinv.is_valid_solid() && sinv.genus == 1, "single 120-deg scallop cut failed: {sinv:?}");
 
     // 2. All 6 batched cuts
     let tools: Vec<_> = pts
@@ -719,7 +717,7 @@ fn test_issue_5_rim_breaking_scallop_cuts() {
         .collect();
     let batched = boolean_batch(&base, &tools, BoolOp::Difference, None, 13).unwrap();
     let binv = MeshInvariants::compute(&batched);
-    assert!(binv.is_valid_solid() && binv.genus == 1, "Issue #5 batched 6 cuts failed: {binv:?}");
+    assert!(binv.is_valid_solid() && binv.genus == 1, "batched 6 scallop cuts failed: {binv:?}");
 
     // 3. All 6 sequential cuts
     let mut seq = base.clone();
@@ -727,7 +725,7 @@ fn test_issue_5_rim_breaking_scallop_cuts() {
         seq = forma_core::boolean::boolean_op(&seq, t, BoolOp::Difference, None, 20 + i as u32).unwrap();
     }
     let qinv = MeshInvariants::compute(&seq);
-    assert!(qinv.is_valid_solid() && qinv.genus == 1, "Issue #5 sequential 6 cuts failed: {qinv:?}");
+    assert!(qinv.is_valid_solid() && qinv.genus == 1, "sequential 6 scallop cuts failed: {qinv:?}");
 }
 
 #[test]
@@ -777,7 +775,7 @@ fn test_batch_hole_rows_8_to_20_holes_all_scales() {
 }
 
 #[test]
-fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
+fn test_twisted_loft_shell_cut_and_scale_invariant_vol() {
     use std::f64::consts::PI;
 
     // 1. Scale-invariant negligible-volume check: tiny 1e-4 cube passes, giant pancake fails
@@ -840,25 +838,25 @@ fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
             .collect()
     };
 
-    // Issue #10: shell(0.01, open_top=true) and solidify on SUB=1, 2 twisted loft -> g=0
+    // shell(0.01, open_top=true) and solidify on twisted loft at SUB=1, 2 -> g=0
     for sub in [1usize, 2] {
         let outer = forma_core::primitives::make_loft(&build_sections(0.065, 0.0, 0.30, sub), n, 10).unwrap();
         let shelled = forma_core::ops::shell_solid(&outer, 0.01, true, 11).unwrap();
         let sh_inv = MeshInvariants::compute(&shelled);
-        assert!(sh_inv.is_valid_solid() && sh_inv.genus == 0, "Issue #10 shell SUB={sub}: {sh_inv:?}");
+        assert!(sh_inv.is_valid_solid() && sh_inv.genus == 0, "twisted loft shell SUB={sub}: {sh_inv:?}");
 
         let solidified = forma_core::deform::solidify_mesh(&outer, 0.01, -1.0, true, 12).unwrap();
         let so_inv = MeshInvariants::compute(&solidified);
-        assert!(so_inv.is_valid_solid() && so_inv.genus == 0, "Issue #10 solidify SUB={sub}: {so_inv:?}");
+        assert!(so_inv.is_valid_solid() && so_inv.genus == 0, "twisted loft solidify SUB={sub}: {so_inv:?}");
     }
 
-    // Issue #11: outer_loft | cut(inner_loft) at SUB=7, 8 -> WT=ok NM=0 g=0
+    // outer_loft | cut(inner_loft) at SUB=7, 8 -> WT=ok NM=0 g=0
     for sub in [7usize, 8] {
         let outer = forma_core::primitives::make_loft(&build_sections(0.065, 0.0, 0.30, sub), n, 20).unwrap();
         let inner = forma_core::primitives::make_loft(&build_sections(0.055, 0.01, 0.32, sub), n, 21).unwrap();
         let cut = forma_core::boolean::boolean_op(&outer, &inner, BoolOp::Difference, None, 22).unwrap();
         let cinv = MeshInvariants::compute(&cut);
-        assert!(cinv.is_valid_solid() && cinv.genus == 0, "Issue #11 loft cut SUB={sub}: {cinv:?}");
+        assert!(cinv.is_valid_solid() && cinv.genus == 0, "twisted loft cut SUB={sub}: {cinv:?}");
     }
 }
 
@@ -930,7 +928,7 @@ fn test_strict_volume_floor_is_relative_to_the_part() {
 }
 
 #[test]
-fn test_issue_34_shell_preserves_walls_on_notches_and_holes() {
+fn test_shell_preserves_walls_on_notches_and_holes() {
     // 1. L-shaped tray: outline area=5, inward 0.1 offset area=3.84 -> wall section=1.16, vol=1.544
     let mut s = Scene::new();
     s.strict_manifold = true;
@@ -948,8 +946,7 @@ fn test_issue_34_shell_preserves_walls_on_notches_and_holes() {
     assert_eq!(l_sec.loops, 2, "l_tray section at z=0.5 should have outer+inner loop, got {:?}", l_sec);
     assert!((l_sec.area - 1.16).abs() < 1e-3, "l_tray section area={}, expected 1.16", l_sec.area);
 
-    // 2. U-shaped tray: outline area=8, inward 0.1 offset area=5.8 -> wall section=2.2, vol=2.384 (Wait: 8*0.1 + (8-5.8)*0.9 = 2.78? Let's verify U-tray area!)
-    // U-shape [(0,0),(4,0),(4,3),(3,3),(3,1),(1,1),(1,3),(0,3)] has area = 4*3 - 2*2 = 8; inward 0.1 offset has exact volume 2.384!
+    // 2. U-shaped tray: outline area = 8 (4*3 - 2*2); inward 0.1 shell has exact volume 2.384.
     s.add_extrude_2d(
         "u_tray",
         &[
@@ -988,7 +985,7 @@ fn test_issue_34_shell_preserves_walls_on_notches_and_holes() {
 }
 
 #[test]
-fn test_issue_35_bevel_vertical_after_hole_cut_and_curved_wall_guard() {
+fn test_bevel_vertical_after_hole_cut_and_curved_wall_guard() {
     // 1. Cut hole first, then bevel(vertical, 0.2, segs=3) -> must match bevel-first cut-second
     let mut s_after = Scene::new();
     s_after.strict_manifold = true;
@@ -1094,7 +1091,7 @@ fn test_snapshot_restores_last_modified_and_mesh_materials() {
 }
 
 #[test]
-fn test_audit_hardening_unit_scale_tiny_hole_and_close_shell_holes() {
+fn test_unit_scale_tiny_hole_and_close_shell_holes() {
     // 1. Unit-scale box (scale=5.0 inside 0.25..8.0) with a 0.0005 radius cutter must normalize to feature scale
     let mut s = Scene::new();
     s.strict_manifold = true;
@@ -1117,4 +1114,39 @@ fn test_audit_hardening_unit_scale_tiny_hole_and_close_shell_holes() {
         format!("{err}").contains("between adjacent holes"),
         "expected adjacent-hole clearance error, got {err}"
     );
+}
+
+#[test]
+fn test_sweep_and_sweep_advanced_share_initial_frame() {
+    // Non-square profile along +X so a 90-degree frame flip would swap Y and Z extents.
+    let prof = [(-0.4, -0.1), (0.4, -0.1), (0.4, 0.1), (-0.4, 0.1)];
+    let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
+    let plain = forma_core::primitives::make_sweep(&prof, &path, false, 1).unwrap();
+    let adv = forma_core::curves::make_sweep_advanced(&prof, &path, 1.0, 0.0, false, 2).unwrap();
+    let sz_plain = plain.aabb().size();
+    let sz_adv = adv.aabb().size();
+    assert!(
+        (sz_plain - sz_adv).len() < 1e-9,
+        "make_sweep ({sz_plain:?}) and make_sweep_advanced ({sz_adv:?}) must agree on frame orientation"
+    );
+}
+
+#[test]
+fn test_deform_curve_on_3d_bezier_has_no_false_self_intersection() {
+    let path = forma_core::curves::eval_bezier_3d(
+        &[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.2),
+            Vec3::new(2.5, 0.8, 1.2),
+            Vec3::new(3.5, 0.0, 0.0),
+        ],
+        24,
+    )
+    .unwrap();
+    let beam = forma_core::primitives::make_box(3.5, 0.3, 0.3, 1);
+    let curved = forma_core::deform::deform_curve(&beam, &path, 'x', 2).unwrap();
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    let inv = s.set_part("curved", curved).expect("smooth curved beam must pass strict manifold check");
+    assert!(inv.is_valid_solid());
 }

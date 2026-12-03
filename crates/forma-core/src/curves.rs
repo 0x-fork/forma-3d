@@ -1,4 +1,4 @@
-//! Tier 1 Curves & 2D Sketch Extrusion with Holes:
+//! Curves & 2D Sketch Extrusion with Holes:
 //! - Bezier & clamped uniform B-Spline / NURBS 3D curve evaluators (Cox-de Boor)
 //! - 2D polygon extrusion with arbitrary inner holes (mutual-visibility bridge + ear-clipping)
 //! - Variable-scale & twist 3D rail sweep (`make_sweep_advanced`)
@@ -419,8 +419,8 @@ pub fn make_sweep_advanced(
         tangents.push(tn);
     }
 
-    let mut normal = if tangents[0].y.abs() < 0.9 {
-        tangents[0].cross(Vec3::Y).normalized()
+    let mut normal = if tangents[0].z.abs() < 0.9 {
+        tangents[0].cross(Vec3::Z).normalized()
     } else {
         tangents[0].cross(Vec3::X).normalized()
     };
