@@ -198,9 +198,75 @@ pub extern "C" fn forma_session_inspect(id: u32) -> u32 {
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let obs = scene.observe(0.0, None);
+        let mut obs = scene.observe(0.0, None);
+        if !obs.text.contains("\nsync: ") {
+            if let Some(sync) = scene.sync_status(false) {
+                obs.text.push('\n');
+                obs.text.push_str(&sync);
+            }
+        }
         let payload = serde_json::to_string(&obs)
             .unwrap_or_else(|e| json!({ "ok": false, "text": format!("ERR: {e}") }).to_string());
+        s.set_ok_str(payload)
+    })
+}
+
+/// Inspect a single named part's invariants, tags, and sync status without dumping the full scene.
+#[no_mangle]
+pub extern "C" fn forma_session_inspect_part(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
+    let part = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        match scene.observe_part(&part) {
+            Ok(text) => s.set_ok_str(text),
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Return JSON sync status (`rev`, `stale_render`, `stale_export`, `text`) for a session.
+#[no_mangle]
+pub extern "C" fn forma_session_sync_status(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let payload = json!({
+            "rev": scene.revision(),
+            "stale_render": scene.is_stale_since_render(),
+            "stale_export": scene.is_stale_since_export(),
+            "text": scene.sync_status(false).unwrap_or_default(),
+        })
+        .to_string();
+        s.set_ok_str(payload)
+    })
+}
+
+/// Run deterministic Layer A craftsmanship lint + pairwise contact graph; returns JSON report with `text`.
+#[no_mangle]
+pub extern "C" fn forma_session_lint(id: u32, include_raw_box: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let mut opts = forma_core::LintOptions::default();
+        opts.include_raw_box = include_raw_box != 0;
+        let rep = scene.lint(opts);
+        let payload = json!({
+            "clean": rep.clean,
+            "findings": rep.findings,
+            "contacts": rep.contacts,
+            "text": rep.full_text(),
+        })
+        .to_string();
         s.set_ok_str(payload)
     })
 }
@@ -279,13 +345,14 @@ pub extern "C" fn forma_session_export(
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let mesh = match scene.merged_mesh(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),
         };
+        let is_png = ext == "png";
         let bytes_res = match ext.as_str() {
             "png" => {
                 let sz = if size == 0 { 512 } else { size as usize };
@@ -299,7 +366,14 @@ pub extern "C" fn forma_session_export(
             other => scene.export_mesh_bytes(&mesh, other),
         };
         match bytes_res {
-            Ok(bytes) => s.set_ok_bytes(bytes),
+            Ok(bytes) => {
+                if is_png {
+                    scene.mark_rendered();
+                } else {
+                    scene.mark_exported();
+                }
+                s.set_ok_bytes(bytes)
+            }
             Err(e) => s.set_err(e),
         }
     })
@@ -310,11 +384,14 @@ pub extern "C" fn forma_session_export(
 pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         match scene.export_scene_glb_bytes(true) {
-            Ok(bytes) => s.set_ok_bytes(bytes),
+            Ok(bytes) => {
+                scene.mark_exported();
+                s.set_ok_bytes(bytes)
+            }
             Err(e) => s.set_err(e.to_string()),
         }
     })
@@ -325,12 +402,57 @@ pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
 pub extern "C" fn forma_session_export_scene_png(id: u32, size: u32) -> u32 {
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let sz = if size == 0 { 512 } else { size as usize };
         match scene.render_preview_scene_bytes(sz) {
-            Ok(bytes) => s.set_ok_bytes(bytes),
+            Ok(bytes) => {
+                scene.mark_rendered();
+                s.set_ok_bytes(bytes)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Render a named view (`quad|front|back|right|left|top|iso`) PNG for either a single part or the full scene.
+#[no_mangle]
+pub extern "C" fn forma_session_export_view_png(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+    is_scene: u32,
+) -> u32 {
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let view = match unsafe { read_utf8(view_ptr, view_len) } {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => "quad".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let sz = if size == 0 { 512 } else { size as usize };
+        let res = if is_scene != 0 {
+            scene.render_preview_scene_view_bytes(sz, &view)
+        } else {
+            scene.render_preview_view_bytes(part_opt.as_deref(), sz, &view)
+        };
+        match res {
+            Ok(bytes) => {
+                scene.mark_rendered();
+                s.set_ok_bytes(bytes)
+            }
             Err(e) => s.set_err(e.to_string()),
         }
     })
@@ -341,11 +463,14 @@ pub extern "C" fn forma_session_export_scene_png(id: u32, size: u32) -> u32 {
 pub extern "C" fn forma_session_export_scene_svg(id: u32) -> u32 {
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         match scene.export_blueprint_svg_scene_string() {
-            Ok(svg) => s.set_ok_str(svg),
+            Ok(svg) => {
+                scene.mark_exported();
+                s.set_ok_str(svg)
+            }
             Err(e) => s.set_err(e.to_string()),
         }
     })

@@ -97,7 +97,15 @@ section(flange, 0.0)
   assert.ok((await getEdgeSpecTopic("deform", { wasm: wasmModule })).includes("solidify"));
 
   const es = edgeEngine1.createSession();
-  es.eval("a = box(1,1,1)\nb = cyl(0.3, 2, z0=1)", { strict: true });
+  es.eval("a = box(1,1,1, z0=0)\nb = cyl(0.3, 2, z0=1)", { strict: true });
+  const cleanLint = es.lint();
+  assert.equal(cleanLint.clean, true, `expected clean lint, got ${JSON.stringify(cleanLint)}`);
+  assert.equal(cleanLint.contacts.length, 1);
+  assert.equal(cleanLint.contacts[0].kind, "FlushContact");
+  es.eval("clash = box(1,1,1, at=(0.2,0,0.5))", { strict: true });
+  const badLint = es.lint();
+  assert.equal(badLint.clean, false);
+  assert.ok(badLint.findings.some((f) => f.code === "PART_INTERSECTION"), JSON.stringify(badLint));
   const sceneGlb = es.exportSceneBytes();
   assert.ok(sceneGlb instanceof Uint8Array && sceneGlb.length > 200, "edge exportSceneBytes non-empty");
   es.free();
@@ -181,22 +189,41 @@ section(flange, 0.0)
   }
   console.log(`PASS 4/5: SKILL.md (${recipes.length}/${recipes.length} recipes verified on WASM CLI)`);
 
-  // 4. MCP stdio server bin/forma-mcp.mjs
+  // 4. MCP stdio server bin/forma-mcp.mjs (full native parity: fused eval+out, batch paths[], view, inspect(part), delta-first, staleness, --log)
   const mcpGlb = join(tmp, "mcp.glb");
   const mcpSceneGlb = join(tmp, "mcp-scene.glb");
   const mcpPng = join(tmp, "mcp.png");
+  const mcpIsoPng = join(tmp, "mcp-iso.png");
+  const mcpSvg = join(tmp, "mcp-scene.svg");
+  const mcpLog = join(tmp, "mcp-session.jsonl");
   const requests = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
     { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "p = box(2,2,1) | bevel(vertical, 0.2)", strict: true } } },
+    {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "eval",
+        arguments: {
+          code: "p0 = box(2,2,1) | bevel(vertical, 0.2)\np1 = box(1,1,1, at=(4,0,0))\np2 = cyl(0.5, 1, at=(8,0,0))",
+          strict: true,
+          out: [mcpIsoPng, mcpSceneGlb, mcpSvg],
+          scene: true,
+          size: 128,
+          view: "iso",
+        },
+      },
+    },
     { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "inspect", arguments: { topic: "deform" } } },
-    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "base" } } },
-    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: mcpGlb } } },
-    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "export", arguments: { path: mcpSceneGlb, scene: true } } },
-    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "export", arguments: { path: mcpPng, size: 256 } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "inspect", arguments: { part: "p2" } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "base" } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "eval", arguments: { code: "p1 = p1 | bevel(vertical, 0.1)", strict: true } } },
+    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "export", arguments: { paths: [mcpGlb, mcpPng], size: 256, view: "front" } } },
+    { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "inspect", arguments: { lint: true } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")], {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", mcpLog], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     let out = "";
@@ -212,7 +239,7 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 8);
+  assert.equal(mcpResponses.length, 9);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   for (let i = 2; i < mcpResponses.length; i++) {
     assert.equal(
@@ -221,15 +248,36 @@ section(flange, 0.0)
       `MCP tool call ${i} unexpectedly errored: ${JSON.stringify(mcpResponses[i])}`
     );
   }
+  // Fused eval + out[] returned text + inline iso PNG
   assert.ok(mcpResponses[2].result.content[0].text.includes("WT=ok"));
+  assert.ok(mcpResponses[2].result.content[0].text.includes("scene iso preview"));
+  assert.equal(mcpResponses[2].result.content.length, 2);
+  assert.equal(mcpResponses[2].result.content[1].type, "image");
   assert.ok(mcpResponses[3].result.content[0].text.includes("solidify"));
+  // Single-part drill-down omits p0/p1 and reports sync status
+  const partText = mcpResponses[4].result.content[0].text;
+  assert.ok(partText.includes("- p2:") && !partText.includes("- p0:") && partText.includes("sync: rev=r1"));
+  // Delta-first incremental eval collapses unchanged p0, p2 and reports stale render/export
+  const incText = mcpResponses[6].result.content[0].text;
+  assert.ok(incText.includes("unchanged(2): p0, p2 (all WT=ok)"), incText);
+  assert.ok(incText.includes("sync: rev=r2 render=r1(stale) export=r1(stale)"), incText);
+  // Batched export(paths[]) returns inline front PNG and writes GLB
   const pngContent = mcpResponses[7].result.content;
   assert.equal(pngContent.length, 2, "PNG export must return text + inline MCP image block");
   assert.equal(pngContent[1].type, "image");
   assert.equal(pngContent[1].mimeType, "image/png");
   assert.ok(Buffer.from(pngContent[1].data, "base64").subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])));
-  assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpSceneGlb).size > 200 && statSync(mcpPng).size > 1000);
-  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (4 tools + inspect(topic) + scene/glb/png inline image)");
+  assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpSceneGlb).size > 200 && statSync(mcpPng).size > 1000 && statSync(mcpIsoPng).size > 1000 && statSync(mcpSvg).size > 500);
+  // Verify MCP inspect({ lint: true }) reports clean lint
+  const lintText = mcpResponses[8].result.content[0].text;
+  assert.ok(lintText.includes("OK lint: 0 findings"), lintText);
+  // Verify JSONL session journal
+  const journal = readFileSync(mcpLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(journal.length, 7);
+  assert.equal(journal[0].rec, "r1");
+  assert.equal(journal[4].stale_render, true);
+  assert.equal(journal[5].stale_render, false);
+  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, batch paths[], view, inspect(part), delta-first, staleness, --log)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
