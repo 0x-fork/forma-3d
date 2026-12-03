@@ -1811,6 +1811,7 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(1.0);
                 let lv = whole_count(lv, &ctx)?;
+                warn_if_clamped(self.scene, "subsurf", "levels", lv, 0, 4);
                 let crease_deg = if let Some(cv) = kw.get("crease").or_else(|| pos.get(1)) {
                     match cv {
                         Val::Bool(true) => Some(55.0),

@@ -8,6 +8,50 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+/// Convert a single sRGB channel `[0, 1]` to linear light (IEC 61966-2-1) for glTF 2.0 `baseColorFactor`.
+#[inline]
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Convert a single linear channel `[0, 1]` back to sRGB (IEC 61966-2-1) when importing glTF 2.0 colors.
+#[inline]
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Convert sRGB `[r, g, b, a]` (alpha stays linear per glTF 2.0) to linear `[r, g, b, a]`.
+#[inline]
+pub(crate) fn srgb_rgba_to_linear(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_to_linear(rgba[0]),
+        srgb_to_linear(rgba[1]),
+        srgb_to_linear(rgba[2]),
+        rgba[3].clamp(0.0, 1.0),
+    ]
+}
+
+/// Convert linear `[r, g, b, a]` (alpha stays linear per glTF 2.0) to sRGB `[r, g, b, a]`.
+#[inline]
+pub(crate) fn linear_rgba_to_srgb(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        linear_to_srgb(rgba[0]),
+        linear_to_srgb(rgba[1]),
+        linear_to_srgb(rgba[2]),
+        rgba[3].clamp(0.0, 1.0),
+    ]
+}
+
 /// Compute deterministic triplanar box UV coordinates for vertex `p` on a face with normal `n`.
 #[inline]
 fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
@@ -302,10 +346,11 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Resu
                 s.push(',');
             }
             let name_json = serde_json::to_string(&mat.name).unwrap_or_else(|_| "\"mat\"".to_string());
+            let lin = srgb_rgba_to_linear(mat.color);
             s.push_str(&format!(
                 r#"{{"name":{},"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
                 name_json,
-                mat.color[0], mat.color[1], mat.color[2], mat.color[3],
+                lin[0], lin[1], lin[2], lin[3],
                 mat.metallic, mat.roughness
             ));
         }
@@ -441,10 +486,11 @@ pub fn write_scene_glb_bytes_with_unit(
                     let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
                     let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                         let idx = gltf_materials.len();
+                        let lin = srgb_rgba_to_linear(mat.color);
                         gltf_materials.push(serde_json::json!({
                             "name": mat.name,
                             "pbrMetallicRoughness": {
-                                "baseColorFactor": mat.color,
+                                "baseColorFactor": lin,
                                 "metallicFactor": mat.metallic,
                                 "roughnessFactor": mat.roughness
                             }

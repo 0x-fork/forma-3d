@@ -21,6 +21,7 @@ export type WasmSource =
 export type FormaDialect = "pipe" | "forma-pipe" | "a" | "default" | "compact" | "dsl" | "forma-dsl" | "b";
 export type FormaUnit = "m" | "cm" | "mm" | "um" | "in" | "ft";
 export type FormaExportFormat = "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png";
+export type FormaRenderView = "quad" | "front" | "back" | "right" | "left" | "top" | "iso";
 
 export interface FormaInvariants {
   verts: number;
@@ -80,6 +81,8 @@ export interface ExportOptions extends EvalOptions {
   scene?: boolean;
   /** Render resolution in pixels for PNG exports (default `512`). */
   size?: number;
+  /** Camera view for PNG renders (`quad|front|back|right|left|top|iso`, default `"quad"`). */
+  view?: FormaRenderView | string;
 }
 
 export interface EngineSpecOptions {
@@ -107,12 +110,12 @@ export class FormaSession {
   inspect(): FormaObservation;
   /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
-  /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or 4-view `.png` bytes. */
-  exportBytes(format: FormaExportFormat, opts?: { part?: string; size?: number }): Uint8Array;
+  /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or `.png` bytes. */
+  exportBytes(format: FormaExportFormat, opts?: { part?: string; size?: number; view?: FormaRenderView | string }): Uint8Array;
   /** Export all named parts as a multi-node binary glTF 2.0 (`.glb`) scene graph. */
   exportSceneBytes(): Uint8Array;
-  /** Render a 4-view studio PNG preview of all named scene parts combined. */
-  exportScenePngBytes(size?: number): Uint8Array;
+  /** Render a studio PNG preview (`quad|front|back|right|left|top|iso`) of all named scene parts combined. */
+  exportScenePngBytes(size?: number, view?: FormaRenderView | string): Uint8Array;
   /** Render a 1200x900 dimensioned SVG blueprint of all named scene parts combined. */
   exportSceneSvg(): string;
   /** Compute topological & spatial invariants for the current or named part. */

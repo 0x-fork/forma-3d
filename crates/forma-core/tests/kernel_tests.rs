@@ -1150,3 +1150,73 @@ fn test_deform_curve_on_3d_bezier_has_no_false_self_intersection() {
     let inv = s.set_part("curved", curved).expect("smooth curved beam must pass strict manifold check");
     assert!(inv.is_valid_solid());
 }
+
+#[test]
+fn test_issue_82_glb_base_color_srgb_to_linear_roundtrip() {
+    let mut b = forma_core::primitives::make_box(1.0, 1.0, 1.0, 1);
+    let srgb = [0.5_f32, 0.2, 0.8, 0.75];
+    b.assign_material(
+        forma_core::Material {
+            name: "swatch".into(),
+            color: srgb,
+            metallic: 0.2,
+            roughness: 0.7,
+        },
+        None,
+    );
+
+    let parse_glb_base_color = |glb: &[u8]| -> [f64; 4] {
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let v: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let arr = v["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
+        [
+            arr[0].as_f64().unwrap(),
+            arr[1].as_f64().unwrap(),
+            arr[2].as_f64().unwrap(),
+            arr[3].as_f64().unwrap(),
+        ]
+    };
+
+    // Expected IEC 61966-2-1 linear RGB values (alpha stays linear)
+    let expected_lin = [0.21404114_f64, 0.03310477, 0.60382734, 0.75];
+
+    // Single-mesh GLB export
+    let single_glb = forma_core::export::write_glb_bytes(&b, true).unwrap();
+    let single_bc = parse_glb_base_color(&single_glb);
+    for i in 0..4 {
+        assert!(
+            (single_bc[i] - expected_lin[i]).abs() < 1e-4,
+            "single GLB baseColorFactor[{i}]={} != expected {}",
+            single_bc[i],
+            expected_lin[i]
+        );
+    }
+
+    // Multi-part scene GLB export
+    let mut scene = Scene::new();
+    scene.set_part("swatch", b).unwrap();
+    let scene_glb = scene.export_scene_glb_bytes(true).unwrap();
+    let scene_bc = parse_glb_base_color(&scene_glb);
+    for i in 0..4 {
+        assert!(
+            (scene_bc[i] - expected_lin[i]).abs() < 1e-4,
+            "scene GLB baseColorFactor[{i}]={} != expected {}",
+            scene_bc[i],
+            expected_lin[i]
+        );
+    }
+
+    // Importing the GLB back converts linear -> sRGB losslessly
+    let reimported = forma_core::import::read_glb_bytes_with_opts(&single_glb, None).unwrap();
+    assert_eq!(reimported.materials.len(), 1);
+    for i in 0..4 {
+        assert!(
+            (reimported.materials[0].color[i] - srgb[i]).abs() < 1e-4,
+            "round-trip sRGB color[{i}]={} != {}",
+            reimported.materials[0].color[i],
+            srgb[i]
+        );
+    }
+}

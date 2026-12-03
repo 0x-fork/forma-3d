@@ -8,7 +8,10 @@
 //!   forma version | --version | -V
 
 use forma_core::{Scene, Unit};
-use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{
+    eval_script, is_invariant_violation_err, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE,
+    SPEC_PIPE_GBNF,
+};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
@@ -323,6 +326,9 @@ fn main() {
                 println!("{}", serde_json::json!({ "ok": false, "error": e }));
             } else {
                 eprintln!("ERR: {e}");
+            }
+            if strict && is_invariant_violation_err(&e) {
+                process::exit(3);
             }
             process::exit(1);
         }
