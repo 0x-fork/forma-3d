@@ -493,7 +493,7 @@ impl Scene {
             .remove(name)
             .map(|_| {
                 if self.last_modified.as_deref() == Some(name) {
-                    self.last_modified = None;
+                    self.last_modified = self.parts.keys().next_back().cloned();
                 }
             })
             .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))

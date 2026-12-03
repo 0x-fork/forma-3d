@@ -187,6 +187,9 @@ pub fn inset_faces(
     let sel_set: HashSet<usize> = selected.iter().copied().collect();
     let mut out = PolyMesh::new();
     out.verts = mesh.verts.clone();
+    out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         if !sel_set.contains(&fi) {
@@ -244,18 +247,20 @@ pub fn inset_faces(
         // Rim quads
         for i in 0..n {
             let j = (i + 1) % n;
-            out.add_face(
+            let rim_fi = out.add_face(
                 smallvec![f.verts[i], f.verts[j], inner_verts[j], inner_verts[i]],
                 op_id,
                 Some("rim"),
             );
+            out.faces[rim_fi].mat_id = f.mat_id;
         }
         // Inner face
         let mut inner_tags = f.tags.clone();
         if !inner_tags.iter().any(|t| t == "inner") {
             inner_tags.push("inner".into());
         }
-        out.add_face_with_tags(inner_verts, op_id, Some(f.lineage), &inner_tags);
+        let inner_fi = out.add_face_with_tags(inner_verts, op_id, Some(f.lineage), &inner_tags);
+        out.faces[inner_fi].mat_id = f.mat_id;
     }
     out.compact_unused_verts();
     out.ensure_outward_winding();
@@ -1093,6 +1098,10 @@ fn try_bevel_z_rims(
     }
 
     let mut m = PolyMesh::new();
+    m.materials = mesh.materials.clone();
+    m.smooth_angle_deg = mesh.smooth_angle_deg;
+    m.weighted_normals = mesh.weighted_normals;
+    let uniform_mat = if mesh.materials.len() == 1 { Some(0u16) } else { None };
     let mut rings: Vec<Vec<usize>> = Vec::with_capacity(clean_rings.len());
     for (p2, z, _) in &clean_rings {
         let mut ring = Vec::with_capacity(n);
@@ -1120,6 +1129,11 @@ fn try_bevel_z_rims(
     // Top cap
     let top_f: SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
     m.add_face(top_f, op_id, Some("top"));
+    if let Some(mid) = uniform_mat {
+        for f in &mut m.faces {
+            f.mat_id = mid;
+        }
+    }
     m.ensure_outward_winding();
     Some(m)
 }
@@ -1133,6 +1147,9 @@ fn bevel_general_polyhedron(
 ) -> Result<PolyMesh, String> {
     let sel_set: HashSet<(usize, usize)> = selected_edges.iter().copied().collect();
     let mut out = PolyMesh::new();
+    out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
     let mut face_corner_map: HashMap<(usize, usize), usize> = HashMap::new(); // (fi, orig_v) -> new_v
 
     // Shrink corners of faces adjacent to selected edges
@@ -1188,7 +1205,8 @@ fn bevel_general_polyhedron(
             face_corner_map.insert((fi, v), nvi);
             new_fv.push(nvi);
         }
-        out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
+        let out_fi = out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
+        out.faces[out_fi].mat_id = f.mat_id;
     }
 
     // Bridge bevel quads across every edge touching affected vertices
@@ -1928,9 +1946,37 @@ pub fn decimate_mesh(
             }
         }
 
-        // Edelsbrunner Link-Condition: lk(u) ∩ lk(v) must equal the 2 opposite vertices of shared tris
-        let common = nbrs_u.iter().filter(|w| **w != v && nbrs_v.contains(w)).count();
+        // Full Edelsbrunner Link-Condition:
+        // 0-simplex: lk(u) ∩ lk(v) must equal the 2 opposite vertices (c0, c1) of the shared tris.
+        // 1-simplex: (c0, c1) cannot simultaneously form surviving triangles with both u and v
+        // (which collapses a 4-tri tetrahedron component into two zero-volume opposing triangles).
+        let mut common_verts = [0usize; 2];
+        let mut common = 0usize;
+        for &w in &nbrs_u {
+            if w != v && nbrs_v.contains(&w) {
+                if common < 2 {
+                    common_verts[common] = w;
+                }
+                common += 1;
+            }
+        }
         if common != 2 {
+            continue;
+        }
+        let (c0, c1) = (common_verts[0], common_verts[1]);
+        let u_has_c0c1 = v_tris[u].iter().any(|&ti| {
+            alive_tri[ti] && {
+                let t = tris[ti].0;
+                t.contains(&c0) && t.contains(&c1)
+            }
+        });
+        let v_has_c0c1 = v_tris[v].iter().any(|&ti| {
+            alive_tri[ti] && {
+                let t = tris[ti].0;
+                t.contains(&c0) && t.contains(&c1)
+            }
+        });
+        if u_has_c0c1 && v_has_c0c1 {
             continue;
         }
 

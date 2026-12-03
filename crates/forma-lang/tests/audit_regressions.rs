@@ -202,3 +202,96 @@ fn insert_asset_overwrite_at_capacity_does_not_evict() {
     assert!(s.assets.contains_key("k00.obj"), "overwriting existing key must not evict k00");
     assert_eq!(s.assets.get("k15.obj").unwrap(), &vec![99]);
 }
+
+#[test]
+fn remesh_voxel_unions_overlapping_shells_without_xor_cavity() {
+    // Two overlapping 2x2x2 cubes shifted by 0.5 along X -> union volume is 2.5 * 2 * 2 = 10.0.
+    // Even-odd XOR would hollow out the 1.5x2x2 overlap (volume 6.0), leaving only ~4.0.
+    let mut combined = make_box(2.0, 2.0, 2.0, 1);
+    let mut b2 = make_box(2.0, 2.0, 2.0, 2);
+    b2.translate(Vec3::new(0.5, 0.0, 0.0));
+    combined.append_mesh(&b2);
+    let remeshed = remesh_voxel(&combined, 0.12, 3).expect("remesh_voxel overlapping shells");
+    let inv = MeshInvariants::compute(&remeshed);
+    assert!(inv.is_valid_solid(), "remeshed union must be watertight solid");
+    assert!(
+        inv.volume > 8.5,
+        "non-zero winding must union overlapping shells (~10.0), got vol={:.3}",
+        inv.volume
+    );
+}
+
+#[test]
+fn decimate_mesh_preserves_4_tri_tetrahedron_component() {
+    use forma_core::ops::decimate_mesh;
+    use forma_core::PolyMesh;
+
+    // Build a multi-component mesh: a box (12 tris) + a regular tetrahedron (4 tris).
+    let mut m = make_box(2.0, 2.0, 2.0, 1);
+    let mut tet = PolyMesh::new();
+    let v0 = tet.add_vert(Vec3::new(5.0, 0.0, 0.0));
+    let v1 = tet.add_vert(Vec3::new(6.0, 0.0, 0.0));
+    let v2 = tet.add_vert(Vec3::new(5.5, 0.866, 0.0));
+    let v3 = tet.add_vert(Vec3::new(5.5, 0.289, 0.816));
+    tet.add_face(vec![v0, v2, v1], 2, None);
+    tet.add_face(vec![v0, v1, v3], 2, None);
+    tet.add_face(vec![v1, v2, v3], 2, None);
+    tet.add_face(vec![v2, v0, v3], 2, None);
+    tet.ensure_outward_winding();
+    m.append_mesh(&tet);
+
+    let dec = decimate_mesh(&m, 0.25, Some(4), 3).expect("decimate must succeed");
+    let inv = MeshInvariants::compute(&dec);
+    assert!(inv.is_valid_solid(), "1-simplex link guard must prevent collapsed 2-tri tetrahedron");
+}
+
+#[test]
+fn inset_and_bevel_preserve_materials_and_weld_syncs_uvs() {
+    use forma_core::ops::{bevel_edges, inset_faces};
+    use forma_core::selector::EdgeSelector;
+
+    let mut b = make_box(2.0, 2.0, 2.0, 1);
+    b.assign_material(
+        Material {
+            name: "copper".into(),
+            color: [0.8, 0.45, 0.25, 1.0],
+            metallic: 0.9,
+            roughness: 0.3,
+        },
+        None,
+    );
+    let ins = inset_faces(&b, &FaceSelector::Top, 0.2, 0.1, 2).unwrap();
+    assert_eq!(ins.materials.len(), 1);
+    assert!(ins.faces.iter().all(|f| f.mat_id == 0));
+
+    let bev = bevel_edges(&b, &EdgeSelector::TopRim, 0.15, 1, 3).unwrap();
+    assert_eq!(bev.materials.len(), 1);
+    assert!(bev.faces.iter().all(|f| f.mat_id == 0));
+
+    // weld_and_clean must keep f.uvs.len() == f.verts.len() when collapsing coincident vertices
+    let mut m = make_box(1.0, 1.0, 1.0, 1);
+    let dup = m.add_vert(m.verts[m.faces[0].verts[0]]);
+    m.faces[0].verts.push(dup);
+    m.faces[0].uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]
+        .into_iter()
+        .collect();
+    m.weld_and_clean(1e-6);
+    assert_eq!(m.faces[0].uvs.len(), m.faces[0].verts.len());
+}
+
+#[test]
+fn remove_part_keeps_last_modified_on_remaining_part_and_step_triangulates_nonplanar_quads() {
+    use forma_core::export::write_step_bytes_with_unit;
+
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1)\nb = box(1,1,1) | move(3,0,0)\ndel(\"b\")").unwrap();
+    assert_eq!(s.last_part_name(), Some("a"));
+
+    // Non-planar quad on a distorted box must export valid STEP without zero-length directions
+    let mut b = make_box(2.0, 2.0, 2.0, 1);
+    b.verts[0].z += 0.4;
+    let step = String::from_utf8(write_step_bytes_with_unit(&b, Unit::Meter).unwrap()).unwrap();
+    assert!(!step.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))"));
+    assert!(step.contains("CLOSED_SHELL"));
+}

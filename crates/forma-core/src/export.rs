@@ -798,19 +798,50 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
         vp_ids.push(vpid);
     }
 
+    // Expand non-planar n-gons into planar triangles so every STEP ADVANCED_FACE lies on a true plane.
+    let mut planar_faces: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len());
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        if n < 3 {
+            continue;
+        }
+        if n == 3 {
+            planar_faces.push(f.verts.to_vec());
+            continue;
+        }
+        let fnrm = mesh.face_normal(fi);
+        let p0 = mesh.verts[f.verts[0]];
+        let max_dev = f.verts[1..]
+            .iter()
+            .map(|&vi| (mesh.verts[vi] - p0).dot(fnrm).abs())
+            .fold(0.0_f64, f64::max);
+        if fnrm.len_sq() >= 0.5 && max_dev <= 1e-6 {
+            planar_faces.push(f.verts.to_vec());
+        } else {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                planar_faces.push(vec![a, b, c]);
+            }
+        }
+    }
+
     // 2. Deduplicated undirected edges -> LINE + EDGE_CURVE (oriented min_v -> max_v)
     let mut edge_map: std::collections::BTreeMap<(usize, usize), usize> = std::collections::BTreeMap::new();
-    for f in &mesh.faces {
-        let n = f.verts.len();
+    for fv in &planar_faces {
+        let n = fv.len();
         for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
+            let u = fv[i];
+            let v = fv[(i + 1) % n];
             if u == v {
                 continue;
             }
             let key = if u < v { (u, v) } else { (v, u) };
             if !edge_map.contains_key(&key) {
-                let d = (mesh.verts[key.1] - mesh.verts[key.0]).normalized();
+                let diff = mesh.verts[key.1] - mesh.verts[key.0];
+                let d = if diff.len_sq() > 1e-24 {
+                    diff.normalized()
+                } else {
+                    Vec3::X
+                };
                 let dir_id = alloc();
                 let vec_id = alloc();
                 let line_id = alloc();
@@ -828,19 +859,24 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
     }
 
     // 3. Faces -> PLANE + EDGE_LOOP + FACE_OUTER_BOUND + ADVANCED_FACE
-    let mut face_ids = Vec::with_capacity(mesh.faces.len());
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = f.verts.len();
+    let mut face_ids = Vec::with_capacity(planar_faces.len());
+    for fv in &planar_faces {
+        let n = fv.len();
         if n < 3 {
             continue;
         }
-        let fnrm = mesh.face_normal(fi);
+        let v0 = mesh.verts[fv[0]];
+        let mut nsum = Vec3::ZERO;
+        for k in 1..(n - 1) {
+            nsum = nsum + (mesh.verts[fv[k]] - v0).cross(mesh.verts[fv[k + 1]] - v0);
+        }
+        let fnrm = nsum.normalized();
         if fnrm.len_sq() < 0.5 {
             continue;
         }
         let mut ref_dir = None;
         for i in 0..n {
-            let edge = mesh.verts[f.verts[(i + 1) % n]] - mesh.verts[f.verts[i]];
+            let edge = mesh.verts[fv[(i + 1) % n]] - mesh.verts[fv[i]];
             let ortho = edge - fnrm * edge.dot(fnrm);
             if ortho.len_sq() > 1e-20 {
                 ref_dir = Some(ortho.normalized());
@@ -853,8 +889,8 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
         });
         let mut oe_ids = Vec::with_capacity(n);
         for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
+            let u = fv[i];
+            let v = fv[(i + 1) % n];
             if u == v {
                 continue;
             }
@@ -879,7 +915,7 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
         let af_id = alloc();
         s.push_str(&format!("#{n_dir}=DIRECTION('',({:.8},{:.8},{:.8}));\n", fnrm.x, fnrm.y, fnrm.z));
         s.push_str(&format!("#{r_dir}=DIRECTION('',({:.8},{:.8},{:.8}));\n", ref_dir.x, ref_dir.y, ref_dir.z));
-        s.push_str(&format!("#{ax_id}=AXIS2_PLACEMENT_3D('',#{},#{n_dir},#{r_dir});\n", cp_ids[f.verts[0]]));
+        s.push_str(&format!("#{ax_id}=AXIS2_PLACEMENT_3D('',#{},#{n_dir},#{r_dir});\n", cp_ids[fv[0]]));
         s.push_str(&format!("#{pl_id}=PLANE('',#{ax_id});\n"));
         s.push_str(&format!("#{af_id}=ADVANCED_FACE('',(#{fb_id}),#{pl_id},.T.);\n"));
         face_ids.push(af_id);

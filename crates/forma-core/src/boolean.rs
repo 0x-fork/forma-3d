@@ -2202,9 +2202,10 @@ fn apply_disjoint_group(
     for t in &group[1..] {
         merged.append_mesh(t);
     }
-    let cand = boolean_op(a, &merged, op, b_name, op_id)?;
-    if count_bad_or_unoriented_edges(&cand) == 0 && !cand.faces.is_empty() {
-        return Ok(cand);
+    if let Ok(cand) = boolean_op(a, &merged, op, b_name, op_id) {
+        if count_bad_or_unoriented_edges(&cand) == 0 && !cand.faces.is_empty() {
+            return Ok(cand);
+        }
     }
     // Automatic binary-split fallback so multi-hole batches never fail when sequential cuts pass!
     let mid = group.len() / 2;
@@ -2239,6 +2240,8 @@ pub fn boolean_batch(
     // while preventing 8-20+ hole rows from shattering 2 giant plate triangles with 500+ planes).
     const MAX_BATCH_TOOLS: usize = 4;
     const MAX_BATCH_FACES: usize = 256;
+    let target_scale = a.aabb().size().len().max(1e-6);
+    let disj_eps = (1e-4_f64).min(1e-4 * target_scale);
     let bbs: Vec<Aabb> = tools.iter().map(|t| t.aabb()).collect();
     let mut used = vec![false; tools.len()];
     let mut acc = a.clone();
@@ -2250,6 +2253,8 @@ pub fn boolean_batch(
         let mut group: Vec<&PolyMesh> = vec![&tools[i]];
         let mut group_faces = tools[i].faces.len();
         let mut batch_bbs = vec![bbs[i]];
+        let mut group_bb = bbs[i];
+        let mut min_tool_dim = bbs[i].size().len();
         for j in (i + 1)..tools.len() {
             if used[j] || group.len() >= MAX_BATCH_TOOLS {
                 continue;
@@ -2257,10 +2262,20 @@ pub fn boolean_batch(
             if group_faces + tools[j].faces.len() > MAX_BATCH_FACES {
                 continue;
             }
-            if !batch_bbs.iter().any(|bb| bb.overlaps(&bbs[j], 1e-4)) {
+            if !batch_bbs.iter().any(|bb| bb.overlaps(&bbs[j], disj_eps)) {
+                let mut next_bb = group_bb;
+                next_bb.include(bbs[j].min);
+                next_bb.include(bbs[j].max);
+                let next_min = min_tool_dim.min(bbs[j].size().len());
+                // Avoid merging tiny tools across a huge span that would defeat extreme_ratio normalization.
+                if next_min < 0.02 * next_bb.size().len() {
+                    continue;
+                }
                 group.push(&tools[j]);
                 group_faces += tools[j].faces.len();
                 batch_bbs.push(bbs[j]);
+                group_bb = next_bb;
+                min_tool_dim = next_min;
                 used[j] = true;
             }
         }

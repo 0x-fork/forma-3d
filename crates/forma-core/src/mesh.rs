@@ -631,20 +631,31 @@ impl PolyMesh {
         self.verts = new_verts;
         let mut clean_faces: Vec<Face> = Vec::with_capacity(self.faces.len());
         for mut f in self.faces.drain(..) {
+            let has_uvs = f.uvs.len() == f.verts.len();
             let mut dedup: SmallVec<[usize; 4]> = SmallVec::new();
-            for &vi in &f.verts {
+            let mut dedup_uvs: Vec<[f32; 2]> = Vec::with_capacity(f.uvs.len());
+            for (idx, &vi) in f.verts.iter().enumerate() {
                 let nvi = remap[vi];
                 if dedup.last().copied() != Some(nvi) {
                     dedup.push(nvi);
+                    if has_uvs {
+                        dedup_uvs.push(f.uvs[idx]);
+                    }
                 }
             }
             if dedup.len() > 1 && dedup.first() == dedup.last() {
                 dedup.pop();
+                if has_uvs {
+                    dedup_uvs.pop();
+                }
             }
             if dedup.len() < 3 {
                 continue;
             }
             f.verts = dedup;
+            if has_uvs {
+                f.uvs = dedup_uvs;
+            }
             let v0 = self.verts[f.verts[0]];
             let mut area2 = Vec3::ZERO;
             for k in 1..(f.verts.len() - 1) {
