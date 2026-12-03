@@ -250,6 +250,12 @@ impl Scene {
             inv = MeshInvariants::compute(&mesh);
         }
         if self.strict_manifold {
+            if mesh.faces.is_empty() {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: "empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)".into(),
+                });
+            }
             if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
                 return Err(SceneError::InvariantViolation {
                     part: name,
@@ -291,6 +297,21 @@ impl Scene {
                         inv.components
                     ),
                 });
+            }
+            match crate::boolean::check_self_intersections(&mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
+                crate::boolean::OverlapCheck::Clear => {}
+                crate::boolean::OverlapCheck::Overlap => {
+                    return Err(SceneError::InvariantViolation {
+                        part: name,
+                        reason: "self-intersecting surface (faces of one shell pass through each other)".into(),
+                    });
+                }
+                crate::boolean::OverlapCheck::Unverified => {
+                    return Err(SceneError::InvariantViolation {
+                        part: name,
+                        reason: "self-intersection check exceeded its work budget (mesh too dense to verify; simplify or run without --strict)".into(),
+                    });
+                }
             }
         }
         self.last_modified = Some(name.clone());
@@ -581,6 +602,18 @@ impl Scene {
                     "part '{name}': shell overlap check skipped, work budget exceeded ({} shells too densely interleaved to verify)",
                     inv.components
                 ));
+            }
+            if overlap == crate::boolean::OverlapCheck::Clear {
+                match crate::boolean::check_self_intersections(mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
+                    crate::boolean::OverlapCheck::Clear => {}
+                    crate::boolean::OverlapCheck::Overlap => {
+                        all_manifold = false;
+                        warnings.push(format!("part '{name}' has a self-intersecting surface (faces pass through each other)"));
+                    }
+                    crate::boolean::OverlapCheck::Unverified => {
+                        warnings.push(format!("part '{name}': self-intersection check skipped, work budget exceeded"));
+                    }
+                }
             }
             if inv.degenerate_faces > 0 {
                 warnings.push(format!("part '{name}' has {} micro-sliver faces", inv.degenerate_faces));

@@ -289,6 +289,30 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     if points.len() > 256 {
         return Err("tube path exceeds maximum of 256 points".into());
     }
+    if let Some(bad) = points.iter().position(|p| !p.is_finite()) {
+        return Err(format!("tube: path point {bad} is not finite"));
+    }
+    // Repeated consecutive points carry no direction and would stack two rings on one spot;
+    // a path that returns to its first point is a closed loop (no caps), not two overlapping ends.
+    let same_tol_sq = (radius * 1e-6).powi(2);
+    let mut cleaned: Vec<Vec3> = Vec::with_capacity(points.len());
+    for &p in points {
+        if cleaned.last().map_or(true, |q| (p - *q).len_sq() > same_tol_sq) {
+            cleaned.push(p);
+        }
+    }
+    let mut closed = closed;
+    if cleaned.len() >= 3 && (cleaned[0] - cleaned[cleaned.len() - 1]).len_sq() <= same_tol_sq {
+        cleaned.pop();
+        closed = true;
+    }
+    if cleaned.len() < 2 || (closed && cleaned.len() < 3) {
+        return Err(format!(
+            "tube: path has only {} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)",
+            cleaned.len()
+        ));
+    }
+    let points: &[Vec3] = &cleaned;
     let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
     let mut tangents = Vec::with_capacity(n);
@@ -365,6 +389,11 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
         m.add_face(end_cap, op_id, Some("cap_end"));
     }
     m.ensure_outward_winding();
+    if crate::boolean::has_self_intersections(&m) {
+        return Err(format!(
+            "tube: sweep self-intersects (the path folds back or turns tighter than radius {radius} allows; widen the turn or reduce r)"
+        ));
+    }
     Ok(m)
 }
 

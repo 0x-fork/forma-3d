@@ -194,3 +194,117 @@ fn issue23_unresolvable_ratio_fails_loudly_never_silently() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #24: strict missed single-shell self-intersection (negative extrude, tube paths).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn issue24_strict_rejects_single_shell_self_intersection() {
+    use forma_core::boolean::has_self_intersections;
+    // One closed, consistently wound shell whose corner is dragged through the opposite faces.
+    let mut m = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
+    let corner = m
+        .verts
+        .iter()
+        .position(|v| v.x > 0.0 && v.y > 0.0 && v.z > 0.0)
+        .unwrap();
+    m.verts[corner] = Vec3::new(-3.0, -3.0, -0.2);
+    let inv = MeshInvariants::compute(&m);
+    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.components == 1);
+    assert!(has_self_intersections(&m));
+
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    let err = s.set_part("p", m.clone()).expect_err("strict must reject a self-intersecting shell").to_string();
+    assert!(err.contains("self-intersecting"), "{err}");
+
+    // Non-strict keeps the part but must warn.
+    let mut loose = Scene::new();
+    loose.strict_manifold = false;
+    loose.set_part("p", m).unwrap();
+    let obs = loose.observe(0.0, None);
+    assert!(obs.warnings.iter().any(|w| w.contains("self-intersecting")), "{:?}", obs.warnings);
+}
+
+#[test]
+fn issue24_negative_extrude_cuts_a_pocket_instead_of_folding_walls() {
+    use forma_core::boolean::has_self_intersections;
+    use forma_core::selector::FaceSelector;
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("p", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
+    let inv = s.extrude("p", &FaceSelector::Top, -0.5, None).expect("push the top face down by 0.5");
+    assert!((inv.volume - 2.0).abs() < 1e-6, "vol {}", inv.volume);
+    assert!((inv.bbox_max[2] - 0.0).abs() < 1e-9, "top must now sit at z=0, got {}", inv.bbox_max[2]);
+    assert!((inv.bbox_min[2] + 0.5).abs() < 1e-9);
+    assert!(!has_self_intersections(s.get_part("p").unwrap()));
+
+    // Past the opposite face nothing would remain: a named error, never a folded solid.
+    let mut s2 = Scene::new();
+    s2.strict_manifold = true;
+    s2.add_box("p", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
+    let err = s2.extrude("p", &FaceSelector::Top, -2.0, None).expect_err("extrude through the part").to_string();
+    assert!(err.contains("extrude") && err.contains("-2"), "{err}");
+
+    // Same rule without strict: the kernel op itself refuses.
+    let b = forma_core::primitives::make_box(2.0, 2.0, 1.0, 1);
+    assert!(forma_core::ops::extrude_faces(&b, &FaceSelector::Top, -2.0, None, 2).is_err());
+    let pocket = forma_core::ops::extrude_faces(&b, &FaceSelector::Top, -0.25, None, 2).unwrap();
+    assert!(!has_self_intersections(&pocket));
+    assert!((pocket.signed_volume() - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn issue24_tube_repeated_closing_and_foldback_paths() {
+    use forma_core::boolean::has_self_intersections;
+    use forma_core::primitives::make_tube;
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    // Repeated point: same solid as the path without it.
+    let dup = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)], 0.1, 12, false, 1).unwrap();
+    let plain = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)], 0.1, 12, false, 1).unwrap();
+    assert_eq!(dup.verts.len(), plain.verts.len());
+    assert!(!has_self_intersections(&dup));
+    // End == start: a closed loop without caps (genus 1), not two overlapping end caps.
+    let ring = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 0.0)], 0.1, 12, false, 1).unwrap();
+    let inv = MeshInvariants::compute(&ring);
+    assert!(inv.watertight && inv.genus == 1, "closed loop must be a torus-like shell: {inv:?}");
+    assert!(!has_self_intersections(&ring));
+    // Fold-back tighter than the radius: named error.
+    let err = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(0.0, 0.05)], 0.2, 12, false, 1).unwrap_err();
+    assert!(err.starts_with("tube:") && err.contains("self-intersects"), "{err}");
+    // All points identical.
+    assert!(make_tube(&[p(1.0, 1.0), p(1.0, 1.0), p(1.0, 1.0)], 0.1, 12, false, 1).is_err());
+    // Controls stay valid.
+    for path in [
+        vec![p(0.0, 0.0), p(1.0, 0.0), p(2.0, 1.0)],
+        vec![p(0.0, 0.0), p(2.0, 0.0)],
+        vec![p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)],
+    ] {
+        let t = make_tube(&path, 0.1, 12, false, 1).unwrap();
+        assert!(!has_self_intersections(&t));
+    }
+}
+
+// New bug found while fixing #24: a cut or intersect whose true result is empty returned the
+// perturbation skin (a watertight zero-thickness shell) and strict accepted it.
+#[test]
+fn hunt_cut_or_intersect_with_empty_true_result_never_returns_a_skin() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    let a = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
+    let same = boolean_op(&a, &a.clone(), BoolOp::Difference, None, 2).unwrap();
+    assert!(same.faces.is_empty(), "box minus itself is empty, got {} faces", same.faces.len());
+    let bigger = forma_core::primitives::make_box(3.0, 3.0, 3.0, 1);
+    assert!(boolean_op(&a, &bigger, BoolOp::Difference, None, 2).unwrap().faces.is_empty());
+    let mut touching = a.clone();
+    touching.translate(Vec3::new(2.0, 0.0, 0.0));
+    let t = boolean_op(&a, &touching, BoolOp::Intersect, None, 2).unwrap();
+    assert!(t.faces.is_empty(), "face-touching boxes share no volume, got {} faces", t.faces.len());
+
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+    s.add_box("b", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+    let err = s.boolean_parts("a", "b", BoolOp::Difference, true).expect_err("empty cut").to_string();
+    assert!(err.contains("empty result"), "{err}");
+}

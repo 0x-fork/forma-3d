@@ -37,6 +37,20 @@ pub fn extrude_faces(
         return Err("extrude: selected faces have zero average normal".into());
     }
     let offset = avg_normal * dist;
+    if !offset.is_finite() {
+        return Err(format!("extrude: distance must be finite (got {dist})"));
+    }
+
+    // Inward extrusion (offset against the selected faces' own normals) cannot be built by
+    // stitching walls: they would fold back through the solid and the moved cap would pass
+    // through it. It is a pocket: subtract the swept prism from the part instead.
+    let mut own_normal = Vec3::ZERO;
+    for &fi in &selected {
+        own_normal = own_normal + mesh.face_normal(fi) * mesh.face_area(fi);
+    }
+    if offset.dot(own_normal) < 0.0 {
+        return extrude_inward_pocket(mesh, &selected, offset, dist, op_id);
+    }
 
     let mut out = mesh.clone();
     // Collect boundary directed edges of the selected region
@@ -83,6 +97,68 @@ pub fn extrude_faces(
     }
 
     out.ensure_outward_winding();
+    Ok(out)
+}
+
+/// Inward `extrude`: removes the prism swept by the selected faces along `offset`.
+fn extrude_inward_pocket(
+    mesh: &PolyMesh,
+    selected: &HashSet<usize>,
+    offset: Vec3,
+    dist: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let mut sel_sorted: Vec<usize> = selected.iter().copied().collect();
+    sel_sorted.sort_unstable();
+    let mut tool = PolyMesh::new();
+    let mut top: HashMap<usize, usize> = HashMap::new();
+    let mut bot: HashMap<usize, usize> = HashMap::new();
+    let mut dir_edges: HashSet<(usize, usize)> = HashSet::new();
+    for &fi in &sel_sorted {
+        let fv = &mesh.faces[fi].verts;
+        let n = fv.len();
+        for i in 0..n {
+            let v = fv[i];
+            if !top.contains_key(&v) {
+                let t = tool.add_vert(mesh.verts[v]);
+                let b = tool.add_vert(mesh.verts[v] + offset);
+                top.insert(v, t);
+                bot.insert(v, b);
+            }
+            dir_edges.insert((v, fv[(i + 1) % n]));
+        }
+    }
+    for &fi in &sel_sorted {
+        let fv = &mesh.faces[fi].verts;
+        let up: SmallVec<[usize; 4]> = fv.iter().map(|v| top[v]).collect();
+        let down: SmallVec<[usize; 4]> = fv.iter().rev().map(|v| bot[v]).collect();
+        tool.add_face(up, op_id, None);
+        tool.add_face(down, op_id, None);
+    }
+    let mut walls: Vec<(usize, usize)> = dir_edges.iter().copied().filter(|&(u, v)| !dir_edges.contains(&(v, u))).collect();
+    walls.sort_unstable();
+    for (u, v) in walls {
+        tool.add_face(smallvec![top[&v], top[&u], bot[&u], bot[&v]], op_id, None);
+    }
+    let tool_vol = tool.signed_volume();
+    if !tool_vol.is_finite() || tool_vol.abs() < 1e-300 {
+        return Err(format!("extrude: distance {dist} sweeps no volume (selected faces are parallel to the extrusion direction)"));
+    }
+    if tool_vol < 0.0 {
+        tool.flip_winding();
+    }
+    let mut out = crate::boolean::boolean_op(mesh, &tool, crate::boolean::BoolOp::Difference, Some("extrude"), op_id)
+        .map_err(|e| format!("extrude: inward distance {dist} could not be cut as a pocket ({e})"))?;
+    if out.faces.is_empty() {
+        return Err(format!("extrude: inward distance {dist} pushes the selected faces through the whole part (nothing would remain)"));
+    }
+    let dir = offset.normalized();
+    for fi in 0..out.faces.len() {
+        if out.faces[fi].has_tag("bool:extrude") {
+            let tag = if out.face_normal(fi).dot(dir) < -0.5 { "cap" } else { "wall" };
+            out.faces[fi].add_tag(tag);
+        }
+    }
     Ok(out)
 }
 
