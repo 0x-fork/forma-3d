@@ -212,7 +212,12 @@ impl MeshInvariants {
     /// floor such as `1e-12` cubic units would refuse it, and so do a long thin bar and copies far apart,
     /// which a floor on the bounding box would refuse.
     pub fn has_negligible_volume(&self) -> bool {
-        !(self.signed_volume.is_finite() && self.surface_area > 0.0 && self.compactness() > MIN_COMPACTNESS)
+        let c = self.compactness();
+        !(self.signed_volume.is_finite()
+            && self.surface_area.is_finite()
+            && self.surface_area > 0.0
+            && c.is_finite()
+            && c > MIN_COMPACTNESS)
     }
 
     pub fn is_valid_solid(&self) -> bool {

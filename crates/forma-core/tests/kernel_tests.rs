@@ -1092,3 +1092,29 @@ fn test_snapshot_restores_last_modified_and_mesh_materials() {
     let step = String::from_utf8(forma_core::export::write_step_bytes(&poly).unwrap()).unwrap();
     assert!(!step.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))"), "zero DIRECTION in STEP");
 }
+
+#[test]
+fn test_audit_hardening_unit_scale_tiny_hole_and_close_shell_holes() {
+    // 1. Unit-scale box (scale=5.0 inside 0.25..8.0) with a 0.0005 radius cutter must normalize to feature scale
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("plate", 5.0, 5.0, 5.0, Vec3::ZERO).unwrap();
+    s.add_cyl("pinhole", 0.0005, 10.0, 16, Vec3::ZERO, 'z').unwrap();
+    let inv = s.boolean_parts("plate", "pinhole", BoolOp::Difference, false).unwrap();
+    assert!(inv.is_valid_solid() && inv.genus == 1, "unit-scale box with tiny hole failed: {inv:?}");
+
+    // 2. Shelling a prism with two closely spaced holes whose expanded walls overlap must error cleanly
+    let mut s2 = Scene::new();
+    s2.strict_manifold = true;
+    s2.add_box("blk", 4.0, 4.0, 1.0, Vec3::ZERO).unwrap();
+    s2.add_cyl("h1", 0.4, 2.0, 24, Vec3::new(-0.5, 0.0, 0.0), 'z').unwrap();
+    s2.boolean_parts("blk", "h1", BoolOp::Difference, false).unwrap();
+    s2.add_cyl("h2", 0.4, 2.0, 24, Vec3::new(0.5, 0.0, 0.0), 'z').unwrap();
+    s2.boolean_parts("blk", "h2", BoolOp::Difference, false).unwrap();
+    // Gap between holes is 0.2 -> wall thickness 0.15 per hole (0.30 total) collides
+    let err = s2.shell("blk", 0.15, true).unwrap_err();
+    assert!(
+        format!("{err}").contains("between adjacent holes"),
+        "expected adjacent-hole clearance error, got {err}"
+    );
+}

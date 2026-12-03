@@ -639,6 +639,7 @@ fn try_bevel_vertical_prism(
     let n = poly.len();
     let mut rounded: Vec<(f64, f64)> = Vec::with_capacity(n * (segments + 1));
     let cos_sharp_thresh = 20.0_f64.to_radians().cos();
+    let mut beveled_any = false;
 
     for i in 0..n {
         let prev = poly[(i + n - 1) % n];
@@ -659,6 +660,7 @@ fn try_bevel_vertical_prism(
             rounded.push(curr);
             continue;
         }
+        beveled_any = true;
 
         let d = radius.min(l1 * 0.45).min(l2 * 0.45);
         let p_start = (curr.0 + u1.0 * d, curr.1 + u1.1 * d);
@@ -699,6 +701,9 @@ fn try_bevel_vertical_prism(
                 rounded.push((center.0 + arc_r * a.cos(), center.1 + arc_r * a.sin()));
             }
         }
+    }
+    if !beveled_any {
+        return None;
     }
     let rounded = simplify_collinear_2d(&rounded, 1e-8);
     if rounded.len() < 3 || poly_has_self_intersection_2d(&rounded) {
@@ -1493,6 +1498,18 @@ pub fn shell_solid(
             if !loops_disjoint_and_contained(&inner_outer, &ih) {
                 return Err("shell thickness exceeds wall clearance around hole".into());
             }
+            for prev in &inner_holes {
+                let overlap = prev.iter().any(|&p| point_in_poly_2d(p, &ih))
+                    || ih.iter().any(|&p| point_in_poly_2d(p, prev))
+                    || (0..prev.len()).any(|i| {
+                        let a = prev[i];
+                        let b = prev[(i + 1) % prev.len()];
+                        (0..ih.len()).any(|j| segs_properly_intersect(a, b, ih[j], ih[(j + 1) % ih.len()]))
+                    });
+                if overlap {
+                    return Err("shell thickness exceeds clearance between adjacent holes".into());
+                }
+            }
             inner_holes.push(ih);
         }
         let z_floor = z0 + thickness;
@@ -1538,6 +1555,17 @@ pub fn array_linear(
     union_all: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    array_linear_bounded(mesh, count, step, union_all, 0, op_id)
+}
+
+pub(crate) fn array_linear_bounded(
+    mesh: &PolyMesh,
+    count: usize,
+    step: Vec3,
+    union_all: bool,
+    max_faces: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if count == 0 {
         return Err("array count must be >= 1".into());
     }
@@ -1562,8 +1590,20 @@ pub fn array_linear(
                 ));
             }
             acc = boolean_op(&acc, &inst, BoolOp::Union, None, op_id)?;
+            if max_faces > 0 && acc.faces.len() > max_faces {
+                return Err(format!(
+                    "array union exceeded face limit ({} > {max_faces}); reduce count or simplify input",
+                    acc.faces.len()
+                ));
+            }
         } else {
             acc.append_mesh(&inst);
+            if max_faces > 0 && acc.faces.len() > max_faces {
+                return Err(format!(
+                    "array exceeded face limit ({} > {max_faces}); reduce count or simplify input",
+                    acc.faces.len()
+                ));
+            }
         }
         inst_bbs.push(ibb);
     }
@@ -1580,6 +1620,18 @@ pub fn array_radial_ex(
     radius: f64,
     axis: char,
     union_all: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    array_radial_ex_bounded(mesh, count, radius, axis, union_all, 0, op_id)
+}
+
+pub(crate) fn array_radial_ex_bounded(
+    mesh: &PolyMesh,
+    count: usize,
+    radius: f64,
+    axis: char,
+    union_all: bool,
+    max_faces: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     if count == 0 {
@@ -1627,8 +1679,20 @@ pub fn array_radial_ex(
                 ));
             }
             acc = boolean_op(&acc, &inst, BoolOp::Union, None, op_id)?;
+            if max_faces > 0 && acc.faces.len() > max_faces {
+                return Err(format!(
+                    "radial array union exceeded face limit ({} > {max_faces}); reduce count or simplify input",
+                    acc.faces.len()
+                ));
+            }
         } else {
             acc.append_mesh(&inst);
+            if max_faces > 0 && acc.faces.len() > max_faces {
+                return Err(format!(
+                    "radial array exceeded face limit ({} > {max_faces}); reduce count or simplify input",
+                    acc.faces.len()
+                ));
+            }
         }
         inst_bbs.push(ibb);
     }

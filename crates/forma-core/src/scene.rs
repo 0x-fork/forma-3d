@@ -572,14 +572,16 @@ impl Scene {
     pub fn array_linear(&mut self, target: &str, count: usize, step: Vec3, union_all: bool) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::array_linear(&m, count, step, union_all, op).map_err(SceneError::OpFailed)?;
+        let res = ops::array_linear_bounded(&m, count, step, union_all, self.max_faces_per_part, op)
+            .map_err(SceneError::OpFailed)?;
         self.set_part(target, res)
     }
 
     pub fn array_radial(&mut self, target: &str, count: usize, union_all: bool) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::array_radial(&m, count, union_all, op).map_err(SceneError::OpFailed)?;
+        let res = ops::array_radial_ex_bounded(&m, count, 0.0, 'z', union_all, self.max_faces_per_part, op)
+            .map_err(SceneError::OpFailed)?;
         self.set_part(target, res)
     }
 

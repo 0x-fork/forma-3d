@@ -304,7 +304,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
-        "checkpoint" | "rollback" | "del" | "remove" => 1,
+        "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
         "undo" => 0,
         "box" => 3,
         "cyl" | "cylinder" | "prism" => 4,
@@ -339,8 +339,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "mat" | "material" => 4,
         "mirror" => 2,
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
-        "decimate" | "lod" | "textures" | "tex" | "paint" | "remesh" => 1,
-        "lit" | "flat" => 0,
+        "decimate" | "lod" | "remesh" => 1,
+        "flat" => 0,
         "smooth" | "unwrap" | "uv" => 2,
         "solidify" | "deform" | "bisect" => 3,
         _ => return None,
@@ -362,15 +362,15 @@ fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&st
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "thread", "helix", "sweep", "text3d", "text", "load", "import", "bezier", "nurbs",
-    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "del", "remove", "sqrt", "sin", "cos", "asin",
-    "acos", "abs", "deg", "rad",
+    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "del", "remove", "sqrt", "sin",
+    "cos", "asin", "acos", "abs", "deg", "rad",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
     "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
-    "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "textures", "tex",
-    "paint", "lit", "smooth", "flat", "solidify", "deform", "unwrap", "uv", "remesh", "bisect",
+    "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
+    "solidify", "deform", "unwrap", "uv", "remesh", "bisect",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.

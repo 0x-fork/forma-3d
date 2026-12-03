@@ -81,8 +81,10 @@ fn issue17_overlap_check_is_near_linear_on_thousands_of_shells() {
     assert_eq!(r2, OverlapCheck::Clear, "jittered grid shells do not overlap");
 
     println!("issue17: 8000 slivers {dt_sliver:.3}s, 6000 loose shells {dt_loose:.3}s");
-    assert!(dt_sliver < 1.0, "8000 slivers took {dt_sliver:.2}s (was ~35 s)");
-    assert!(dt_loose < 1.0, "6000 loose shells took {dt_loose:.2}s");
+    let sliver_limit = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
+    let loose_limit = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
+    assert!(dt_sliver < sliver_limit, "8000 slivers took {dt_sliver:.2}s (was ~35 s)");
+    assert!(dt_loose < loose_limit, "6000 loose shells took {dt_loose:.2}s");
 }
 
 #[test]
@@ -95,7 +97,8 @@ fn issue17_strict_eval_path_on_slivers_is_fast_and_ok() {
     let dt = t0.elapsed().as_secs_f64();
     assert_eq!(inv.components, 4000);
     assert!(obs.warnings.iter().all(|w| !w.contains("overlap")), "{:?}", obs.warnings);
-    assert!(dt < 2.0, "strict set_part + observe on 4000 slivers took {dt:.2}s (was ~7 s)");
+    let eval_limit = if cfg!(debug_assertions) { 15.0 } else { 2.0 };
+    assert!(dt < eval_limit, "strict set_part + observe on 4000 slivers took {dt:.2}s (was ~7 s)");
 }
 
 #[test]

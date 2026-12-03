@@ -1336,13 +1336,119 @@ fn collect_bad_verts(mesh: &PolyMesh) -> Vec<usize> {
     bad
 }
 
-/// X-sorted sweep T-junction resolver: splits triangle edges passing through boundary vertices.
+struct PtBvhNode {
+    aabb: Aabb,
+    left: u32,
+    right: u32,
+    count: u32,
+}
+
+/// Compact 3D point-BVH over boundary vertex indices for O(log B + k) T-junction queries.
+struct PointBvh {
+    nodes: Vec<PtBvhNode>,
+    verts: Vec<usize>,
+}
+
+impl PointBvh {
+    fn build(positions: &[Vec3], indices: &[usize]) -> Self {
+        let mut verts = indices.to_vec();
+        let mut nodes = Vec::with_capacity(verts.len() / 4 + 1);
+        if !verts.is_empty() {
+            let len = verts.len();
+            Self::build_node(positions, &mut verts, 0, len, &mut nodes);
+        }
+        Self { nodes, verts }
+    }
+
+    fn build_node(
+        positions: &[Vec3],
+        verts: &mut [usize],
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<PtBvhNode>,
+    ) -> u32 {
+        let mut aabb = Aabb::empty();
+        for &vi in &verts[start..end] {
+            aabb.include(positions[vi]);
+        }
+        let node_idx = nodes.len() as u32;
+        let count = end - start;
+        if count <= 8 {
+            nodes.push(PtBvhNode {
+                aabb,
+                left: start as u32,
+                right: 0,
+                count: count as u32,
+            });
+            return node_idx;
+        }
+        let ext = aabb.size();
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        let mid = start + count / 2;
+        verts[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+            let pa = positions[a];
+            let pb = positions[b];
+            let (ca, cb) = match axis {
+                0 => (pa.x, pb.x),
+                1 => (pa.y, pb.y),
+                _ => (pa.z, pb.z),
+            };
+            ca.total_cmp(&cb).then_with(|| a.cmp(&b))
+        });
+        nodes.push(PtBvhNode {
+            aabb,
+            left: 0,
+            right: 0,
+            count: 0,
+        });
+        let left = Self::build_node(positions, verts, start, mid, nodes);
+        let right = Self::build_node(positions, verts, mid, end, nodes);
+        nodes[node_idx as usize].left = left;
+        nodes[node_idx as usize].right = right;
+        node_idx
+    }
+
+    fn query_aabb(&self, q: &Aabb, pad: f64, out: &mut Vec<usize>) {
+        out.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if !node.aabb.overlaps(q, pad) {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                out.extend_from_slice(&self.verts[s..e]);
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+    }
+}
+
+/// 3D point-BVH incremental T-junction resolver: splits triangle edges passing through boundary vertices.
 fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
     let seg_tol_sq = seg_tol * seg_tol;
     let end_tol_sq = (seg_tol * 0.25).max(1e-6).powi(2);
     let pad = seg_tol.max(1e-4);
     let max_faces = (mesh.faces.len() * 4 + 2048).min(250_000);
-    for _pass in 0..8 {
+    let mut prev_bverts: Vec<usize> = Vec::new();
+    let mut face_is_new: Vec<bool> = vec![true; mesh.faces.len()];
+    let mut cand_verts: Vec<usize> = Vec::with_capacity(32);
+
+    for pass in 0..8 {
         if mesh.faces.len() >= max_faces {
             return;
         }
@@ -1350,36 +1456,54 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
         if bverts.is_empty() {
             return;
         }
-        // Sort boundary vertices by X coordinate for binary-search windowing!
-        let mut bx: Vec<(f64, usize)> = bverts.iter().map(|&vi| (mesh.verts[vi].x, vi)).collect();
-        bx.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let bvh_all = PointBvh::build(&mesh.verts, &bverts);
+        let bvh_new = if pass > 0 {
+            let new_bv: Vec<usize> = bverts
+                .iter()
+                .copied()
+                .filter(|vi| prev_bverts.binary_search(vi).is_err())
+                .collect();
+            if new_bv.is_empty() {
+                None
+            } else {
+                Some(PointBvh::build(&mesh.verts, &new_bv))
+            }
+        } else {
+            None
+        };
 
         let mut new_faces: Vec<Face> = Vec::with_capacity(mesh.faces.len() + 64);
+        let mut next_is_new: Vec<bool> = Vec::with_capacity(mesh.faces.len() + 64);
         let mut did_split = false;
 
-        for f in mesh.faces.drain(..) {
+        for (fi_old, f) in mesh.faces.drain(..).enumerate() {
+            let is_new = face_is_new.get(fi_old).copied().unwrap_or(true);
             if f.verts.len() != 3 || new_faces.len() >= max_faces {
                 new_faces.push(f);
+                next_is_new.push(false);
                 continue;
             }
+            let bvh = if is_new {
+                &bvh_all
+            } else if let Some(ref bn) = bvh_new {
+                bn
+            } else {
+                new_faces.push(f);
+                next_is_new.push(false);
+                continue;
+            };
             let tri = [f.verts[0], f.verts[1], f.verts[2]];
             let p0 = mesh.verts[tri[0]];
             let p1 = mesh.verts[tri[1]];
             let p2 = mesh.verts[tri[2]];
-            let min_x = p0.x.min(p1.x).min(p2.x) - pad;
-            let max_x = p0.x.max(p1.x).max(p2.x) + pad;
-            let min_y = p0.y.min(p1.y).min(p2.y) - pad;
-            let max_y = p0.y.max(p1.y).max(p2.y) + pad;
-            let min_z = p0.z.min(p1.z).min(p2.z) - pad;
-            let max_z = p0.z.max(p1.z).max(p2.z) + pad;
-
-            let lo = bx.partition_point(|&(x, _)| x < min_x);
-            let mut hi = lo;
-            while hi < bx.len() && bx[hi].0 <= max_x {
-                hi += 1;
-            }
-            if lo == hi {
+            let tri_bb = Aabb {
+                min: p0.min(p1).min(p2),
+                max: p0.max(p1).max(p2),
+            };
+            bvh.query_aabb(&tri_bb, pad, &mut cand_verts);
+            if cand_verts.is_empty() {
                 new_faces.push(f);
+                next_is_new.push(false);
                 continue;
             }
 
@@ -1387,6 +1511,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
             let orig_area2_sq = n_orig.len_sq();
             if orig_area2_sq < 1e-24 {
                 new_faces.push(f);
+                next_is_new.push(false);
                 continue;
             }
             let min_dot = 1e-10 * orig_area2_sq;
@@ -1401,16 +1526,18 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 if ab_len_sq < end_tol_sq * 4.0 {
                     continue;
                 }
+                let e_min = a.min(b) - Vec3::splat(pad);
+                let e_max = a.max(b) + Vec3::splat(pad);
                 // Endpoint exclusion as a fraction of the edge, capped to an absolute length so a
                 // very long edge (large part, small cutter) still accepts seam vertices near its ends.
                 let t_eps = (1e-5_f64).min(1e-5 / ab_len_sq.sqrt());
                 let mut hits: SmallVec<[(f64, usize); 4]> = SmallVec::new();
-                for &(_, bv) in &bx[lo..hi] {
+                for &bv in &cand_verts {
                     if bv == tri[0] || bv == tri[1] || bv == tri[2] {
                         continue;
                     }
                     let q = mesh.verts[bv];
-                    if q.y < min_y || q.y > max_y || q.z < min_z || q.z > max_z {
+                    if q.x < e_min.x || q.x > e_max.x || q.y < e_min.y || q.y > e_max.y || q.z < e_min.z || q.z > e_max.z {
                         continue;
                     }
                     // Reject vertices already within snap distance of edge endpoints (prevents sliver cascades!)
@@ -1426,7 +1553,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                     }
                 }
                 if !hits.is_empty() {
-                    hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    hits.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
                     // Deduplicate hits that are too close together along the edge
                     let mut filtered: SmallVec<[(f64, usize); 4]> = SmallVec::new();
                     for &(t, bv) in &hits {
@@ -1469,16 +1596,21 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                     let mut nf = f.clone();
                     nf.verts = SmallVec::from_slice(&[prev, bv, c]);
                     new_faces.push(nf);
+                    next_is_new.push(true);
                     prev = bv;
                 }
                 let mut last_f = f;
                 last_f.verts = SmallVec::from_slice(&[prev, b, c]);
                 new_faces.push(last_f);
+                next_is_new.push(true);
             } else {
                 new_faces.push(f);
+                next_is_new.push(false);
             }
         }
         mesh.faces = new_faces;
+        face_is_new = next_is_new;
+        prev_bverts = bverts;
         if !did_split {
             break;
         }
@@ -1487,10 +1619,17 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
 
 fn repair_seam_micro_edges(mesh: &mut PolyMesh) {
     for &snap_tol in &[5e-6_f64, 2e-5_f64, 8e-5_f64, 2e-4_f64] {
-        let blist = collect_bad_verts(mesh);
+        let mut blist = collect_bad_verts(mesh);
         if blist.is_empty() {
             return;
         }
+        // Sort by X for O(B log B) spatial sweep instead of O(B^2) pairwise checks
+        blist.sort_unstable_by(|&a, &b| {
+            mesh.verts[a]
+                .x
+                .total_cmp(&mesh.verts[b].x)
+                .then_with(|| a.cmp(&b))
+        });
         let mut remap: Vec<usize> = (0..mesh.verts.len()).collect();
         let tol_sq = snap_tol * snap_tol;
         let mut merged_any = false;
@@ -1500,7 +1639,11 @@ fn repair_seam_micro_edges(mesh: &mut PolyMesh) {
                 continue;
             }
             let pi = mesh.verts[vi];
+            let max_x = pi.x + snap_tol;
             for &vj in &blist[(i + 1)..] {
+                if mesh.verts[vj].x > max_x {
+                    break;
+                }
                 if remap[vj] != vj {
                     continue;
                 }
@@ -1925,10 +2068,6 @@ fn boolean_op_unchecked(
         });
     }
 
-    // Normalize both operands to a unit cube around their combined AABB center whenever
-    // the geometry is far from unit scale or far from the origin, keeping all boolean
-    // tolerances scale-invariant while avoiding unnecessary floating-point churn at unit scale.
-    let needs_norm = scale < 0.25 || scale > 8.0 || center.len() > 1e3;
     // The kernel's weld/coplanarity tolerances are absolute in normalized space, so they must
     // be small against the smallest operand feature, not against the combined extent: a 2 mm
     // cutter in a 10 m part normalized to the part would fall below them and be dropped whole.
@@ -1946,11 +2085,15 @@ fn boolean_op_unchecked(
         }
         f
     };
-    let scale = if scale > BOOL_FEATURE_RATIO * feature {
+    let extreme_ratio = scale > BOOL_FEATURE_RATIO * feature;
+    let scale = if extreme_ratio {
         (feature * BOOL_FEATURE_RATIO).max(scale / BOOL_MAX_NORM_EXTENT)
     } else {
         scale
     };
+    // Normalize both operands around their combined AABB center whenever the geometry is far
+    // from unit scale, far from the origin, or has an extreme part/tool feature ratio.
+    let needs_norm = scale < 0.25 || scale > 8.0 || center.len() > 1e3 || extreme_ratio;
     let (an_buf, bn_buf);
     let (a_ref, b_ref): (&PolyMesh, &PolyMesh) = if needs_norm {
         let inv_scale = 1.0 / scale;

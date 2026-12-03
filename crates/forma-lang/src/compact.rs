@@ -320,7 +320,6 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
         // Trailing tokens on fixed-arity commands used to be dropped silently.
         let fixed_arity: Option<(usize, &str)> = match cmd {
             "bev" => Some((5, "bev ID edge_sel w [segs]")),
-            "fil" => Some((5, "fil ID edge_sel r [segs]")),
             "shl" => Some((4, "shl ID t [open|closed]")),
             "ext" => Some((4, "ext ID face_sel d")),
             "ins" => Some((5, "ins ID face_sel a [d]")),
@@ -334,6 +333,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
             "ckpt" => Some((2, "ckpt ID")),
             "rb" => Some((2, "rb ID")),
             "undo" => Some((1, "undo")),
+            "units" => Some((2, "units m|cm|mm|um|in|ft")),
             _ => None,
         };
         if let Some((max_tokens, usage)) = fixed_arity {
@@ -350,7 +350,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
         if cmd == "mir" && tokens.len() > 2 && !matches!(tokens[2], "x" | "y" | "z") {
             return Err(format!("line {line}: mir: invalid axis '{}' (usage: mir ID x|y|z)", tokens[2]));
         }
-        if matches!(cmd, "bev" | "fil" | "subdiv") {
+        if matches!(cmd, "bev" | "subdiv") {
             let (idx, what) = if cmd == "subdiv" { (2, "n") } else { (4, "segs") };
             if let Some(tok) = tokens.get(idx) {
                 let v = parse_f(tok, line)?;
@@ -519,7 +519,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
             }
             other => {
                 return Err(format!(
-                    "line {line}: unknown command '{other}' (accepted: new, add, sub, int, bev, fil, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo)"
+                    "line {line}: unknown command '{other}' (accepted: new, add, sub, int, bev, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo, units)"
                 ))
             }
         }

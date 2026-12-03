@@ -392,6 +392,7 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     let path = target.split('?').next().unwrap_or(target);
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut header_lines = 0usize;
     loop {
         let mut line = String::new();
         match read_line_limited(&mut reader, &mut line, MAX_HEADER_LINE_BYTES) {
@@ -405,6 +406,11 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        header_lines += 1;
+        if header_lines > 128 {
+            HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" })).write_to(&mut stream);
+            return;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());

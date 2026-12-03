@@ -61,7 +61,7 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "normal" | "offset" | "clear_inner" | "ratio" | "target_faces"
              | "degree" | "deg" | "weights" | "sections" | "profiles"
              | "r_out" | "ro" | "outer" | "r_in" | "ri" | "inner" | "r_minor" | "r_min" | "r_major" | "r_maj"
-             | "pitch" | "p" | "turns" | "file" | "yup" | "text" | "height" | "radius" | "major" | "minor"
+             | "pitch" | "p" | "turns" | "file" | "yup" | "text" | "height" | "radius" | "major" | "minor" | "unit"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*
