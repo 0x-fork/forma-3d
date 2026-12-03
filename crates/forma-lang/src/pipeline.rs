@@ -710,7 +710,9 @@ impl<'a> Parser<'a> {
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
-            | "mat" | "material" | "color" => {
+            | "mat" | "material" | "color"
+            | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
+            | "unwrap" | "uv" | "remesh" | "bisect" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -1265,12 +1267,12 @@ impl<'a> Parser<'a> {
             "deform" => {
                 let mode = kw.get("mode").or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing deform mode (bend|twist|taper|curve|lattice)"))?.as_str(&ctx)?;
-                let axis = kw.get("axis").or_else(|| pos.get(1))
-                    .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
                 match mode.to_lowercase().as_str() {
                     "curve" => {
                         let path = kw.get("path").or_else(|| pos.get(1))
                             .ok_or(format!("{ctx}: deform('curve') missing path=[(x,y,z),...]"))?.as_vec3_list(&ctx)?;
+                        let axis = kw.get("axis").or_else(|| pos.get(2))
+                            .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
                         forma_core::deform::deform_curve(&mesh, &path, axis, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     "lattice" => {
@@ -1283,6 +1285,8 @@ impl<'a> Parser<'a> {
                         forma_core::deform::deform_lattice(&mesh, &corners, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     _ => {
+                        let axis = kw.get("axis").or_else(|| pos.get(1))
+                            .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
                         let angle = kw.get("angle").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
                         let factor = kw.get("factor").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
                         let subdivs = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as usize;

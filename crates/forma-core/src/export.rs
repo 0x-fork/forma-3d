@@ -688,7 +688,19 @@ pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
         if fnrm.len_sq() < 0.5 {
             continue;
         }
-        let ref_dir = (mesh.verts[f.verts[1]] - mesh.verts[f.verts[0]]).normalized();
+        let mut ref_dir = None;
+        for i in 0..n {
+            let edge = mesh.verts[f.verts[(i + 1) % n]] - mesh.verts[f.verts[i]];
+            let ortho = edge - fnrm * edge.dot(fnrm);
+            if ortho.len_sq() > 1e-20 {
+                ref_dir = Some(ortho.normalized());
+                break;
+            }
+        }
+        let ref_dir = ref_dir.unwrap_or_else(|| {
+            let fallback = if fnrm.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+            fnrm.cross(fallback).normalized()
+        });
         let mut oe_ids = Vec::with_capacity(n);
         for i in 0..n {
             let u = f.verts[i];

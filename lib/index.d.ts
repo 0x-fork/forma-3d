@@ -38,12 +38,14 @@ export class FormaSession {
     format: "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png",
     opts?: { part?: string; size?: number }
   ): Uint8Array;
+  exportSceneBytes(): Uint8Array;
   invariants(part?: string): FormaInvariants;
   free(): void;
 }
 
 export interface FormaEngine {
   spec(opts?: SpecOptions): string;
+  specTopic(topic: string): string;
   createSession(): FormaSession;
 }
 
@@ -57,3 +59,4 @@ export function exportMesh(
 export function renderPng(code: string, size?: number, opts?: EvalOptions): Promise<Uint8Array>;
 export function drawSvg(code: string, opts?: EvalOptions): Promise<string>;
 export function getSpec(opts?: SpecOptions): Promise<string>;
+export function getSpecTopic(topic: string): Promise<string>;

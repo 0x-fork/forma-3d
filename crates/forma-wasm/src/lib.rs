@@ -3,7 +3,7 @@
 //!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/forma-wasm/Cargo.toml
 
 use forma_core::{MeshInvariants, Scene};
-use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -99,6 +99,22 @@ pub extern "C" fn forma_spec(dialect: u32, gbnf: u32) -> u32 {
         SPEC_PIPE
     };
     STATE.with(|st| st.borrow_mut().set_ok_str(text))
+}
+
+/// Return progressive on-demand domain spec for `topic` (`deform|curves|uv|remesh|scene`).
+#[no_mangle]
+pub extern "C" fn forma_spec_topic(topic_ptr: *const u8, topic_len: usize) -> u32 {
+    let topic = match unsafe { read_utf8(topic_ptr, topic_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        match spec_topic(&topic) {
+            Ok(text) => s.set_ok_str(text),
+            Err(e) => s.set_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -259,6 +275,21 @@ pub extern "C" fn forma_session_export(
         match bytes_res {
             Ok(bytes) => s.set_ok_bytes(bytes),
             Err(e) => s.set_err(e),
+        }
+    })
+}
+
+/// Export all named scene parts as a multi-node binary glTF 2.0 (`.glb`) scene graph.
+#[no_mangle]
+pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        match scene.export_scene_glb_bytes(true) {
+            Ok(bytes) => s.set_ok_bytes(bytes),
+            Err(e) => s.set_err(e.to_string()),
         }
     })
 }

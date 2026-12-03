@@ -169,4 +169,20 @@ mod tests {
         );
         assert!(obs.text.contains("WARN:"));
     }
+
+    #[test]
+    fn test_deform_curve_positional_axis() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let obs = eval_script(
+            &mut s,
+            Dialect::Pipe,
+            "p = box(2, 0.4, 0.4) | deform(\"curve\", [(0,0,0), (1,0.3,0), (2,0,0)], \"x\")",
+        )
+        .unwrap();
+        assert!(obs.ok, "{}", obs.text);
+        let p = s.get_part("p").unwrap();
+        let bb = p.aabb();
+        assert!(bb.max.y > 0.35, "expected X-axis curve warp to displace in Y, got bbox={bb:?}");
+    }
 }

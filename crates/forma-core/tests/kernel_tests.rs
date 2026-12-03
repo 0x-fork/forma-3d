@@ -340,7 +340,10 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
     let png_bytes = std::fs::read(&png_path).unwrap();
     assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "invalid PNG header");
     println!("HEADLESS 512x512 QUAD-VIEW PNG RENDERED IN {render_ms:.2}ms ({} bytes)", png_bytes.len());
+    #[cfg(not(debug_assertions))]
     assert!(render_ms < 50.0, "software renderer too slow: {render_ms:.2}ms");
+    #[cfg(debug_assertions)]
+    assert!(render_ms < 250.0, "software renderer too slow in debug mode: {render_ms:.2}ms");
     assert!(png_bytes.len() < 150_000, "expected compressed PNG <150 KB, got {} bytes", png_bytes.len());
 }
 
@@ -857,4 +860,68 @@ fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
         let cinv = MeshInvariants::compute(&cut);
         assert!(cinv.is_valid_solid() && cinv.genus == 0, "Issue #11 loft cut SUB={sub}: {cinv:?}");
     }
+}
+
+#[test]
+fn test_snapshot_restores_last_modified_and_mesh_materials() {
+    // 1. checkpoint/rollback/undo must restore last_modified so merged_mesh(None) exports the active part
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("base", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
+    s.add_cyl("pin", 0.3, 1.5, 16, Vec3::ZERO, 'z').unwrap();
+    assert_eq!(s.last_part_name(), Some("pin"));
+    s.checkpoint("v1");
+
+    s.add_sphere("temp", 0.5, 16, 12, Vec3::new(3.0, 0.0, 0.0)).unwrap();
+    assert_eq!(s.last_part_name(), Some("temp"));
+
+    s.rollback("v1").unwrap();
+    assert_eq!(s.last_part_name(), Some("pin"));
+    let exported = s.merged_mesh(None).unwrap();
+    let pin = s.get_part("pin").unwrap();
+    assert_eq!(exported.faces.len(), pin.faces.len());
+
+    s.undo().unwrap();
+    assert_eq!(s.last_part_name(), Some("temp"));
+
+    // 2. append_mesh must not bleed slot-0 custom material onto an uncolored appended mesh
+    let mut colored = forma_core::primitives::make_box(1.0, 1.0, 1.0, 1);
+    colored.assign_material(
+        forma_core::Material {
+            name: "red".into(),
+            color: [1.0, 0.0, 0.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+        },
+        None,
+    );
+    let mut plain = forma_core::primitives::make_box(1.0, 1.0, 1.0, 2);
+    plain.translate(Vec3::new(3.0, 0.0, 0.0));
+    let plain_faces = plain.faces.len();
+    colored.append_mesh(&plain);
+    assert_eq!(colored.materials.len(), 2);
+    assert_eq!(colored.materials[1], forma_core::Material::default());
+    for f in &colored.faces[(colored.faces.len() - plain_faces)..] {
+        assert_eq!(f.mat_id, 1);
+    }
+
+    // 3. triangulated() preserves materials, mat_id, smooth_angle_deg, and UVs
+    colored.smooth_angle_deg = Some(35.0);
+    colored.weighted_normals = true;
+    for f in &mut colored.faces {
+        f.uvs = vec![[0.0, 0.0]; f.verts.len()];
+    }
+    let tri = colored.triangulated();
+    assert_eq!(tri.materials, colored.materials);
+    assert_eq!(tri.smooth_angle_deg, Some(35.0));
+    assert!(tri.weighted_normals);
+    assert!(tri.faces.iter().all(|f| f.uvs.len() == 3));
+    assert!(tri.faces.iter().any(|f| f.mat_id == 1));
+
+    // 4. STEP exporter emits non-zero orthogonal ref_dir even if first face edge is zero-length
+    let mut poly = forma_core::primitives::make_box(1.0, 1.0, 1.0, 3);
+    let v0 = poly.faces[0].verts[0];
+    poly.faces[0].verts.insert(1, v0); // repeated vertex on edge 0..1
+    let step = String::from_utf8(forma_core::export::write_step_bytes(&poly).unwrap()).unwrap();
+    assert!(!step.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))"), "zero DIRECTION in STEP");
 }

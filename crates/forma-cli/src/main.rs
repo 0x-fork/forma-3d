@@ -16,10 +16,10 @@ fn print_help() {
         "forma 0.4.2 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
+           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
            forma render [--size 512] --out preview.png [file|-]\n\
            forma draw --out blueprint.svg [file|-]\n\
-           forma spec [--dialect pipe|compact] [--gbnf]\n\
+           forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
            forma --help\n\
          \n\
          Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
@@ -188,7 +188,10 @@ fn main() {
                     eprintln!("ERR: --size requires pixel integer");
                     process::exit(2);
                 }
-                render_size = args[i + 1].parse().unwrap_or(512);
+                render_size = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --size '{}': expected positive integer", args[i + 1]);
+                    process::exit(2);
+                });
                 i += 2;
             }
             "--strict" => {

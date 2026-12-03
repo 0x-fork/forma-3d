@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadForma, evalPipe, exportMesh, renderPng, drawSvg, getSpec } from "../lib/index.mjs";
+import { loadForma, evalPipe, exportMesh, renderPng, drawSvg, getSpec, getSpecTopic } from "../lib/index.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -16,6 +16,8 @@ try {
   assert.ok(specPipe.includes("Forma-Pipe"), "specPipe contains Forma-Pipe");
   const gbnf = await getSpec({ gbnf: true });
   assert.ok(/root\s+::=/.test(gbnf), "gbnf contains root rule");
+  const deformTopic = await getSpecTopic("deform");
+  assert.ok(deformTopic.includes("solidify"), "specTopic(deform) includes solidify");
 
   const flangeCode = `
 flange = box(4, 2, 0.4)
@@ -81,14 +83,17 @@ section(flange, 0.0)
 
   // 4. MCP stdio server bin/forma-mcp.mjs
   const mcpGlb = join(tmp, "mcp.glb");
+  const mcpSceneGlb = join(tmp, "mcp-scene.glb");
   const mcpPng = join(tmp, "mcp.png");
   const requests = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
     { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "p = box(2,2,1) | bevel(vertical, 0.2)", strict: true } } },
-    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "base" } } },
-    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { path: mcpGlb } } },
-    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: mcpPng, size: 256 } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "inspect", arguments: { topic: "deform" } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "base" } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: mcpGlb } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "export", arguments: { path: mcpSceneGlb, scene: true } } },
+    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "export", arguments: { path: mcpPng, size: 256 } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")], {
@@ -107,12 +112,14 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 6);
+  assert.equal(mcpResponses.length, 8);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   assert.equal(mcpResponses[2].result.isError, false);
   assert.ok(mcpResponses[2].result.content[0].text.includes("WT=ok"));
-  assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpPng).size > 1000);
-  console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + .glb/.png export)");
+  assert.equal(mcpResponses[3].result.isError, false);
+  assert.ok(mcpResponses[3].result.content[0].text.includes("solidify"));
+  assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpSceneGlb).size > 200 && statSync(mcpPng).size > 1000);
+  console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + inspect(topic) + scene/glb/png export)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

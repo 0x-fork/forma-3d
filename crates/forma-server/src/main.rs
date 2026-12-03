@@ -23,6 +23,33 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = "0.4.2";
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB request cap
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024; // 16 KB per HTTP request/header line
+
+fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut String, max_bytes: usize) -> Result<usize, &'static str> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return Err("read error"),
+        };
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        let nl_pos = avail.iter().position(|&b| b == b'\n');
+        let take = nl_pos.map_or(avail.len(), |p| p + 1);
+        if total + take > max_bytes {
+            return Err("line too long");
+        }
+        let s = std::str::from_utf8(&avail[..take]).map_err(|_| "invalid utf-8 in header")?;
+        buf.push_str(s);
+        reader.consume(take);
+        total += take;
+        if nl_pos.is_some() {
+            return Ok(total);
+        }
+    }
+}
 
 struct Config {
     bind: String,
@@ -334,8 +361,13 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     });
 
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-        return;
+    match read_line_limited(&mut reader, &mut req_line, MAX_HEADER_LINE_BYTES) {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(reason) => {
+            HttpResponse::json(400, "Bad Request", json!({ "error": reason })).write_to(&mut stream);
+            return;
+        }
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -344,12 +376,18 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     }
     let method = parts[0];
     let target = parts[1];
+    let path = target.split('?').next().unwrap_or(target);
 
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        match read_line_limited(&mut reader, &mut line, MAX_HEADER_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "header line exceeds limit" })).write_to(&mut stream);
+                return;
+            }
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -362,6 +400,14 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" })).write_to(&mut stream);
             return;
         }
+    }
+
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
+    {
+        HttpResponse::json(501, "Not Implemented", json!({ "error": "chunked transfer-encoding not supported; send Content-Length" })).write_to(&mut stream);
+        return;
     }
 
     let content_len: usize = headers
@@ -378,16 +424,16 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
         return;
     }
 
-    let resp = catch_unwind(AssertUnwindSafe(|| match (method, target) {
+    let resp = catch_unwind(AssertUnwindSafe(|| match (method, path) {
         ("GET", "/health") => HttpResponse::json(200, "OK", json!({
             "status": "ok",
             "version": VERSION,
             "workers": workers,
         })),
-        ("GET", t) if t.starts_with("/spec") => {
-            if t.contains("gbnf=1") {
+        ("GET", "/spec") => {
+            if target.contains("gbnf=1") {
                 HttpResponse::text(200, "OK", SPEC_PIPE_GBNF.to_string())
-            } else if t.contains("dialect=compact") {
+            } else if target.contains("dialect=compact") {
                 HttpResponse::text(200, "OK", SPEC_COMPACT.to_string())
             } else {
                 HttpResponse::text(200, "OK", SPEC_PIPE.to_string())
