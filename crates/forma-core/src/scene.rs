@@ -266,7 +266,12 @@ impl Scene {
             if inv.has_negligible_volume() {
                 return Err(SceneError::InvariantViolation {
                     part: name,
-                    reason: format!("zero or negligible volume solid (vol={:.3e})", inv.signed_volume),
+                    reason: format!(
+                        "zero or negligible volume solid (vol={:.3e}, vol/area^1.5={:.1e}, minimum {:.0e})",
+                        inv.signed_volume,
+                        inv.compactness(),
+                        crate::invariants::MIN_COMPACTNESS
+                    ),
                 });
             }
             if inv.components > 1 && crate::boolean::has_overlapping_components(&mesh) {
