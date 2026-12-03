@@ -1024,15 +1024,53 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
         }
     };
 
+    let timeout_secs: u64 = std::env::var("BLENDER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60)
+        .clamp(5, 600);
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+
     let mut last_not_found = false;
     let mut result = None;
     for bin in &candidates {
         match Command::new(bin)
             .args(["--background", "--factory-startup", "--python-expr", &py])
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
         {
-            Ok(output) => {
-                result = Some((bin.as_str(), output));
+            Ok(mut child) => {
+                let start = std::time::Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            let output = child.wait_with_output().map_err(|e| {
+                                let _ = std::fs::remove_file(&tmp_glb);
+                                format!("failed to read Blender bridge output ({bin}): {e}")
+                            })?;
+                            result = Some((bin.as_str(), output));
+                            break;
+                        }
+                        Ok(None) => {
+                            if start.elapsed() >= timeout {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                let _ = std::fs::remove_file(&tmp_glb);
+                                return Err(format!(
+                                    "Blender .blend export timed out after {timeout_secs}s ({bin})"
+                                ));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = std::fs::remove_file(&tmp_glb);
+                            return Err(format!("failed waiting on Blender bridge ({bin}): {e}"));
+                        }
+                    }
+                }
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

@@ -32,16 +32,25 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
       ? ["blender", "/Applications/Blender.app/Contents/MacOS/Blender"]
       : ["blender"];
 
+  const timeoutMs = Math.min(
+    600_000,
+    Math.max(5_000, Number(process.env.BLENDER_TIMEOUT_SECS || 60) * 1000 || 60_000)
+  );
   try {
     let lastErr = null;
     for (const bin of candidates) {
       try {
-        await execFileAsync(bin, ["--background", "--factory-startup", "--python-expr", py]);
+        await execFileAsync(bin, ["--background", "--factory-startup", "--python-expr", py], {
+          timeout: timeoutMs,
+        });
         return;
       } catch (err) {
         if (err && err.code === "ENOENT") {
           lastErr = err;
           continue;
+        }
+        if (err && err.killed) {
+          throw new Error(`Blender .blend export timed out after ${Math.round(timeoutMs / 1000)}s (${bin})`);
         }
         const detail = (err?.stderr || err?.stdout || err?.message || String(err)).trim();
         throw new Error(`Blender .blend export failed (${bin}): ${detail}`);

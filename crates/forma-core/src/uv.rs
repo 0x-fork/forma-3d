@@ -529,7 +529,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         hull.extend(upper);
     }
     let test_pts: &[[f64; 2]] = if hull.len() >= 3 { &hull } else { &uvs };
-    let mut best_ang = 0.0f64;
+    let mut best_sc = (0.0f64, 1.0f64);
     let mut best_bb_area = f64::INFINITY;
     if hull.len() >= 3 {
         let nh = hull.len();
@@ -538,9 +538,11 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             let b = hull[(i + 1) % nh];
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
-            if dx * dx + dy * dy < 1e-18 { continue; }
-            let ang = -dy.atan2(dx);
-            let (s, c) = ang.sin_cos();
+            let len_sq = dx * dx + dy * dy;
+            if len_sq < 1e-18 { continue; }
+            let inv_l = 1.0 / len_sq.sqrt();
+            let c = dx * inv_l;
+            let s = -dy * inv_l;
             let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
             for &[u, v] in test_pts {
@@ -552,13 +554,11 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             let area = (max_u - min_u) * (max_v - min_v);
             if area < best_bb_area {
                 best_bb_area = area;
-                best_ang = ang;
+                best_sc = (s, c);
             }
         }
-    } else {
-        best_ang = 0.0;
     }
-    let (s, c) = best_ang.sin_cos();
+    let (s, c) = best_sc;
     let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
     for uv in &mut uvs {

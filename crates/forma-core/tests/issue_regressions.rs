@@ -126,13 +126,19 @@ fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
     add_tet(&mut sl, Vec3::new(4.0, 6.0, -1.0), Vec3::new(4.2, 6.0, -1.0), Vec3::new(9.0, 2.0, 1.0), Vec3::new(4.0, 6.2, -1.0));
     assert_eq!(check_overlapping_components(&sl), OverlapCheck::Overlap, "crossing sliver must be reported");
 
+    // Two shells with overlapping coplanar faces (identical Z=0 base plane, overlapping interiors).
+    let mut coplanar = PolyMesh::new();
+    add_tet(&mut coplanar, Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 0.0, 2.0));
+    add_tet(&mut coplanar, Vec3::new(0.2, 0.2, 0.0), Vec3::new(1.5, 0.2, 0.0), Vec3::new(0.2, 1.5, 0.0), Vec3::new(0.2, 0.2, -1.5));
+    assert_eq!(check_overlapping_components(&coplanar), OverlapCheck::Overlap, "coplanar overlapping faces must be reported");
+
     // A valid closed shell (negative-volume inner cavity) stays clear.
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("b", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
     let inv = s.shell("b", 0.2, false).expect("closed shell is a valid two-shell solid");
     assert_eq!(inv.components, 2);
-    let _ = MeshInvariants::compute(s.get_part("b").unwrap());
+    assert_eq!(check_overlapping_components(s.get_part("b").unwrap()), OverlapCheck::Clear);
 }
 
 // ---------------------------------------------------------------------------------------------

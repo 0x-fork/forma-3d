@@ -214,12 +214,22 @@ section(flange, 0.0)
 
   assert.equal(mcpResponses.length, 8);
   assert.equal(mcpResponses[1].result.tools.length, 4);
-  assert.equal(mcpResponses[2].result.isError, false);
+  for (let i = 2; i < mcpResponses.length; i++) {
+    assert.equal(
+      mcpResponses[i].result.isError,
+      false,
+      `MCP tool call ${i} unexpectedly errored: ${JSON.stringify(mcpResponses[i])}`
+    );
+  }
   assert.ok(mcpResponses[2].result.content[0].text.includes("WT=ok"));
-  assert.equal(mcpResponses[3].result.isError, false);
   assert.ok(mcpResponses[3].result.content[0].text.includes("solidify"));
+  const pngContent = mcpResponses[7].result.content;
+  assert.equal(pngContent.length, 2, "PNG export must return text + inline MCP image block");
+  assert.equal(pngContent[1].type, "image");
+  assert.equal(pngContent[1].mimeType, "image/png");
+  assert.ok(Buffer.from(pngContent[1].data, "base64").subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])));
   assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpSceneGlb).size > 200 && statSync(mcpPng).size > 1000);
-  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (4 tools + inspect(topic) + scene/glb/png export)");
+  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (4 tools + inspect(topic) + scene/glb/png inline image)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

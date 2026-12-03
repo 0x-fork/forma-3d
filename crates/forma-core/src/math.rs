@@ -115,6 +115,29 @@ impl Vec3 {
             .rotate_y(ry.to_radians())
             .rotate_z(rz.to_radians())
     }
+
+    /// Precompute the 3x3 rotation matrix equivalent to `rotate_euler_xyz_deg` (`Rz * Ry * Rx`)
+    /// so bulk vertex transforms compute `sin_cos()` 3 times total instead of 3 times per vertex.
+    #[inline]
+    pub fn euler_xyz_deg_matrix(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
+        let (sx, cx) = rx.to_radians().sin_cos();
+        let (sy, cy) = ry.to_radians().sin_cos();
+        let (sz, cz) = rz.to_radians().sin_cos();
+        [
+            [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+            [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+            [-sy, cy * sx, cy * cx],
+        ]
+    }
+
+    #[inline]
+    pub fn mul_mat3(self, m: &[[f64; 3]; 3]) -> Self {
+        Self::new(
+            m[0][0] * self.x + m[0][1] * self.y + m[0][2] * self.z,
+            m[1][0] * self.x + m[1][1] * self.y + m[1][2] * self.z,
+            m[2][0] * self.x + m[2][1] * self.y + m[2][2] * self.z,
+        )
+    }
 }
 
 impl std::ops::AddAssign for Vec3 {

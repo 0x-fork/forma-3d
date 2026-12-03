@@ -511,11 +511,20 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     use std::time::Duration;
     let chains: u64 = std::env::var("FORMA_FUZZ_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let first: u64 = std::env::var("FORMA_FUZZ_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    struct PanicHookGuard(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>>);
+    impl Drop for PanicHookGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                std::panic::set_hook(prev);
+            }
+        }
+    }
+    let _hook_guard = PanicHookGuard(Some(std::panic::take_hook()));
+    std::panic::set_hook(Box::new(|_| {}));
+
     // Chains run on a worker so a hang is reported with its seed instead of stalling the suite.
     let (tx, rx) = mpsc::channel::<(u64, Option<Result<(), String>>)>();
     std::thread::spawn(move || {
-        let quiet = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
         for seed in first..first + chains {
             let _ = tx.send((seed, None));
             let res = std::panic::catch_unwind(|| run_chain(seed)).unwrap_or_else(|p| {
@@ -524,7 +533,6 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
             });
             let _ = tx.send((seed, Some(res)));
         }
-        std::panic::set_hook(quiet);
     });
     let mut failures: Vec<String> = Vec::new();
     let mut finished = 0u64;

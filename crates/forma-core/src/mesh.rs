@@ -546,8 +546,9 @@ impl PolyMesh {
     }
 
     pub fn rotate_deg(&mut self, rx: f64, ry: f64, rz: f64) {
+        let m = Vec3::euler_xyz_deg_matrix(rx, ry, rz);
         for v in &mut self.verts {
-            *v = v.rotate_euler_xyz_deg(rx, ry, rz);
+            *v = v.mul_mat3(&m);
         }
     }
 

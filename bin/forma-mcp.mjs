@@ -109,6 +109,7 @@ async function handleToolCall(engine, session, name, args) {
           return [
             false,
             `OK rendered ${size}x${size} scene quad preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
+            bytes,
           ];
         }
         if (ext === "svg") {
@@ -139,15 +140,20 @@ async function handleToolCall(engine, session, name, args) {
       const part = typeof args.part === "string" ? args.part : "";
       const size = Number.isInteger(args.size) ? args.size : 512;
       const t0 = performance.now();
+      let writtenBytes = null;
       if (ext === "blend") {
         await writeBlendFromGlbBytes(session.exportBytes("glb", { part }), p);
       } else {
-        const bytes = session.exportBytes(ext, { part, size });
-        await writeFile(p, bytes);
+        writtenBytes = session.exportBytes(ext, { part, size });
+        await writeFile(p, writtenBytes);
       }
       const ms = performance.now() - t0;
       if (ext === "png") {
-        return [false, `OK rendered ${size}x${size} quad preview '${p}' [${ms.toFixed(2)}ms]`];
+        return [
+          false,
+          `OK rendered ${size}x${size} quad preview '${p}' [${ms.toFixed(2)}ms]`,
+          writtenBytes,
+        ];
       }
       if (ext === "svg") {
         return [false, `OK drew engineering blueprint '${p}' [${ms.toFixed(2)}ms]`];
@@ -210,16 +216,24 @@ async function runServer() {
     } else if (method === "tools/call") {
       const name = req.params?.name ?? "";
       const args = req.params?.arguments ?? {};
-      const [isError, text] = await handleToolCall(engine, session, name, args);
+      const [isError, text, pngBytes] = await handleToolCall(engine, session, name, args);
       if (engine._trapped) {
         engine = await loadForma(undefined, { fresh: true });
         session = engine.createSession();
+      }
+      const content = [{ type: "text", text }];
+      if (!isError && pngBytes instanceof Uint8Array && pngBytes.length > 0) {
+        content.push({
+          type: "image",
+          data: Buffer.from(pngBytes).toString("base64"),
+          mimeType: "image/png",
+        });
       }
       send({
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text }],
+          content,
           isError,
         },
       });
