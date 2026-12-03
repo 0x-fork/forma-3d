@@ -136,3 +136,21 @@ fn compact_rejects_trailing_tokens_and_bad_enums() {
     s.strict_manifold = true;
     eval_script(&mut s, Dialect::Compact, "new a box 2 2 1\nmov a 1 2 3\nshl a 0.1 closed\nmir a x").unwrap();
 }
+
+#[test]
+fn pipe_count_arguments_must_be_whole_and_non_negative() {
+    for src in [
+        "p = cyl(1,1,segs=-5)",
+        "p = cyl(1,1,segs=12.5)",
+        "p = cyl(1,1,12.5)",
+        "p = box(1,1,1) | subsurf(-1)",
+        "p = box(1,1,1) | subsurf(1.5)",
+        "p = box(1,1,1) | array(2.5,(2,0,0))",
+        "p = box(1,1,1) | radial(-2)",
+        "p = box(1,1,1) | bevel(vertical, 0.1, segs=-3)",
+        "p = box(1,1,1) | bevel(vertical, 0.1, segs=2.5)",
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains("whole numbers"), "{src} -> {e}");
+    }
+}

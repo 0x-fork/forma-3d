@@ -223,6 +223,16 @@ impl Val {
 const MAX_PARSE_DEPTH: usize = 128;
 const MAX_BATCH_POINTS: usize = 512;
 
+/// Count-like arguments (segs, levels, n, degree) must be whole and non-negative: a fraction or a
+/// negative used to be truncated to something else without a word.
+fn whole_count(v: f64, ctx: &str) -> Result<usize, String> {
+    if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 1.0e9 {
+        Ok(v as usize)
+    } else {
+        Err(format!("{ctx}: count arguments (segs, levels, n, degree) must be whole numbers >= 0 (got {v})"))
+    }
+}
+
 fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     if v.is_finite() {
         Ok(v)
@@ -741,7 +751,7 @@ impl<'a> Parser<'a> {
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
-                let segs = get_num_any(1, &["segs", "segments"], Some(24.0))? as usize;
+                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "bezier", "segs", segs, 4, 128);
                 let pts = forma_core::curves::eval_bezier_3d(&ctrl, segs).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
@@ -749,8 +759,8 @@ impl<'a> Parser<'a> {
             "nurbs" | "bspline" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
-                let degree = get_num_any(1, &["degree", "deg"], Some(3.0))? as usize;
-                let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
+                let degree = whole_count(get_num_any(1, &["degree", "deg"], Some(3.0))?, &ctx)?;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "nurbs", "segs", segs, 4, 128);
                 let weights: Option<Vec<f64>> = kw.get("weights").map(|v| match v {
                     Val::List(items) => items.iter().map(|it| it.as_num(&ctx)).collect::<Result<Vec<_>, _>>(),
@@ -827,7 +837,7 @@ impl<'a> Parser<'a> {
                 if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
                     return Err(format!("{ctx}: cyl requires positive radius and height (r={r}, h={h})"));
                 }
-                let segs = get_num_any(2, &["segs", "segments", "sides"], Some(32.0))? as usize;
+                let segs = whole_count(get_num_any(2, &["segs", "segments", "sides"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "cyl", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cylinder(r, h, segs, op_id);
                 let axis = kw
@@ -849,7 +859,7 @@ impl<'a> Parser<'a> {
                 if !h.is_finite() || h <= 1e-9 || !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || r0.max(r1) <= 1e-9 {
                     return Err(format!("{ctx}: cone requires positive height and at least one positive radius (r0={r0}, r1={r1}, h={h})"));
                 }
-                let segs = get_num_any(3, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "cone", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cone(r0, r1, h, segs, op_id);
                 if let Some(ax) = kw.get("axis").and_then(|v| v.as_str(&ctx).ok()) {
@@ -866,7 +876,7 @@ impl<'a> Parser<'a> {
                 if !r.is_finite() || r <= 1e-9 {
                     return Err(format!("{ctx}: sphere requires positive radius (r={r})"));
                 }
-                let segs = get_num_any(1, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "sphere", "segs", segs, 4, 96);
                 forma_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
             }
@@ -876,7 +886,7 @@ impl<'a> Parser<'a> {
                 if !maj.is_finite() || !min.is_finite() || maj <= 1e-9 || min <= 1e-9 {
                     return Err(format!("{ctx}: torus requires positive major and minor radii (R={maj}, r={min})"));
                 }
-                let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "torus", "segs", segs, 6, 96);
                 forma_core::primitives::make_torus(maj, min, segs, (segs / 2).max(12), op_id)
             }
@@ -888,7 +898,7 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing profile list"))?;
                 let prof = prof_val.as_vec2_list(&ctx)?;
-                let segs = get_num_any(1, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "revolve", "segs", segs, 6, 128);
                 forma_core::primitives::make_revolve(&prof, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -903,7 +913,7 @@ impl<'a> Parser<'a> {
                 let start = get_num_any(3, &["start", "start_deg", "a0"], Some(-90.0))?;
                 let end = get_num_any(4, &["end", "end_deg", "a1"], Some(90.0))?;
                 let r = get_num_any(5, &["r", "tube_r", "radius"], Some(0.08))?;
-                let segs = get_num_any(6, &["segs", "segments", "arc_segs"], Some(16.0))? as usize;
+                let segs = whole_count(get_num_any(6, &["segs", "segments", "arc_segs"], Some(16.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "arc_tube", "segs", segs, 4, 128);
                 forma_core::primitives::make_arc_tube(center, rx, rz, start, end, r, segs, 12, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
@@ -916,7 +926,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing points"))?
                     .as_vec3_list(&ctx)?;
                 let r = get_num_any(1, &["r", "radius"], Some(0.08))?;
-                let segs = get_num_any(2, &["segs", "segments"], Some(12.0))? as usize;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(12.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "tube", "segs", segs, 6, 64);
                 let closed = kw.get("closed").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::primitives::make_tube(&pts, r, segs, closed, op_id).map_err(|e| format!("{ctx}: {e}"))?
@@ -950,7 +960,7 @@ impl<'a> Parser<'a> {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
                 let h = get_num_any(2, &["h", "height", "len", "length"], None)?;
-                let segs = get_num_any(3, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "pipe", "segs", segs, 6, 128);
                 let mut m = forma_core::primitives::make_pipe(r_out, r_in, h, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?;
@@ -988,7 +998,7 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(format!("{ctx}: sections must be a list"));
                 }
-                let segs = get_num_any(1, &["segs", "segments"], Some(24.0))? as usize;
+                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "loft", "segs", segs, 8, 128);
                 forma_core::primitives::make_loft(&sections, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -997,7 +1007,7 @@ impl<'a> Parser<'a> {
                 let r_maj = get_num_any(1, &["r_major", "r_maj", "r_out"], Some(r_min * 1.15))?;
                 let pitch = get_num_any(2, &["pitch", "p"], Some(r_min * 0.3))?;
                 let turns = get_num_any(3, &["turns", "n"], Some(4.0))?;
-                let segs = get_num_any(4, &["segs", "segments"], Some(28.0))? as usize;
+                let segs = whole_count(get_num_any(4, &["segs", "segments"], Some(28.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "thread", "segs", segs, 12, 96);
                 forma_core::primitives::make_thread(r_min, r_maj, pitch, turns, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
@@ -1165,7 +1175,7 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing width"))?
                     .as_num(&ctx)?;
-                let segs = kw.get("segs").or_else(|| kw.get("segments")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as usize;
+                let segs = whole_count(kw.get("segs").or_else(|| kw.get("segments")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0), &ctx)?;
                 forma_core::ops::bevel_edges(&mesh, &sel, w, segs, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "shell" => {
@@ -1200,7 +1210,8 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
-                    .unwrap_or(1.0) as usize;
+                    .unwrap_or(1.0);
+                let lv = whole_count(lv, &ctx)?;
                 let crease_deg = if let Some(cv) = kw.get("crease").or_else(|| pos.get(1)) {
                     match cv {
                         Val::Bool(true) => Some(55.0),
@@ -1310,13 +1321,13 @@ impl<'a> Parser<'a> {
                 forma_core::ops::mirror_mesh(&mesh, ax, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_linear" | "array" => {
-                let cnt = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)? as usize;
+                let cnt = whole_count(kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?, &ctx)?;
                 let step = kw.get("step").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing step (dx,dy,dz)"))?.as_vec3(&ctx)?;
                 let u = kw.get("union").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 forma_core::ops::array_linear(&mesh, cnt, step, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_radial" | "radial" => {
-                let cnt = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)? as usize;
+                let cnt = whole_count(kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?, &ctx)?;
                 let (pos_r, pos_u) = match pos.get(1) {
                     Some(Val::Bool(_)) => (None, pos.get(1)),
                     Some(_) => (pos.get(1), pos.get(2)),
@@ -1378,7 +1389,7 @@ impl<'a> Parser<'a> {
                     _ => {
                         let angle = kw.get("angle").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
                         let factor = kw.get("factor").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
-                        let subdivs = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as usize;
+                        let subdivs = whole_count(kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0), &ctx)?;
                         forma_core::deform::deform_simple(&mesh, mode, axis, angle, factor, subdivs, op_id)
                             .map_err(|e| format!("{ctx}: {e}"))
                     }
