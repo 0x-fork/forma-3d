@@ -72,6 +72,42 @@ impl Tri {
             mat_id,
         })
     }
+
+    /// Scale-invariant triangle builder: normalizes edge lengths before cross product so valid
+    /// micro-scale or macro-scale triangles are never dropped by an absolute area threshold.
+    #[inline]
+    fn from_verts_rel(v0: Vec3, v1: Vec3, v2: Vec3, tag_idx: u32, lineage: LineageId, mat_id: u16) -> Option<Self> {
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        let max_c = e1.x.abs().max(e1.y.abs()).max(e1.z.abs())
+            .max(e2.x.abs()).max(e2.y.abs()).max(e2.z.abs());
+        if !max_c.is_finite() || max_c <= 0.0 {
+            return None;
+        }
+        let inv = 1.0 / max_c;
+        let n = (e1 * inv).cross(e2 * inv);
+        let l = n.len();
+        if !l.is_finite() || l < 1e-13 {
+            return None;
+        }
+        let normal = n / l;
+        let w = normal.dot(v0);
+        let aabb = Aabb {
+            min: v0.min(v1).min(v2),
+            max: v0.max(v1).max(v2),
+        };
+        let centroid = (v0 + v1 + v2) * (1.0 / 3.0);
+        Some(Self {
+            v: [v0, v1, v2],
+            normal,
+            w,
+            aabb,
+            centroid,
+            tag_idx,
+            lineage,
+            mat_id,
+        })
+    }
 }
 
 /// Flat array-backed binary AABB-BVH for O(log N) triangle overlap & ray/winding queries.
@@ -139,27 +175,17 @@ impl TriBvh {
         } else {
             2
         };
-        let split_val = match axis {
-            0 => 0.5 * (cmin.x + cmax.x),
-            1 => 0.5 * (cmin.y + cmax.y),
-            _ => 0.5 * (cmin.z + cmax.z),
-        };
-        let mut mid = start;
-        for i in start..end {
-            let c = tris[indices[i] as usize].centroid;
-            let cv = match axis {
-                0 => c.x,
-                1 => c.y,
-                _ => c.z,
+        let mid = start + count / 2;
+        indices[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+            let ca = tris[a as usize].centroid;
+            let cb = tris[b as usize].centroid;
+            let (va, vb) = match axis {
+                0 => (ca.x, cb.x),
+                1 => (ca.y, cb.y),
+                _ => (ca.z, cb.z),
             };
-            if cv < split_val {
-                indices.swap(i, mid);
-                mid += 1;
-            }
-        }
-        if mid == start || mid == end {
-            mid = start + count / 2;
-        }
+            va.total_cmp(&vb).then_with(|| a.cmp(&b))
+        });
         let left = Self::build_rec(tris, indices, nodes, start, mid);
         let right = Self::build_rec(tris, indices, nodes, mid, end);
         nodes[node_idx as usize].left = left;
@@ -2579,34 +2605,71 @@ pub fn check_overlapping_components(mesh: &PolyMesh) -> OverlapCheck {
         return OverlapCheck::Clear;
     }
 
-    // 2. Per-component signed volume and global bounds (fast O(N) pass)
+    // 2. Per-component scale-invariant signed compactness (vol / area^1.5) and global bounds.
+    //    Computing per component in local normalized coordinates prevents micro-scale underflow,
+    //    macro-scale overflow, and distant-origin precision loss.
     let mut comp_vols: Vec<f64> = Vec::with_capacity(nc);
     let mut global_bb = Aabb::empty();
     for c_faces in &comp_faces {
-        let mut vol6 = 0.0;
+        let mut comp_bb = Aabb::empty();
         for &fi in c_faces {
             for &vi in &mesh.faces[fi].verts {
-                global_bb.include(mesh.verts[vi]);
-            }
-            for [a, b, c] in mesh.triangulate_face(fi) {
-                vol6 += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
+                let p = mesh.verts[vi];
+                comp_bb.include(p);
+                global_bb.include(p);
             }
         }
-        comp_vols.push(vol6 / 6.0);
+        if !comp_bb.is_valid() {
+            comp_vols.push(0.0);
+            continue;
+        }
+        let c_ext = comp_bb.size().x.max(comp_bb.size().y).max(comp_bb.size().z);
+        if !c_ext.is_finite() || c_ext <= 0.0 {
+            comp_vols.push(0.0);
+            continue;
+        }
+        let c_orig = comp_bb.min;
+        let c_inv = 1.0 / c_ext;
+        let mut vol6 = 0.0;
+        let mut area2 = 0.0;
+        for &fi in c_faces {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                let va = (mesh.verts[a] - c_orig) * c_inv;
+                let vb = (mesh.verts[b] - c_orig) * c_inv;
+                let vc = (mesh.verts[c] - c_orig) * c_inv;
+                vol6 += va.dot(vb.cross(vc));
+                area2 += (vb - va).cross(vc - va).len();
+            }
+        }
+        let area = 0.5 * area2;
+        let compactness = if area > 0.0 && area.is_finite() && vol6.is_finite() {
+            (vol6 / 6.0) / area.powf(1.5)
+        } else {
+            0.0
+        };
+        comp_vols.push(compactness);
     }
     if !global_bb.is_valid() {
         return OverlapCheck::Clear;
     }
-    let mesh_scale = global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z).max(1e-9);
 
     // 3. One BVH over every triangle (tagged with its shell id) instead of a shell-pair loop:
     //    O(T log T + candidate pairs). A first pass runs in world axes; if thin diagonal shells
-    //    make the axis-aligned boxes useless, a second pass runs in the mesh's dominant frame.
-    if let Some(r) = overlap_pass(mesh, &comp_faces, &comp_vols, mesh_scale, None, OVERLAP_WORLD_BUDGET) {
+    //    make the axis-aligned boxes useless, retry in the dominant edge frame, then deterministic
+    //    45-degree / golden-angle orthonormal fallback frames (handling isotropic +/-45 deg fins).
+    if let Some(r) = overlap_pass(mesh, &comp_faces, &comp_vols, &global_bb, None, OVERLAP_WORLD_BUDGET) {
         return r;
     }
     let frame = dominant_edge_frame(mesh);
-    match overlap_pass(mesh, &comp_faces, &comp_vols, mesh_scale, Some(frame), OVERLAP_FRAME_BUDGET) {
+    if let Some(r) = overlap_pass(mesh, &comp_faces, &comp_vols, &global_bb, Some(frame), OVERLAP_WORLD_BUDGET) {
+        return r;
+    }
+    for fb in fallback_overlap_frames() {
+        if let Some(r) = overlap_pass(mesh, &comp_faces, &comp_vols, &global_bb, Some(fb), OVERLAP_WORLD_BUDGET) {
+            return r;
+        }
+    }
+    match overlap_pass(mesh, &comp_faces, &comp_vols, &global_bb, Some(frame), OVERLAP_FRAME_BUDGET) {
         Some(r) => r,
         None => OverlapCheck::Unverified,
     }
@@ -2648,8 +2711,9 @@ fn dominant_edge_frame(mesh: &PolyMesh) -> [Vec3; 3] {
             }
             let d = [best.x, best.y, best.z];
             for (r, row) in c.iter_mut().enumerate() {
+                let dr = d[r] / l;
                 for (s, cell) in row.iter_mut().enumerate() {
-                    *cell += d[r] * d[s] / l;
+                    *cell += dr * d[s];
                 }
             }
         }
@@ -2673,21 +2737,49 @@ fn dominant_edge_frame(mesh: &PolyMesh) -> [Vec3; 3] {
     [v, u, w]
 }
 
+/// Deterministic fallback orthonormal frames for layouts whose edge covariance is isotropic
+/// (e.g. balanced +/-45 deg fins in XY, XZ, or YZ, or skewed 3D diagonals).
+fn fallback_overlap_frames() -> [[Vec3; 3]; 4] {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let phi = 0.5 * (1.0 + 5.0_f64.sqrt());
+    let g0 = Vec3::new(1.0, phi, 1.0 / phi).normalized();
+    let g1 = g0.cross(Vec3::new(-phi, 1.0, 0.0)).normalized();
+    let g2 = g0.cross(g1).normalized();
+    [
+        [Vec3::new(s, s, 0.0), Vec3::new(-s, s, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+        [Vec3::new(s, 0.0, s), Vec3::new(0.0, 1.0, 0.0), Vec3::new(-s, 0.0, s)],
+        [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, s, s), Vec3::new(0.0, -s, s)],
+        [g0, g1, g2],
+    ]
+}
+
 /// One pass of the multi-shell overlap check. `None` means the work budget ran out.
 fn overlap_pass(
     mesh: &PolyMesh,
     comp_faces: &[Vec<usize>],
     comp_vols: &[f64],
-    mesh_scale: f64,
+    global_bb: &Aabb,
     frame: Option<[Vec3; 3]>,
     budget: u64,
 ) -> Option<OverlapCheck> {
     let nc = comp_faces.len();
-    let aabb_eps = 1e-6 * mesh_scale;
+    let extent = global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z);
+    if !extent.is_finite() || extent <= 0.0 {
+        return Some(OverlapCheck::Clear);
+    }
+    let center = (global_bb.min + global_bb.max) * 0.5;
+    let shift = if center.x.abs().max(center.y.abs()).max(center.z.abs()) > 2.0 * extent {
+        center
+    } else {
+        Vec3::ZERO
+    };
+    let inv_scale = 1.0 / extent;
+    let aabb_eps = 1e-6;
     let xf = |p: Vec3| -> Vec3 {
+        let q = (p - shift) * inv_scale;
         match &frame {
-            Some(f) => Vec3::new(p.dot(f[0]), p.dot(f[1]), p.dot(f[2])),
-            None => p,
+            Some(f) => Vec3::new(q.dot(f[0]), q.dot(f[1]), q.dot(f[2])),
+            None => q,
         }
     };
 
@@ -2697,7 +2789,7 @@ fn overlap_pass(
     for (cid, c_faces) in comp_faces.iter().enumerate() {
         for &fi in c_faces {
             for [a, b, c] in mesh.triangulate_face(fi) {
-                if let Some(t) = Tri::from_verts(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]), cid as u32, 0, 0) {
+                if let Some(t) = Tri::from_verts_rel(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]), cid as u32, 0, 0) {
                     if first_tri[cid] == u32::MAX {
                         first_tri[cid] = tris.len() as u32;
                     }
@@ -2720,7 +2812,7 @@ fn overlap_pass(
                 continue;
             }
             let tb = &tris[j];
-            if tb.tag_idx != ta.tag_idx && tris_overlap_3d(ta, tb, mesh_scale) {
+            if tb.tag_idx != ta.tag_idx && tris_overlap_3d(ta, tb, 1.0) {
                 return Some(OverlapCheck::Overlap);
             }
         }
@@ -2848,23 +2940,30 @@ pub const SELF_INTERSECTION_BUDGET: u64 = 40_000_000;
 /// `has_self_intersections` with a work budget (candidate triangle pairs visited). Returns
 /// `Unverified` when the budget runs out before the mesh could be cleared.
 pub fn check_self_intersections(mesh: &PolyMesh, budget: u64) -> OverlapCheck {
-    // World axes first; thin diagonal geometry that defeats axis-aligned boxes gets a second
-    // pass in the mesh's dominant edge frame before the check gives up.
-    let first = self_intersection_pass(mesh, None, budget.min(OVERLAP_WORLD_BUDGET));
+    // World axes first; thin diagonal geometry that defeats axis-aligned boxes gets fast
+    // probes in the dominant edge frame and deterministic fallback frames before spending the
+    // full budget.
+    let probe = budget.min(OVERLAP_WORLD_BUDGET);
+    let first = self_intersection_pass(mesh, None, probe);
     if first != OverlapCheck::Unverified || budget <= OVERLAP_WORLD_BUDGET {
         return first;
     }
-    self_intersection_pass(mesh, Some(dominant_edge_frame(mesh)), budget)
+    let dom = dominant_edge_frame(mesh);
+    let second = self_intersection_pass(mesh, Some(dom), probe);
+    if second != OverlapCheck::Unverified {
+        return second;
+    }
+    for fb in fallback_overlap_frames() {
+        let r = self_intersection_pass(mesh, Some(fb), probe);
+        if r != OverlapCheck::Unverified {
+            return r;
+        }
+    }
+    self_intersection_pass(mesh, Some(dom), budget)
 }
 
 fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> OverlapCheck {
     let mut work: u64 = 0;
-    let xf = |p: Vec3| -> Vec3 {
-        match &frame {
-            Some(f) => Vec3::new(p.dot(f[0]), p.dot(f[1]), p.dot(f[2])),
-            None => p,
-        }
-    };
     if mesh.faces.len() < 2 {
         return OverlapCheck::Clear;
     }
@@ -2872,9 +2971,26 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
     if !bb.is_valid() {
         return OverlapCheck::Clear;
     }
-    let mesh_scale = bb.size().x.max(bb.size().y).max(bb.size().z).max(1e-9);
-    let aabb_eps = 1e-6 * mesh_scale;
-    let weld_sq = (1e-5 * mesh_scale).powi(2);
+    let extent = bb.size().x.max(bb.size().y).max(bb.size().z);
+    if !extent.is_finite() || extent <= 0.0 {
+        return OverlapCheck::Clear;
+    }
+    let center = (bb.min + bb.max) * 0.5;
+    let shift = if center.x.abs().max(center.y.abs()).max(center.z.abs()) > 2.0 * extent {
+        center
+    } else {
+        Vec3::ZERO
+    };
+    let inv_scale = 1.0 / extent;
+    let xf = |p: Vec3| -> Vec3 {
+        let q = (p - shift) * inv_scale;
+        match &frame {
+            Some(f) => Vec3::new(q.dot(f[0]), q.dot(f[1]), q.dot(f[2])),
+            None => q,
+        }
+    };
+    let aabb_eps = 1e-6;
+    let weld_sq = (1e-5_f64).powi(2);
 
     let mut tris: Vec<Tri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut tri_v: Vec<[usize; 3]> = Vec::with_capacity(mesh.faces.len() * 2);
@@ -2883,7 +2999,7 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
             if a == b || b == c || c == a {
                 continue;
             }
-            if let Some(t) = Tri::from_verts(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]), 0, 0, 0) {
+            if let Some(t) = Tri::from_verts_rel(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]), 0, 0, 0) {
                 tris.push(t);
                 tri_v.push([a, b, c]);
             }
@@ -2931,7 +3047,7 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
             if shares_pos {
                 continue;
             }
-            if tris_overlap_3d(ti, tj, mesh_scale) {
+            if tris_overlap_3d(ti, tj, 1.0) {
                 return OverlapCheck::Overlap;
             }
         }
