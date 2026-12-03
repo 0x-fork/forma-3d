@@ -362,3 +362,31 @@ fn issue25_inset_that_cannot_fit_or_is_not_positive_is_an_error() {
     }
     assert!(forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.1, f64::NAN, 2).is_err());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #26: text3d blanked unsupported glyphs; revolve accepted negative radii.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn issue26_text3d_names_unsupported_characters() {
+    use forma_core::primitives::make_text_3d;
+    assert!(make_text_3d("Acao 12-3.4_5:6", 0.5, 0.1, 1).is_ok());
+    let err = make_text_3d("A\u{e7}\u{e3}o \u{f1} \u{20ac}", 0.5, 0.1, 1).unwrap_err();
+    assert!(err.starts_with("text3d: unsupported character"), "{err}");
+    for c in ["\u{e7}", "\u{e3}", "\u{f1}", "\u{20ac}"] {
+        assert!(err.contains(c), "error must list {c}: {err}");
+    }
+    assert!(make_text_3d("A!B", 0.5, 0.1, 1).unwrap_err().contains("'!'"));
+    assert!(make_text_3d("AB", f64::NAN, 0.1, 1).is_err());
+    assert!(make_text_3d("AB", 0.5, f64::INFINITY, 1).is_err());
+}
+
+#[test]
+fn issue26_revolve_rejects_negative_and_non_finite_radii() {
+    use forma_core::primitives::make_revolve;
+    let err = make_revolve(&[(0.0, 0.0), (1.0, 0.0), (-0.5, 1.0), (0.0, 1.0)], 32, 1).unwrap_err();
+    assert!(err.starts_with("revolve:") && err.contains("negative radius") && err.contains("point 2"), "{err}");
+    assert!(make_revolve(&[(0.0, 0.0), (f64::NAN, 0.0), (0.5, 1.0)], 32, 1).is_err());
+    assert!(make_revolve(&[(0.0, 0.0), (1.0, f64::INFINITY), (0.5, 1.0)], 32, 1).is_err());
+    assert!(make_revolve(&[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)], 32, 1).is_ok());
+}

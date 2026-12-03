@@ -201,6 +201,14 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
+    if let Some((i, &(r, z))) = profile.iter().enumerate().find(|(_, p)| !p.0.is_finite() || !p.1.is_finite()) {
+        return Err(format!("revolve: profile point {i} ({r}, {z}) is not finite"));
+    }
+    if let Some((i, &(r, z))) = profile.iter().enumerate().find(|(_, p)| p.0 < 0.0) {
+        return Err(format!(
+            "revolve: profile point {i} ({r}, {z}) has a negative radius; radii must be >= 0 (the profile is (r, z) on one side of the axis)"
+        ));
+    }
     let segs = segs.clamp(6, 128);
     // Clean consecutive duplicates and build explicit list starting/ending at r=0 if needed
     let mut pts: Vec<(f64, f64)> = Vec::new();
@@ -795,7 +803,7 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
     if text.chars().count() > 64 {
         return Err("text3d exceeds maximum of 64 characters".into());
     }
-    if height <= 1e-5 || depth <= 1e-5 {
+    if !height.is_finite() || !depth.is_finite() || height <= 1e-5 || depth <= 1e-5 {
         return Err("text3d height and depth must be positive".into());
     }
     let glyph = |ch: char| -> [u8; 7] {
@@ -845,6 +853,24 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
     };
 
     let chars: Vec<char> = text.chars().collect();
+    // A character outside the built-in 5x7 font would render as a blank cell: refuse it by name
+    // instead of silently dropping part of the text.
+    let mut unsupported: Vec<char> = Vec::new();
+    for &ch in &chars {
+        if ch != ' ' && glyph(ch) == [0; 7] && !unsupported.contains(&ch) {
+            unsupported.push(ch);
+        }
+    }
+    if !unsupported.is_empty() {
+        let list: Vec<String> = unsupported
+            .iter()
+            .map(|c| if c.is_control() { format!("'{}'", c.escape_default()) } else { format!("'{c}'") })
+            .collect();
+        return Err(format!(
+            "text3d: unsupported character(s) {} (the built-in font has A-Z, 0-9, space and - . _ : only)",
+            list.join(" ")
+        ));
+    }
     let cell = height / 7.0;
     let pitch_x = cell * 6.0;
     let total_w = (chars.len() as f64) * pitch_x - cell;
