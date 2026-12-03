@@ -576,7 +576,7 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     };
     let (d2, pa, pb) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
-    let contact_eps = (1e-5 * scale).min(1e-5);
+    let contact_eps = 1e-12 * scale;
     let contact_eps2 = contact_eps * contact_eps;
     let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
     let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
