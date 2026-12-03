@@ -70,7 +70,7 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 
 /// Concise system prompt spec for Candidate A (Forma-Pipe), ~355 o200k tokens.
 /// Keeps core MCP schema strictly <800 tokens; advanced Tier-1 domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up meters, watertight 3D):
+pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up, unit-agnostic numbers, default meters, watertight 3D):
 `name = expr | op | op` (multi-line `|`, math `+ - * / sqrt sin cos pi`, last assigned part exports).
 Primitives (`at=(x,y,z)` or `[(x,y,z),...]`; `z0=Z` sets bottom):
 - `box(sx,sy,sz, at=, z0=)` | `cyl(r,h, segs=32, axis=z, at=, z0=)` (`segs=6`: verts k*60deg)
@@ -82,6 +82,7 @@ Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
 - `bevel(edges, w, segs=1)` (vertical|top_rim|bottom_rim|outer_rim|sharp|all) | `extrude(faces, d)` | `inset(faces, amt, depth=0)`
 - `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(sx,sy,sz)` | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
 - `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
+- `units("mm")` (m|cm|mm|um|in|ft): declare the unit your numbers are in; .3mf/.step carry it, .glb is scaled to metres
 More: `inspect(topic="deform|curves|uv|remesh|scene")`"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
@@ -122,7 +123,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
 }
 
 /// Concise system prompt spec + EBNF for Candidate B (Forma-DSL), ~330 o200k tokens.
-pub const SPEC_COMPACT: &str = r#"Forma-DSL (Z-up meters, watertight 3D line DSL; last modified part exports):
+pub const SPEC_COMPACT: &str = r#"Forma-DSL (Z-up, default meters, watertight 3D line DSL; last modified part exports):
 EBNF:
   stmt := 'new' ID prim | ('add'|'sub'|'int') ID (ID|prim) ['@' x y z (',' x y z)*] | mod | tx
   prim := 'box' sx sy sz [opts] | 'cyl' r h [segs] [ax] [opts] | 'cone' r0 r1 h [segs] [ax] [opts]
@@ -132,7 +133,7 @@ EBNF:
   mod  := 'bev' ID vertical|top_rim|bottom_rim|outer_rim|sharp|all w [segs]
         | 'shl' ID t [open|closed] | 'ext' ID top|bottom|sides d | 'ins' ID top|bottom a [d]
         | 'subdiv' ID n | 'mov'|'rot'|'scl' ID a b c | 'z0' ID z | 'mir' ID x|y|z
-  tx   := 'ckpt' ID | 'rb' ID | 'undo'
+  tx   := 'ckpt' ID | 'rb' ID | 'undo' | 'units' m|cm|mm|um|in|ft
 Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. `rev` auto-closes to r=0. `arc` is XZ ellipse (deg)."#;
 
 #[cfg(test)]
@@ -168,5 +169,42 @@ mod tests {
             obs.warnings
         );
         assert!(obs.text.contains("WARN:"));
+    }
+
+    #[test]
+    fn test_units_statement_sets_scene_unit_and_exports() {
+        for (dialect, script) in [
+            (Dialect::Pipe, "units(\"mm\")\ncase = box(100, 50, 20)"),
+            (Dialect::Pipe, "case = box(100, 50, 20)\nunits(unit=\"MM\")"),
+            (Dialect::Compact, "units mm\nnew case box 100 50 20"),
+        ] {
+            let mut s = Scene::new();
+            s.strict_manifold = true;
+            let obs = eval_script(&mut s, dialect, script).unwrap();
+            assert_eq!(s.unit, forma_core::Unit::Millimeter, "script: {script}");
+            assert!(obs.text.contains("unit=mm"), "obs={}", obs.text);
+            let mesh = s.merged_mesh(None).unwrap();
+            let step = String::from_utf8(s.export_mesh_bytes(&mesh, "step").unwrap()).unwrap();
+            assert!(step.contains("SI_UNIT(.MILLI.,.METRE.)"));
+            let zip = s.export_mesh_bytes(&mesh, "3mf").unwrap();
+            assert!(String::from_utf8_lossy(&zip).contains("<model unit=\"millimeter\""));
+        }
+    }
+
+    #[test]
+    fn test_units_default_and_errors_roll_back() {
+        let mut s = Scene::new();
+        let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1)").unwrap();
+        assert_eq!(s.unit, forma_core::Unit::Meter);
+        assert!(!obs.text.contains("unit="), "metre scenes keep the legacy observation text");
+
+        let err = eval_script(&mut s, Dialect::Pipe, "units(\"parsec\")").unwrap_err();
+        assert!(err.contains("unknown unit 'parsec'"), "err={err}");
+        assert!(eval_script(&mut s, Dialect::Pipe, "units()").is_err());
+        assert!(eval_script(&mut s, Dialect::Compact, "units").is_err());
+
+        // A later failure in the same script undoes the unit change too.
+        assert!(eval_script(&mut s, Dialect::Pipe, "units(\"in\")\nq = box(1, 1, nope=2)").is_err());
+        assert_eq!(s.unit, forma_core::Unit::Meter);
     }
 }

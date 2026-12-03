@@ -2,13 +2,14 @@
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
 use crate::boolean::{boolean_op, BoolOp};
-use crate::export::export_mesh;
+use crate::export::export_mesh_with_unit;
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
+use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,6 +36,7 @@ pub enum SceneError {
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PolyMesh>>,
     op_counter: u32,
+    unit: Unit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +56,8 @@ pub struct Scene {
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
     op_counter: u32,
+    /// Length unit of model coordinates (default metre); declared/converted by unit-aware exporters.
+    pub unit: Unit,
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
     pub max_faces_per_part: usize,
@@ -77,6 +81,7 @@ impl Scene {
             snapshots: BTreeMap::new(),
             undo_stack: Vec::new(),
             op_counter: 0,
+            unit: Unit::default(),
             strict_manifold: false,
             allow_fs_import: true,
             max_faces_per_part: 200_000,
@@ -158,6 +163,12 @@ impl Scene {
         crate::render::write_blueprint_svg(&mesh, title, path).map_err(SceneError::OpFailed)
     }
 
+    /// Export `mesh` (typically from [`Scene::merged_mesh`]) to in-memory bytes by extension,
+    /// using this scene's model unit.
+    pub fn export_mesh_bytes(&self, mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
+        crate::export::export_mesh_bytes_with_unit(mesh, ext, self.unit)
+    }
+
     /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing).
     pub fn export_scene_glb_bytes(&self, yup: bool) -> Result<Vec<u8>, SceneError> {
         let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
@@ -165,7 +176,7 @@ impl Scene {
             .iter()
             .map(|(name, mesh)| (name.as_str(), mesh, [0.0, 0.0, 0.0]))
             .collect();
-        crate::export::write_scene_glb_bytes(&nodes, yup).map_err(SceneError::OpFailed)
+        crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, self.unit).map_err(SceneError::OpFailed)
     }
 
     pub fn part_names(&self) -> Vec<String> {
@@ -190,6 +201,7 @@ impl Scene {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
             op_counter: self.op_counter,
+            unit: self.unit,
         });
         if self.undo_stack.len() > 64 {
             self.undo_stack.remove(0);
@@ -207,6 +219,7 @@ impl Scene {
             SceneSnapshot {
                 parts: self.parts.clone(),
                 op_counter: self.op_counter,
+                unit: self.unit,
             },
         );
     }
@@ -220,6 +233,7 @@ impl Scene {
         self.push_undo();
         self.parts = snap.parts;
         self.op_counter = snap.op_counter;
+        self.unit = snap.unit;
         Ok(())
     }
 
@@ -227,6 +241,7 @@ impl Scene {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
         self.op_counter = snap.op_counter;
+        self.unit = snap.unit;
         Ok(())
     }
 
@@ -534,7 +549,7 @@ impl Scene {
 
     pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {
         let mesh = self.merged_mesh(part_opt)?;
-        export_mesh(&mesh, path).map_err(SceneError::OpFailed)?;
+        export_mesh_with_unit(&mesh, path, self.unit).map_err(SceneError::OpFailed)?;
         Ok(MeshInvariants::compute(&mesh))
     }
 
@@ -543,7 +558,11 @@ impl Scene {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
         let mut lines = Vec::new();
-        lines.push(format!("OK [{elapsed_ms:.2}ms] parts={}", self.parts.len()));
+        if self.unit == Unit::default() {
+            lines.push(format!("OK [{elapsed_ms:.2}ms] parts={}", self.parts.len()));
+        } else {
+            lines.push(format!("OK [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit));
+        }
 
         let mut all_manifold = true;
         for (name, mesh) in &self.parts {

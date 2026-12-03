@@ -7,8 +7,8 @@
 //! Endpoints:
 //!   GET  /health          -> {"status":"ok","version":"0.4.2","workers":N}
 //!   GET  /spec[?gbnf=1]   -> Forma-Pipe language spec or GBNF grammar
-//!   POST /v1/eval         -> Evaluate Forma-Pipe with optional base64 in-memory `assets`
-//!   POST /v1/process      -> Direct asset processor (import -> decimate/scale/center_z0 -> export)
+//!   POST /v1/eval         -> Evaluate Forma-Pipe with optional base64 in-memory `assets` and model `unit` (default m)
+//!   POST /v1/process      -> Direct asset processor (import -> decimate/scale/center_z0 -> export; optional `unit`)
 
 use forma_core::{MeshInvariants, Scene};
 use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
@@ -185,6 +185,12 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
 
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
+    if let Some(u) = req.get("unit").and_then(|v| v.as_str()) {
+        match forma_core::Unit::parse(u) {
+            Ok(unit) => scene.unit = unit,
+            Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
+        }
+    }
     scene.allow_fs_import = false; // Zero host filesystem access in multi-tenant server!
     scene.max_statements = 1_024;
 
@@ -231,7 +237,7 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     let out_bytes = match format.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => forma_core::render::render_blueprint_svg_string(&mesh, part.unwrap_or("FORMA PART")).map(|s| s.into_bytes()),
-        other => forma_core::export::export_mesh_bytes(&mesh, other),
+        other => scene.export_mesh_bytes(&mesh, other),
     };
     match out_bytes {
         Ok(bytes) => HttpResponse {
@@ -300,11 +306,18 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         };
     }
 
+    let out_unit = match req.get("unit").and_then(|v| v.as_str()) {
+        Some(u) => match forma_core::Unit::parse(u) {
+            Ok(unit) => unit,
+            Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
+        },
+        None => forma_core::Unit::default(),
+    };
     let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match out_fmt.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => forma_core::render::render_blueprint_svg_string(&mesh, "PROCESSED ITEM").map(|s| s.into_bytes()),
-        other => forma_core::export::export_mesh_bytes(&mesh, other),
+        other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, out_unit),
     };
     match out_bytes {
         Ok(bytes) => HttpResponse {
