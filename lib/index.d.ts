@@ -21,6 +21,35 @@ export type WasmSource =
 export type FormaDialect = "pipe" | "forma-pipe" | "a" | "default" | "compact" | "dsl" | "forma-dsl" | "b";
 export type FormaUnit = "m" | "cm" | "mm" | "um" | "in" | "ft";
 export type FormaExportFormat = "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png";
+export type FormaView = "quad" | "front" | "back" | "right" | "left" | "top" | "iso";
+
+export interface FormaSyncStatus {
+  rev: number;
+  stale_render: boolean;
+  stale_export: boolean;
+  text: string;
+}
+
+export interface FormaLintFinding {
+  severity: "warn" | "info";
+  code: string;
+  part: string;
+  message: string;
+}
+
+export interface FormaPartContact {
+  a: string;
+  b: string;
+  kind: "Intersecting" | "FlushContact" | "NearGap" | "Disjoint";
+  min_distance: number;
+}
+
+export interface FormaLintReport {
+  clean: boolean;
+  findings: FormaLintFinding[];
+  contacts: FormaPartContact[];
+  text: string;
+}
 
 export interface FormaInvariants {
   verts: number;
@@ -105,6 +134,12 @@ export class FormaSession {
   eval(code: string, opts?: SessionEvalOptions): FormaObservation;
   /** Inspect current scene invariants without mutating state. */
   inspect(): FormaObservation;
+  /** Inspect a single named part's invariants, tags, and sync status. */
+  inspectPart(part: string): string;
+  /** Return revision & render/export staleness status. */
+  syncStatus(): FormaSyncStatus;
+  /** Run deterministic Layer A geometric craftsmanship lint & assembly contact graph. */
+  lint(opts?: { includeRawBox?: boolean }): FormaLintReport;
   /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
   /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or 4-view `.png` bytes. */
@@ -113,6 +148,8 @@ export class FormaSession {
   exportSceneBytes(): Uint8Array;
   /** Render a 4-view studio PNG preview of all named scene parts combined. */
   exportScenePngBytes(size?: number): Uint8Array;
+  /** Render a named view (`quad|front|back|right|left|top|iso`) PNG for a part or the full scene. */
+  exportViewPngBytes(opts?: { part?: string; size?: number; view?: FormaView | string; scene?: boolean }): Uint8Array;
   /** Render a 1200x900 dimensioned SVG blueprint of all named scene parts combined. */
   exportSceneSvg(): string;
   /** Compute topological & spatial invariants for the current or named part. */

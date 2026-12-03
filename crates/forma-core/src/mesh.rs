@@ -591,21 +591,29 @@ impl PolyMesh {
             return;
         }
         let tol_sq = tol * tol;
-        let mut order: Vec<usize> = (0..nv).collect();
+        // Inline `x` into sort key so 99% of sort comparisons avoid indirect `verts[idx]` cache misses.
+        let mut order: Vec<(f64, u32)> = self
+            .verts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.x, i as u32))
+            .collect();
         let verts = &self.verts;
-        order.sort_unstable_by(|&a, &b| {
-            verts[a]
-                .x
-                .total_cmp(&verts[b].x)
-                .then_with(|| verts[a].y.total_cmp(&verts[b].y))
-                .then_with(|| verts[a].z.total_cmp(&verts[b].z))
-                .then_with(|| a.cmp(&b))
+        order.sort_unstable_by(|&(ax, ai), &(bx, bi)| {
+            ax.total_cmp(&bx).then_with(|| {
+                let va = verts[ai as usize];
+                let vb = verts[bi as usize];
+                va.y.total_cmp(&vb.y)
+                    .then_with(|| va.z.total_cmp(&vb.z))
+                    .then_with(|| ai.cmp(&bi))
+            })
         });
 
         let mut remap: Vec<usize> = vec![0; nv];
         let mut new_verts: Vec<Vec3> = Vec::with_capacity(nv);
         // `new_verts` is emitted in non-decreasing X order, so scanning backwards stops as soon as `p.x - q.x > tol`.
-        for &orig_i in &order {
+        for &(_, orig_u32) in &order {
+            let orig_i = orig_u32 as usize;
             let p = verts[orig_i];
             let mut found = None;
             let mut k = new_verts.len();

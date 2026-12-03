@@ -20,7 +20,7 @@
 //!    un-normalizing the final mesh back to world coordinates.
 
 use crate::math::{Aabb, Vec3};
-use crate::mesh::{edge_key, Face, LineageId, PolyMesh};
+use crate::mesh::{Face, LineageId, PolyMesh};
 use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::f64::consts::PI;
@@ -110,7 +110,7 @@ impl Tri {
     }
 }
 
-/// Flat array-backed binary AABB-BVH for O(log N) triangle overlap & ray/winding queries.
+/// Flat array-backed binary AABB-BVH (64B node = 1 cache line) for O(log N) overlap & ray queries.
 struct BvhNode {
     aabb: Aabb,
     left: u32,  // if count > 0, start index into `indices`; else left child node index
@@ -122,6 +122,7 @@ struct TriBvh {
     nodes: Vec<BvhNode>,
     indices: Vec<u32>,
     root_aabb: Aabb,
+    uniform_ray_pad: bool,
 }
 
 impl TriBvh {
@@ -132,16 +133,19 @@ impl TriBvh {
                 nodes: Vec::new(),
                 indices: Vec::new(),
                 root_aabb: Aabb::empty(),
+                uniform_ray_pad: true,
             };
         }
         let mut indices: Vec<u32> = (0..n as u32).collect();
-        let mut nodes = Vec::with_capacity(n * 2);
+        let mut nodes = Vec::with_capacity(n / 2 + 2);
         Self::build_rec(tris, &mut indices, &mut nodes, 0, n);
         let root_aabb = nodes[0].aabb;
+        let uniform_ray_pad = root_aabb.size().len_sq() <= 100.0;
         Self {
             nodes,
             indices,
             root_aabb,
+            uniform_ray_pad,
         }
     }
 
@@ -164,7 +168,7 @@ impl TriBvh {
             right: 0,
             count: count as u32,
         });
-        if count <= 4 {
+        if count <= 8 {
             return node_idx;
         }
         let ext = cmax - cmin;
@@ -197,14 +201,27 @@ impl TriBvh {
     /// Collect all triangle indices whose AABB overlaps `query` (within `eps`).
     fn query_aabb(&self, query: &Aabb, eps: f64, out: &mut Vec<u32>) {
         out.clear();
-        if self.nodes.is_empty() || !self.root_aabb.overlaps(query, eps) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let qmin = query.min - Vec3::splat(eps);
+        let qmax = query.max + Vec3::splat(eps);
+        let rb = &self.root_aabb;
+        if rb.max.x < qmin.x || rb.min.x > qmax.x
+            || rb.max.y < qmin.y || rb.min.y > qmax.y
+            || rb.max.z < qmin.z || rb.min.z > qmax.z
+        {
             return;
         }
         let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
         stack.push(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni as usize];
-            if !node.aabb.overlaps(query, eps) {
+            let nb = &node.aabb;
+            if nb.max.x < qmin.x || nb.min.x > qmax.x
+                || nb.max.y < qmin.y || nb.min.y > qmax.y
+                || nb.max.z < qmin.z || nb.min.z > qmax.z
+            {
                 continue;
             }
             if node.count > 0 {
@@ -237,50 +254,106 @@ impl TriBvh {
         ];
 
         let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
-        for &(ray_dir, inv_dir) in &RAYS {
-            let mut hits = 0u32;
-            let mut grazing = false;
-            stack.clear();
-            stack.push(0);
-            while let Some(ni) = stack.pop() {
-                let node = &self.nodes[ni as usize];
-                let node_pad = aabb_ray_pad(&node.aabb);
-                if !ray_hits_aabb_padded(p, inv_dir, &node.aabb, node_pad) {
-                    continue;
-                }
-                if node.count > 0 {
-                    let s = node.left as usize;
-                    let e = s + node.count as usize;
-                    for &ti in &self.indices[s..e] {
-                        let t = &tris[ti as usize];
-                        let tri_pad = aabb_ray_pad(&t.aabb);
-                        if !ray_hits_aabb_padded(p, inv_dir, &t.aabb, tri_pad) {
-                            continue;
-                        }
-                        match ray_tri_intersect(p, ray_dir, t.v[0], t.v[1], t.v[2]) {
-                            RayHit::Hit => hits += 1,
-                            RayHit::Graze => {
-                                grazing = true;
-                                break;
+        if self.uniform_ray_pad {
+            // Fast branchless uniform-pad path (99.9% of normalized CSG calls): pre-shift `p` once!
+            let p_lo = p + Vec3::splat(1e-4);
+            let p_hi = p - Vec3::splat(1e-4);
+            for &(ray_dir, inv_dir) in &RAYS {
+                let mut hits = 0u32;
+                let mut grazing = false;
+                stack.clear();
+                stack.push(0);
+                while let Some(ni) = stack.pop() {
+                    let node = &self.nodes[ni as usize];
+                    if !ray_hits_aabb_preshifted(p_lo, p_hi, inv_dir, &node.aabb) {
+                        continue;
+                    }
+                    if node.count > 0 {
+                        let s = node.left as usize;
+                        let e = s + node.count as usize;
+                        for &ti in &self.indices[s..e] {
+                            let lt = &tris[ti as usize];
+                            if !ray_hits_aabb_preshifted(p_lo, p_hi, inv_dir, &lt.aabb) {
+                                continue;
                             }
-                            RayHit::Miss => {}
+                            match ray_tri_intersect(p, ray_dir, lt.v[0], lt.v[1], lt.v[2]) {
+                                RayHit::Hit => hits += 1,
+                                RayHit::Graze => {
+                                    grazing = true;
+                                    break;
+                                }
+                                RayHit::Miss => {}
+                            }
                         }
+                        if grazing {
+                            break;
+                        }
+                    } else {
+                        stack.push(node.left);
+                        stack.push(node.right);
                     }
-                    if grazing {
-                        break;
-                    }
-                } else {
-                    stack.push(node.left);
-                    stack.push(node.right);
+                }
+                if !grazing {
+                    return (hits & 1) == 1;
                 }
             }
-            if !grazing {
-                return (hits & 1) == 1;
+        } else {
+            for &(ray_dir, inv_dir) in &RAYS {
+                let mut hits = 0u32;
+                let mut grazing = false;
+                stack.clear();
+                stack.push(0);
+                while let Some(ni) = stack.pop() {
+                    let node = &self.nodes[ni as usize];
+                    if !ray_hits_aabb_padded(p, inv_dir, &node.aabb, aabb_ray_pad(&node.aabb)) {
+                        continue;
+                    }
+                    if node.count > 0 {
+                        let s = node.left as usize;
+                        let e = s + node.count as usize;
+                        for &ti in &self.indices[s..e] {
+                            let lt = &tris[ti as usize];
+                            if !ray_hits_aabb_padded(p, inv_dir, &lt.aabb, aabb_ray_pad(&lt.aabb)) {
+                                continue;
+                            }
+                            match ray_tri_intersect(p, ray_dir, lt.v[0], lt.v[1], lt.v[2]) {
+                                RayHit::Hit => hits += 1,
+                                RayHit::Graze => {
+                                    grazing = true;
+                                    break;
+                                }
+                                RayHit::Miss => {}
+                            }
+                        }
+                        if grazing {
+                            break;
+                        }
+                    } else {
+                        stack.push(node.left);
+                        stack.push(node.right);
+                    }
+                }
+                if !grazing {
+                    return (hits & 1) == 1;
+                }
             }
         }
         // Exact Generalized Winding Number fallback (Jacobson et al. 2013)
         winding_number(tris, p).abs() > 0.5
     }
+}
+
+#[inline(always)]
+fn ray_hits_aabb_preshifted(p_lo: Vec3, p_hi: Vec3, inv_d: Vec3, bb: &Aabb) -> bool {
+    let tx0 = (bb.min.x - p_lo.x) * inv_d.x;
+    let tx1 = (bb.max.x - p_hi.x) * inv_d.x;
+    let ty0 = (bb.min.y - p_lo.y) * inv_d.y;
+    let ty1 = (bb.max.y - p_hi.y) * inv_d.y;
+    let tz0 = (bb.min.z - p_lo.z) * inv_d.z;
+    let tz1 = (bb.max.z - p_hi.z) * inv_d.z;
+    let tmin = tx0.max(ty0).max(tz0).max(0.0);
+    let tmax = tx1.min(ty1).min(tz1);
+    tmax >= tmin
 }
 
 #[allow(dead_code)]
@@ -486,9 +559,10 @@ fn split_poly_by_plane_guarded(
         return;
     }
 
-    // Fast pre-check: compute only the cut interval [p_lo, p_hi] before allocating front/back
+    // Fast pre-check: compute the cut interval [p_lo, p_hi] AND cache crossing points so we never divide/lerp twice!
     let mut p_lo = f64::INFINITY;
     let mut p_hi = f64::NEG_INFINITY;
+    let mut crossings: SmallVec<[(usize, Vec3); 2]> = SmallVec::new();
     for i in 0..len {
         let di = dists[i];
         if di.abs() <= PLANE_EPS {
@@ -501,6 +575,7 @@ fn split_poly_by_plane_guarded(
         if (di > PLANE_EPS && dj < -PLANE_EPS) || (di < -PLANE_EPS && dj > PLANE_EPS) {
             let s = (di / (di - dj)).clamp(0.0, 1.0);
             let p = poly[i].lerp(poly[j], s);
+            crossings.push((i, p));
             let t = line_dir.dot(p);
             p_lo = p_lo.min(t);
             p_hi = p_hi.max(t);
@@ -515,12 +590,10 @@ fn split_poly_by_plane_guarded(
     let mut back: PolyVerts = SmallVec::with_capacity(len + 1);
     let mut f_bb = Aabb::empty();
     let mut b_bb = Aabb::empty();
+    let mut c_cursor = 0usize;
     for i in 0..len {
-        let j = (i + 1) % len;
         let di = dists[i];
-        let dj = dists[j];
         let vi = poly[i];
-        let vj = poly[j];
         if di >= -PLANE_EPS {
             front.push(vi);
             f_bb.include(vi);
@@ -529,9 +602,9 @@ fn split_poly_by_plane_guarded(
             back.push(vi);
             b_bb.include(vi);
         }
-        if (di > PLANE_EPS && dj < -PLANE_EPS) || (di < -PLANE_EPS && dj > PLANE_EPS) {
-            let s = (di / (di - dj)).clamp(0.0, 1.0);
-            let p = vi.lerp(vj, s);
+        if c_cursor < crossings.len() && crossings[c_cursor].0 == i {
+            let p = crossings[c_cursor].1;
+            c_cursor += 1;
             front.push(p);
             f_bb.include(p);
             back.push(p);
@@ -564,12 +637,11 @@ fn subdivide_tri_local(
     scratch_a: &mut Vec<(PolyVerts, Aabb)>,
     scratch_b: &mut Vec<(PolyVerts, Aabb)>,
     cuts: &mut Vec<CutPlane>,
+    coplanar_cands: &mut Vec<u32>,
 ) -> bool {
     scratch_a.clear();
-    let mut init: PolyVerts = SmallVec::new();
-    init.extend_from_slice(&ta.v);
-    scratch_a.push((init, ta.aabb));
     cuts.clear();
+    coplanar_cands.clear();
 
     for &ci in cands {
         let tb = &other_tris[ci as usize];
@@ -586,6 +658,7 @@ fn subdivide_tri_local(
             if !coplanar_tris_overlap(ta, tb) {
                 continue;
             }
+            coplanar_cands.push(ci);
             for ei in 0..3 {
                 let va = tb.v[ei];
                 let vb = tb.v[(ei + 1) % 3];
@@ -633,6 +706,14 @@ fn subdivide_tri_local(
             push_or_merge_cut(cuts, tb.normal, tb.w, line_dir, tb_lo, tb_hi, tb.aabb);
         }
     }
+
+    if cuts.is_empty() {
+        return false;
+    }
+
+    let mut init: PolyVerts = SmallVec::new();
+    init.extend_from_slice(&ta.v);
+    scratch_a.push((init, ta.aabb));
 
     let mut did_split = false;
     for cut in cuts.iter() {
@@ -926,6 +1007,7 @@ fn process_csg_side(
     let mut scratch_a: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
     let mut scratch_b: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
     let mut cuts: Vec<CutPlane> = Vec::with_capacity(16);
+    let mut coplanar_cands: Vec<u32> = Vec::with_capacity(8);
     let root_bb = other_bvh.root_aabb;
 
     for t in src_tris {
@@ -950,14 +1032,23 @@ fn process_csg_side(
             }
             continue;
         }
-        subdivide_tri_local(t, &cands, other_tris, &mut scratch_a, &mut scratch_b, &mut cuts);
+        subdivide_tri_local(t, &cands, other_tris, &mut scratch_a, &mut scratch_b, &mut cuts, &mut coplanar_cands);
+        if scratch_a.is_empty() {
+            // No cutting plane intersected `t` — classify `t.centroid` directly without polygon emission
+            let loc = classify_point_vs_mesh(t.centroid, t.normal, other_tris, other_bvh, &coplanar_cands);
+            if let Some(flip) = keep_decision(op, is_a, loc) {
+                let v = if flip { [t.v[0], t.v[2], t.v[1]] } else { t.v };
+                out_tris.push(OutTri { v, tag_idx: t.tag_idx, lineage: t.lineage, mat_id: t.mat_id });
+            }
+            continue;
+        }
         for (poly, _) in &scratch_a {
             let mut c = Vec3::ZERO;
             for &v in poly {
                 c = c + v;
             }
             c = c / (poly.len() as f64);
-            let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &cands);
+            let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &coplanar_cands);
             if let Some(flip) = keep_decision(op, is_a, loc) {
                 emit_poly_tris(poly, t.normal, flip, t.tag_idx, t.lineage, t.mat_id, &mut out_tris);
             }
@@ -1074,33 +1165,41 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
     let mut m = PolyMesh::new();
     m.verts.reserve(out_tris.len() * 3);
     m.faces.reserve(out_tris.len());
+    // Stash `ot.tag_idx` in `f.op_id` while running weld/cancel/T-junction/simplify so zero heap
+    // `String` tag clones occur for intermediate or collapsed faces; materialize tags once at end.
     for ot in out_tris {
         let base = m.verts.len();
         m.verts.push(ot.v[0]);
         m.verts.push(ot.v[1]);
         m.verts.push(ot.v[2]);
-        let mut f = Face::new(SmallVec::from_slice(&[base, base + 1, base + 2]), ot.lineage, op_id);
-        f.tags = tag_table[ot.tag_idx as usize].clone();
+        let mut f = Face::new(SmallVec::from_slice(&[base, base + 1, base + 2]), ot.lineage, ot.tag_idx);
         f.mat_id = ot.mat_id;
         m.faces.push(f);
     }
 
     m.weld_and_clean(1e-6);
     cancel_opposing_and_dup_tris(&mut m);
-    let mut bad = count_bad_edges(&m);
+    let mut bad = count_bad_or_unoriented_edges(&m);
     if bad > 0 {
         eliminate_t_junctions(&mut m, 1e-5);
         cancel_opposing_and_dup_tris(&mut m);
-        bad = count_bad_edges(&m);
+        bad = count_bad_or_unoriented_edges(&m);
         if bad > 0 {
             repair_seam_micro_edges(&mut m);
             prune_folded_flaps(&mut m);
             m.compact_unused_verts();
-            bad = count_bad_edges(&m);
+            bad = count_bad_or_unoriented_edges(&m);
         }
     }
     if bad == 0 && m.faces.len() > 24 {
         simplify_coplanar_mesh(&mut m);
+    }
+    for f in &mut m.faces {
+        let tid = f.op_id as usize;
+        f.op_id = op_id;
+        if let Some(tags) = tag_table.get(tid) {
+            f.tags = tags.clone();
+        }
     }
     (m, bad)
 }
@@ -1137,12 +1236,21 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
     let mut total_collapsed = 0usize;
     let mut nbrs_u: SmallVec<[usize; 16]> = SmallVec::new();
     let mut nbrs_v: SmallVec<[usize; 16]> = SmallVec::new();
+    // Track which vertices are dirty (need re-checking) and which have dead faces to prune.
+    let mut dirty_v = vec![true; nv];
+    let mut needs_prune = vec![false; nv];
 
     for _pass in 0..3 {
         let mut pass_collapsed = 0usize;
         for u in 0..nv {
-            // Prune dead faces from v_faces[u]
-            v_faces[u].retain(|fi| alive[*fi as usize]);
+            if !dirty_v[u] {
+                continue;
+            }
+            dirty_v[u] = false;
+            if needs_prune[u] {
+                v_faces[u].retain(|fi| alive[*fi as usize]);
+                needs_prune[u] = false;
+            }
             if v_faces[u].len() < 3 {
                 continue;
             }
@@ -1215,8 +1323,11 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
                     continue;
                 }
 
-                // Prune & gather neighbors of `v` for exact Link Condition `|N(u) ∩ N(v)| == 2`
-                v_faces[v].retain(|fi| alive[*fi as usize]);
+                // Only prune `v_faces[v]` when one of `v`'s faces was actually killed
+                if needs_prune[v] {
+                    v_faces[v].retain(|fi| alive[*fi as usize]);
+                    needs_prune[v] = false;
+                }
                 nbrs_v.clear();
                 for &fi32 in &v_faces[v] {
                     for &vi in &mesh.faces[fi32 as usize].verts {
@@ -1255,6 +1366,12 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
             if let Some(v) = target_v {
                 alive[shared_pair[0]] = false;
                 alive[shared_pair[1]] = false;
+                for &dead_fi in &shared_pair {
+                    for &vi in &mesh.faces[dead_fi].verts {
+                        needs_prune[vi] = true;
+                        dirty_v[vi] = true;
+                    }
+                }
                 let moved: SmallVec<[u32; 8]> = std::mem::take(&mut v_faces[u]);
                 for fi32 in moved {
                     let fi = fi32 as usize;
@@ -1264,10 +1381,13 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
                     for vi in &mut mesh.faces[fi].verts {
                         if *vi == u {
                             *vi = v;
+                        } else {
+                            dirty_v[*vi] = true;
                         }
                     }
                     v_faces[v].push(fi32);
                 }
+                dirty_v[v] = true;
                 pass_collapsed += 1;
                 total_collapsed += 1;
             }
@@ -1323,10 +1443,11 @@ fn count_bad_edges(mesh: &PolyMesh) -> usize {
     bad
 }
 
-/// Sort-based deterministic opposing/duplicate triangle cancellation (zero BTreeMap/HashMap/String clones).
+/// Sort-based deterministic opposing/duplicate triangle cancellation (16B packed entries, zero String clones).
 fn cancel_opposing_and_dup_tris(mesh: &mut PolyMesh) {
     let mut old_faces: Vec<Option<Face>> = mesh.faces.drain(..).map(Some).collect();
-    let mut entries: Vec<([usize; 3], u32, i32)> = Vec::with_capacity(old_faces.len());
+    // Pack ([a, b, c]: [u32; 3], idx_sign: u32) = 16 bytes (half the size of ([usize; 3], u32, i32))
+    let mut entries: Vec<([u32; 3], u32)> = Vec::with_capacity(old_faces.len());
     for (idx, opt_f) in old_faces.iter().enumerate() {
         let f = opt_f.as_ref().unwrap();
         if f.verts.len() != 3 {
@@ -1337,24 +1458,25 @@ fn cancel_opposing_and_dup_tris(mesh: &mut PolyMesh) {
             continue;
         }
         let (key, sign) = canonical_tri(a, b, c);
-        entries.push((key, idx as u32, sign));
+        let idx_sign = ((idx as u32) << 1) | if sign > 0 { 1 } else { 0 };
+        entries.push(([key[0] as u32, key[1] as u32, key[2] as u32], idx_sign));
     }
-    entries.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+    entries.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| (x.1 >> 1).cmp(&(y.1 >> 1))));
 
     mesh.faces.reserve(entries.len());
     let mut i = 0;
     while i < entries.len() {
         let key = entries[i].0;
-        let rep_idx = entries[i].1 as usize;
-        let mut cnt = entries[i].2;
+        let rep_idx = (entries[i].1 >> 1) as usize;
+        let mut cnt: i32 = if (entries[i].1 & 1) != 0 { 1 } else { -1 };
         let mut j = i + 1;
         while j < entries.len() && entries[j].0 == key {
-            cnt += entries[j].2;
+            cnt += if (entries[j].1 & 1) != 0 { 1 } else { -1 };
             j += 1;
         }
         if cnt != 0 {
             if let Some(mut f) = old_faces[rep_idx].take() {
-                let [a, b, c] = key;
+                let [a, b, c] = [key[0] as usize, key[1] as usize, key[2] as usize];
                 f.verts = if cnt > 0 {
                     SmallVec::from_slice(&[a, b, c])
                 } else {
@@ -1383,21 +1505,24 @@ fn canonical_tri(a: usize, b: usize, c: usize) -> ([usize; 3], i32) {
     }
 }
 
-/// Fast sort-based boundary vertex extraction (no HashMap SipHash overhead).
-fn collect_bad_verts(mesh: &PolyMesh) -> Vec<usize> {
-    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(mesh.faces.len() * 3);
+/// Fast single-pass packed-u64 boundary edge & vertex extraction (zero HashMaps).
+fn collect_bad_edges_and_verts(mesh: &PolyMesh) -> (Vec<u64>, Vec<usize>, Vec<bool>) {
+    let mut edges: Vec<u64> = Vec::with_capacity(mesh.faces.len() * 3);
     for f in &mesh.faces {
         let n = f.verts.len();
         for i in 0..n {
             let u = f.verts[i];
             let v = f.verts[(i + 1) % n];
             if u != v {
-                edges.push(edge_key(u, v));
+                let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                edges.push((lo << 32) | hi);
             }
         }
     }
     edges.sort_unstable();
-    let mut bad: Vec<usize> = Vec::new();
+    let mut bad_edges: Vec<u64> = Vec::new();
+    let mut bad_verts: Vec<usize> = Vec::new();
+    let mut bad_mask = vec![false; mesh.verts.len()];
     let mut i = 0;
     while i < edges.len() {
         let e = edges[i];
@@ -1406,14 +1531,22 @@ fn collect_bad_verts(mesh: &PolyMesh) -> Vec<usize> {
             j += 1;
         }
         if j - i != 2 {
-            bad.push(e.0);
-            bad.push(e.1);
+            bad_edges.push(e);
+            let u = (e >> 32) as usize;
+            let v = (e & 0xFFFF_FFFF) as usize;
+            if !bad_mask[u] {
+                bad_mask[u] = true;
+                bad_verts.push(u);
+            }
+            if !bad_mask[v] {
+                bad_mask[v] = true;
+                bad_verts.push(v);
+            }
         }
         i = j;
     }
-    bad.sort_unstable();
-    bad.dedup();
-    bad
+    bad_verts.sort_unstable();
+    (bad_edges, bad_verts, bad_mask)
 }
 
 struct PtBvhNode {
@@ -1518,7 +1651,8 @@ impl PointBvh {
     }
 }
 
-/// 3D point-BVH incremental T-junction resolver: splits triangle edges passing through boundary vertices.
+/// 3D point-BVH incremental T-junction resolver: splits boundary/unmatched triangle edges passing
+/// through seam vertices, with an automatic full-edge fallback if a pinch sits on an interior edge.
 fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
     let seg_tol_sq = seg_tol * seg_tol;
     let end_tol_sq = (seg_tol * 0.25).max(1e-6).powi(2);
@@ -1527,17 +1661,22 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
     let mut prev_bverts: Vec<usize> = Vec::new();
     let mut face_is_new: Vec<bool> = vec![true; mesh.faces.len()];
     let mut cand_verts: Vec<usize> = Vec::with_capacity(32);
+    let mut bad_edges_only = true;
 
     for pass in 0..8 {
         if mesh.faces.len() >= max_faces {
             return;
         }
-        let bverts = collect_bad_verts(mesh);
+        let (bad_edges, bverts, bad_mask) = collect_bad_edges_and_verts(mesh);
         if bverts.is_empty() {
             return;
         }
-        let bvh_all = PointBvh::build(&mesh.verts, &bverts);
-        let bvh_new = if pass > 0 {
+        let bvh_all = if bverts.len() > 16 {
+            Some(PointBvh::build(&mesh.verts, &bverts))
+        } else {
+            None
+        };
+        let bvh_new = if pass > 0 && !bad_edges_only {
             let new_bv: Vec<usize> = bverts
                 .iter()
                 .copied()
@@ -1563,25 +1702,65 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 next_is_new.push(false);
                 continue;
             }
-            let bvh = if is_new {
-                &bvh_all
-            } else if let Some(ref bn) = bvh_new {
-                bn
-            } else {
+            let tri = [f.verts[0], f.verts[1], f.verts[2]];
+            let mut edge_bad_flags = [true; 3];
+            let mut bad_edge_cnt = 3usize;
+            if bad_edges_only {
+                // O(1) reject: ~95% of faces have zero boundary vertices and cannot own a T-junction edge!
+                if !bad_mask[tri[0]] && !bad_mask[tri[1]] && !bad_mask[tri[2]] {
+                    new_faces.push(f);
+                    next_is_new.push(false);
+                    continue;
+                }
+                bad_edge_cnt = 0;
+                for ei in 0..3 {
+                    let u = tri[ei];
+                    let v = tri[(ei + 1) % 3];
+                    let is_bad = bad_mask[u] && bad_mask[v] && {
+                        let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                        bad_edges.binary_search(&((lo << 32) | hi)).is_ok()
+                    };
+                    edge_bad_flags[ei] = is_bad;
+                    if is_bad {
+                        bad_edge_cnt += 1;
+                    }
+                }
+                if bad_edge_cnt == 0 {
+                    new_faces.push(f);
+                    next_is_new.push(false);
+                    continue;
+                }
+            }
+            if !bad_edges_only && !is_new && bvh_new.is_none() {
                 new_faces.push(f);
                 next_is_new.push(false);
                 continue;
-            };
-            let tri = [f.verts[0], f.verts[1], f.verts[2]];
+            }
             let p0 = mesh.verts[tri[0]];
             let p1 = mesh.verts[tri[1]];
             let p2 = mesh.verts[tri[2]];
-            let tri_bb = Aabb {
-                min: p0.min(p1).min(p2),
-                max: p0.max(p1).max(p2),
+            // Use tight edge AABB when only 1 edge is bad (avoids pulling unrelated verts on long slivers!)
+            let query_bb = if bad_edge_cnt == 1 {
+                let ei = if edge_bad_flags[0] { 0 } else if edge_bad_flags[1] { 1 } else { 2 };
+                let a = mesh.verts[tri[ei]];
+                let b = mesh.verts[tri[(ei + 1) % 3]];
+                Aabb { min: a.min(b), max: a.max(b) }
+            } else {
+                Aabb {
+                    min: p0.min(p1).min(p2),
+                    max: p0.max(p1).max(p2),
+                }
             };
-            bvh.query_aabb(&tri_bb, pad, &mut cand_verts);
-            if cand_verts.is_empty() {
+            let verts_slice: &[usize] = if !bad_edges_only && !is_new {
+                bvh_new.as_ref().unwrap().query_aabb(&query_bb, pad, &mut cand_verts);
+                &cand_verts
+            } else if let Some(ref bvh) = bvh_all {
+                bvh.query_aabb(&query_bb, pad, &mut cand_verts);
+                &cand_verts
+            } else {
+                &bverts
+            };
+            if verts_slice.is_empty() {
                 new_faces.push(f);
                 next_is_new.push(false);
                 continue;
@@ -1598,6 +1777,9 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
 
             let mut best_edge: Option<(usize, SmallVec<[(f64, usize); 4]>)> = None;
             for ei in 0..3 {
+                if !edge_bad_flags[ei] {
+                    continue;
+                }
                 let a = mesh.verts[tri[ei]];
                 let b = mesh.verts[tri[(ei + 1) % 3]];
                 let c_pt = mesh.verts[tri[(ei + 2) % 3]];
@@ -1612,7 +1794,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 // very long edge (large part, small cutter) still accepts seam vertices near its ends.
                 let t_eps = (1e-5_f64).min(1e-5 / ab_len_sq.sqrt());
                 let mut hits: SmallVec<[(f64, usize); 4]> = SmallVec::new();
-                for &bv in &cand_verts {
+                for &bv in verts_slice {
                     if bv == tri[0] || bv == tri[1] || bv == tri[2] {
                         continue;
                     }
@@ -1692,6 +1874,12 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
         face_is_new = next_is_new;
         prev_bverts = bverts;
         if !did_split {
+            if bad_edges_only {
+                // Rare fallback: check interior edges in case a seam vertex sits on a count==2 edge.
+                bad_edges_only = false;
+                face_is_new.fill(true);
+                continue;
+            }
             break;
         }
     }
@@ -1699,7 +1887,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
 
 fn repair_seam_micro_edges(mesh: &mut PolyMesh) {
     for &snap_tol in &[5e-6_f64, 2e-5_f64, 8e-5_f64, 2e-4_f64] {
-        let mut blist = collect_bad_verts(mesh);
+        let mut blist = collect_bad_edges_and_verts(mesh).1;
         if blist.is_empty() {
             return;
         }
@@ -1936,7 +2124,8 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh) -> usize {
     if mesh.faces.is_empty() {
         return 1;
     }
-    let mut half_edges: Vec<(u64, i8)> = Vec::with_capacity(mesh.faces.len() * 3);
+    // Pack (lo: 31 bits, hi: 32 bits, dir: 1 bit) into a single u64 for 2x faster cache-dense sort.
+    let mut half_edges: Vec<u64> = Vec::with_capacity(mesh.faces.len() * 3);
     for f in &mesh.faces {
         let n = f.verts.len();
         for i in 0..n {
@@ -1946,24 +2135,23 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh) -> usize {
                 continue;
             }
             if u < v {
-                half_edges.push((((u as u64) << 32) | (v as u64), 1));
+                half_edges.push(((u as u64) << 33) | ((v as u64) << 1));
             } else {
-                half_edges.push((((v as u64) << 32) | (u as u64), -1));
+                half_edges.push(((v as u64) << 33) | ((u as u64) << 1) | 1);
             }
         }
     }
-    half_edges.sort_unstable_by_key(|&(k, _)| k);
+    half_edges.sort_unstable();
     let mut bad = 0usize;
     let mut i = 0;
-    while i < half_edges.len() {
-        let k = half_edges[i].0;
+    let m = half_edges.len();
+    while i < m {
+        let ek = half_edges[i] >> 1;
         let mut j = i + 1;
-        let mut dir_sum = half_edges[i].1 as i32;
-        while j < half_edges.len() && half_edges[j].0 == k {
-            dir_sum += half_edges[j].1 as i32;
+        while j < m && (half_edges[j] >> 1) == ek {
             j += 1;
         }
-        if (j - i) != 2 || dir_sum != 0 {
+        if (j - i) != 2 || (half_edges[i] ^ half_edges[i + 1]) != 1 {
             bad += 1;
         }
         i = j;
@@ -2203,8 +2391,7 @@ fn boolean_op_unchecked(
 
     let tag_str = b_name.map(|n| format!("bool:{n}"));
     let mut prep_a = PreparedCsgA::new(a_ref, b_ref);
-    let (res, _) = prep_a.run(b_ref, op, tag_str.as_deref(), op_id);
-    let bad0 = count_bad_or_unoriented_edges(&res);
+    let (res, bad0) = prep_a.run(b_ref, op, tag_str.as_deref(), op_id);
     if bad0 == 0 && !res.faces.is_empty() {
         return Ok(unnormalize(res));
     }
@@ -2240,8 +2427,7 @@ fn boolean_op_unchecked(
             }
             *dst = c + rel + shift;
         }
-        let (cand, _) = prep_a.run(&bp, op, tag_str.as_deref(), op_id);
-        let bad = count_bad_or_unoriented_edges(&cand);
+        let (cand, bad) = prep_a.run(&bp, op, tag_str.as_deref(), op_id);
         if bad == 0 && !cand.faces.is_empty() {
             // The tool was nudged by up to ~1e-4 of its size. A cut/intersect result no thicker
             // than that nudge is the nudge itself (coincident or merely touching operands), not
@@ -2351,7 +2537,7 @@ pub fn boolean_batch(
                 next_bb.include(bbs[j].max);
                 let next_min = min_tool_dim.min(bbs[j].size().len());
                 // Avoid merging tiny tools across a huge span that would defeat extreme_ratio normalization.
-                if next_min < 0.02 * next_bb.size().len() {
+                if next_min < 0.04 * next_bb.size().len() {
                     continue;
                 }
                 group.push(&tools[j]);
