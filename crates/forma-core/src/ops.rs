@@ -162,8 +162,9 @@ fn extrude_inward_pocket(
     Ok(out)
 }
 
-/// Inset each selected face toward its centroid by `amount` (metric distance clamped safely),
-/// optionally offsetting the inner face along its normal by `depth`.
+/// Inset each selected face by a uniform border `amount` wide (every edge offset inward by
+/// `amount` in the face plane), optionally offsetting the inner face along its normal by `depth`.
+/// Errors when the amount is not positive or does not fit the face.
 pub fn inset_faces(
     mesh: &PolyMesh,
     sel: &FaceSelector,
@@ -175,6 +176,12 @@ pub fn inset_faces(
     if selected.is_empty() {
         return Err("inset: face selector matched 0 faces".into());
     }
+    if !amount.is_finite() || amount <= 0.0 {
+        return Err(format!("inset: amount must be a finite distance > 0 (got {amount})"));
+    }
+    if !depth.is_finite() {
+        return Err(format!("inset: depth must be finite (got {depth})"));
+    }
     let sel_set: HashSet<usize> = selected.iter().copied().collect();
     let mut out = PolyMesh::new();
     out.verts = mesh.verts.clone();
@@ -184,25 +191,52 @@ pub fn inset_faces(
             out.faces.push(f.clone());
             continue;
         }
-        let c = mesh.face_centroid(fi);
         let nrm = mesh.face_normal(fi);
         let n = f.verts.len();
-        // Compute max safe inset fraction from min centroid-to-vertex distance
-        let min_r = f
-            .verts
-            .iter()
-            .map(|&vi| (mesh.verts[vi] - c).len())
-            .fold(f64::INFINITY, f64::min);
-        let frac = if min_r > 1e-6 {
-            (amount / min_r).clamp(0.02, 0.92)
-        } else {
-            0.2
-        };
+        // True polygon offset: every edge moves inward by `amount` in the face plane, so the
+        // border is `amount` wide on every side (mitered corners).
+        let mut edge_dir: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
+        let mut edge_len: SmallVec<[f64; 4]> = SmallVec::with_capacity(n);
+        for i in 0..n {
+            let e = mesh.verts[f.verts[(i + 1) % n]] - mesh.verts[f.verts[i]];
+            // Keep the direction in the face plane (faces may be slightly non-planar).
+            let e = e - nrm * e.dot(nrm);
+            let l = e.len();
+            if n < 3 || !l.is_finite() || l < 1e-12 || nrm.len_sq() < 0.5 {
+                return Err(format!("inset: face {fi} is degenerate (zero-length edge or zero area)"));
+            }
+            edge_dir.push(e / l);
+            edge_len.push(l);
+        }
+        // Per-unit-amount displacement of each corner (miter of its two edge offsets).
+        let mut corner: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
+        for i in 0..n {
+            let n_prev = nrm.cross(edge_dir[(i + n - 1) % n]);
+            let n_next = nrm.cross(edge_dir[i]);
+            let denom = 1.0 + n_prev.dot(n_next);
+            if denom < 1e-6 {
+                return Err(format!("inset: face {fi} has a corner that folds back on itself; it cannot be offset"));
+            }
+            corner.push((n_prev + n_next) / denom);
+        }
+        // Each edge shrinks linearly with the amount; the first edge to reach zero sets the limit.
+        let mut max_amount = f64::INFINITY;
+        for i in 0..n {
+            let rate = (corner[(i + 1) % n] - corner[i]).dot(edge_dir[i]);
+            if rate < -1e-12 {
+                max_amount = max_amount.min(edge_len[i] / -rate);
+            }
+        }
+        if amount >= max_amount * (1.0 - 1e-9) {
+            return Err(format!(
+                "inset: amount {amount} does not fit face {fi} (a uniform border on it must be narrower than {max_amount:.6})"
+            ));
+        }
 
         let mut inner_verts: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
-        for &vi in &f.verts {
+        for (i, &vi) in f.verts.iter().enumerate() {
             let p = mesh.verts[vi];
-            let np = p.lerp(c, frac) + nrm * depth;
+            let np = p + corner[i] * amount + nrm * depth;
             inner_verts.push(out.add_vert(np));
         }
         // Rim quads

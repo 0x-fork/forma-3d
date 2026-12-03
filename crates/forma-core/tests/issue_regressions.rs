@@ -308,3 +308,57 @@ fn hunt_cut_or_intersect_with_empty_true_result_never_returns_a_skin() {
     let err = s.boolean_parts("a", "b", BoolOp::Difference, true).expect_err("empty cut").to_string();
     assert!(err.contains("empty result"), "{err}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #25: inset(amt) moved vertices by a clamped centroid fraction.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn issue25_inset_border_is_exactly_amount_wide_on_every_side() {
+    use forma_core::selector::FaceSelector;
+    // 4 x 1 top face, border 0.3, floor 0.5 down: the floor is exactly 3.4 x 0.4 and the rim
+    // slopes from the face outline to it, so the pocket is a prismatoid.
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("p", 4.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 0.5)).unwrap();
+    let inv = s.inset("p", &FaceSelector::Top, 0.3, -0.5).unwrap();
+    let expect_vol = 4.0 - 0.5 / 6.0 * (4.0 * 1.0 + 4.0 * (3.7 * 0.7) + 3.4 * 0.4);
+    assert!((inv.volume - expect_vol).abs() < 1e-9, "vol {} expected {expect_vol}", inv.volume);
+    let sec = s.section_z("p", 0.75).unwrap();
+    // Half way down the opening is 3.7 x 0.7: wall area 1.41 (the issue measured 0.56).
+    assert!((sec.area - (4.0 - 3.7 * 0.7)).abs() < 1e-6, "wall area {} expected {}", sec.area, 4.0 - 3.7 * 0.7);
+
+    // The inner face corners sit exactly 0.3 from both adjacent edges.
+    let m = s.get_part("p").unwrap();
+    let inner: Vec<Vec3> = m
+        .faces
+        .iter()
+        .filter(|f| f.has_tag("inner"))
+        .flat_map(|f| f.verts.iter().map(|&v| m.verts[v]))
+        .collect();
+    assert_eq!(inner.len(), 4);
+    for p in inner {
+        assert!((p.x.abs() - 1.7).abs() < 1e-12 && (p.y.abs() - 0.2).abs() < 1e-12, "{p:?}");
+    }
+
+    // A tiny amount stays tiny (it used to be raised to 2% of the face).
+    let b = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
+    let tiny = forma_core::ops::inset_faces(&b, &FaceSelector::Top, 1e-4, 0.0, 2).unwrap();
+    let max_x = tiny.faces.iter().filter(|f| f.has_tag("inner")).flat_map(|f| f.verts.iter().map(|&v| tiny.verts[v].x)).fold(0.0, f64::max);
+    assert!((max_x - (1.0 - 1e-4)).abs() < 1e-12, "inner corner x {max_x}");
+}
+
+#[test]
+fn issue25_inset_that_cannot_fit_or_is_not_positive_is_an_error() {
+    use forma_core::selector::FaceSelector;
+    let b = forma_core::primitives::make_box(4.0, 1.0, 1.0, 1);
+    // 0.5 would close the 1-wide face completely; it used to be clamped silently.
+    let err = forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.5, 0.0, 2).unwrap_err();
+    assert!(err.starts_with("inset:") && err.contains("does not fit") && err.contains("0.5"), "{err}");
+    assert!(forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.49, 0.0, 2).is_ok());
+    for bad in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+        let e = forma_core::ops::inset_faces(&b, &FaceSelector::Top, bad, 0.0, 2).unwrap_err();
+        assert!(e.starts_with("inset: amount"), "{bad}: {e}");
+    }
+    assert!(forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.1, f64::NAN, 2).is_err());
+}
