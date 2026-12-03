@@ -167,6 +167,16 @@ Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_B
 
 ---
 
+## Contributing & Roadmap
+
+Contributions are welcome! Start here:
+
+- **Contributor Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md) — build/test commands, crate layout, non-negotiable binary/token/manifold budgets, and design-review process.
+- **Public Roadmap:** [`ROADMAP.md`](ROADMAP.md) — what works today, planned core improvements, opt-in zero-bloat addons, and companion-app boundaries.
+- **Blueprints & RFCs:** [`contribute/`](contribute/README.md) — detailed specs for [`forma-print`](contribute/forma-print.md) (3D printing DFM & multi-color `.3mf`), [`forma-ue`](contribute/forma-ue.md) (UE5 / OpenUSD), [`craftsmanship`](contribute/craftsmanship.md), and [`retopo`](contribute/retopo.md).
+
+---
+
 ## License
 
 GNU General Public License v3.0 or later (`GPL-3.0-or-later`) — see [`LICENSE`](LICENSE).
