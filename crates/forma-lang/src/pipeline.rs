@@ -1073,7 +1073,12 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing width"))?
                     .as_num(&ctx)?;
                 let segs = kw.get("segs").or_else(|| kw.get("segments")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as usize;
-                forma_core::ops::bevel_edges(&mesh, &sel, w, segs, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let (out, warn) = forma_core::ops::bevel_edges_with_warning(&mesh, &sel, w, segs, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(msg) = warn {
+                    self.scene.push_warning(msg);
+                }
+                Ok(out)
             }
             "shell" => {
                 let t = kw

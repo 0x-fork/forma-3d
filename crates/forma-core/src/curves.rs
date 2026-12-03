@@ -101,7 +101,7 @@ pub fn eval_nurbs_3d(ctrl: &[Vec3], weights: Option<&[f64]>, degree: usize, segs
     Ok(out)
 }
 
-fn poly_area_2d(pts: &[(f64, f64)]) -> f64 {
+pub(crate) fn poly_area_2d(pts: &[(f64, f64)]) -> f64 {
     let n = pts.len();
     let mut a = 0.0;
     for i in 0..n {
@@ -123,7 +123,7 @@ fn pt_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> b
     c1 >= -1e-11 && c2 >= -1e-11 && c3 >= -1e-11
 }
 
-fn segs_properly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+pub(crate) fn segs_properly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
     let d1 = cross2d(a, b, c);
     let d2 = cross2d(a, b, d);
     let d3 = cross2d(c, d, a);

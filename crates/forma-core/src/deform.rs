@@ -89,7 +89,7 @@ pub fn solidify_mesh(
     open_top: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if thickness.abs() < 1e-6 {
+    if thickness.abs() < 1e-9 {
         return Err("solidify thickness must be non-zero".into());
     }
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
@@ -103,7 +103,8 @@ pub fn solidify_mesh(
         if open_top {
             let n = mesh.face_normal(fi);
             let z_avg = f.verts.iter().map(|&vi| mesh.verts[vi].z).sum::<f64>() / (f.verts.len().max(1) as f64);
-            if n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol {
+            let all_at_top = f.verts.iter().all(|&vi| (mesh.verts[vi].z - bb.max.z).abs() < z_tol);
+            if (n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol) || (n.len_sq() < 1e-12 && all_at_top) {
                 continue;
             }
         }
@@ -180,6 +181,7 @@ pub fn solidify_mesh(
 
     // Track directed boundary edges of the kept face set so we bridge the rim cleanly
     let mut dir_count: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut has_pinched_face = false;
     for &fi in &keep_faces {
         let f = &mesh.faces[fi];
         let k = f.verts.len();
@@ -204,7 +206,14 @@ pub fn solidify_mesh(
         if orig_n.len_sq() > 1e-12 {
             let out_n = out.face_normal(ofi);
             let in_n = out.face_normal(ifi);
-            if out_n.dot(orig_n) <= 1e-4 || (-in_n).dot(orig_n) <= 1e-4 {
+            if out_n.dot(orig_n) <= 1e-4 {
+                return Err(format!(
+                    "solidify thickness ({thickness}) inverts outer offset faces / self-intersects; reduce thickness"
+                ));
+            }
+            if in_n.len_sq() < 1e-12 {
+                has_pinched_face = true;
+            } else if (-in_n).dot(orig_n) <= 1e-4 {
                 return Err(format!(
                     "solidify thickness ({thickness}) inverts offset faces / self-intersects; reduce thickness"
                 ));
@@ -228,6 +237,11 @@ pub fn solidify_mesh(
             // Outer face uses (oa -> ob), inner reversed face uses (ib -> ia), so rim uses (ob -> oa -> ia -> ib)
             out.add_face(smallvec![ob, oa, ia, ib], op_id, Some("rim"));
         }
+    }
+
+    if has_pinched_face {
+        let tol = (bb.size().len() * 1e-7).clamp(1e-9, 1e-6);
+        out.weld_and_clean(tol);
     }
 
     out.ensure_outward_winding();

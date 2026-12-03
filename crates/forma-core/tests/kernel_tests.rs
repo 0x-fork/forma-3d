@@ -858,3 +858,103 @@ fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
         assert!(cinv.is_valid_solid() && cinv.genus == 0, "Issue #11 loft cut SUB={sub}: {cinv:?}");
     }
 }
+
+#[test]
+fn test_issue_34_shell_preserves_walls_on_notches_and_holes() {
+    // 1. L-shaped tray: outline area=5, inward 0.1 offset area=3.84 -> wall section=1.16, vol=1.544
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_extrude_2d(
+        "l_tray",
+        &[(0.0, 0.0), (3.0, 0.0), (3.0, 1.0), (1.0, 1.0), (1.0, 3.0), (0.0, 3.0)],
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    let l_inv = s.shell("l_tray", 0.1, true).unwrap();
+    assert!(l_inv.is_valid_solid(), "l_tray invalid: {l_inv:?}");
+    assert!((l_inv.volume - 1.544).abs() < 1e-3, "l_tray vol={}, expected 1.544", l_inv.volume);
+    let l_sec = s.section_z("l_tray", 0.5).unwrap();
+    assert_eq!(l_sec.loops, 2, "l_tray section at z=0.5 should have outer+inner loop, got {:?}", l_sec);
+    assert!((l_sec.area - 1.16).abs() < 1e-3, "l_tray section area={}, expected 1.16", l_sec.area);
+
+    // 2. U-shaped tray: outline area=8, inward 0.1 offset area=5.8 -> wall section=2.2, vol=2.384 (Wait: 8*0.1 + (8-5.8)*0.9 = 2.78? Let's verify U-tray area!)
+    // U-shape [(0,0),(4,0),(4,3),(3,3),(3,1),(1,1),(1,3),(0,3)] has area = 4*3 - 2*2 = 8; inward 0.1 offset has exact volume 2.384!
+    s.add_extrude_2d(
+        "u_tray",
+        &[
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 3.0),
+            (3.0, 3.0),
+            (3.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 3.0),
+            (0.0, 3.0),
+        ],
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    let u_inv = s.shell("u_tray", 0.1, true).unwrap();
+    assert!(u_inv.is_valid_solid(), "u_tray invalid: {u_inv:?}");
+    assert!((u_inv.volume - 2.384).abs() < 1e-3, "u_tray vol={}, expected 2.384", u_inv.volume);
+
+    // 3. Box with a through-hole: 4x4x1 minus cyl(r=0.5), shelled by 0.1 -> ~3.237 with 0.1 wall around hole
+    s.add_box("holed", 4.0, 4.0, 1.0, Vec3::ZERO).unwrap();
+    s.add_cyl("hole", 0.5, 3.0, 32, Vec3::ZERO, 'z').unwrap();
+    s.boolean_parts("holed", "hole", BoolOp::Difference, false).unwrap();
+    let h_inv = s.shell("holed", 0.1, true).unwrap();
+    assert!(h_inv.is_valid_solid() && h_inv.genus == 1, "holed shell invalid: {h_inv:?}");
+    assert!((h_inv.volume - 3.231).abs() < 0.01, "holed shell vol={}, expected ~3.231", h_inv.volume);
+    let h_sec = s.section_z("holed", 0.0).unwrap();
+    assert_eq!(h_sec.loops, 4, "expected 4 loops (outer box, cavity wall, hole wall, bore), got {:?}", h_sec);
+
+    // 4. Plain box(4,4,1) control: vol=3.004
+    s.add_box("plain", 4.0, 4.0, 1.0, Vec3::ZERO).unwrap();
+    let p_inv = s.shell("plain", 0.1, true).unwrap();
+    assert!(p_inv.is_valid_solid());
+    assert!((p_inv.volume - 3.004).abs() < 1e-3, "plain vol={}, expected 3.004", p_inv.volume);
+}
+
+#[test]
+fn test_issue_35_bevel_vertical_after_hole_cut_and_curved_wall_guard() {
+    // 1. Cut hole first, then bevel(vertical, 0.2, segs=3) -> must match bevel-first cut-second
+    let mut s_after = Scene::new();
+    s_after.strict_manifold = true;
+    s_after.add_box("a", 4.0, 2.0, 0.4, Vec3::ZERO).unwrap();
+    s_after.add_cyl("h", 0.5, 1.0, 32, Vec3::ZERO, 'z').unwrap();
+    s_after.boolean_parts("a", "h", BoolOp::Difference, false).unwrap();
+    let inv_after = s_after.bevel("a", &EdgeSelector::Vertical, 0.2, 3).unwrap();
+
+    let mut s_before = Scene::new();
+    s_before.strict_manifold = true;
+    s_before.add_box("a", 4.0, 2.0, 0.4, Vec3::ZERO).unwrap();
+    s_before.bevel("a", &EdgeSelector::Vertical, 0.2, 3).unwrap();
+    s_before.add_cyl("h", 0.5, 1.0, 32, Vec3::ZERO, 'z').unwrap();
+    let inv_before = s_before.boolean_parts("a", "h", BoolOp::Difference, false).unwrap();
+
+    assert!(inv_after.is_valid_solid() && inv_after.genus == 1, "inv_after={inv_after:?}");
+    assert!(
+        (inv_after.volume - inv_before.volume).abs() < 1e-3,
+        "cut-then-bevel vol={} vs bevel-then-cut vol={}",
+        inv_after.volume,
+        inv_before.volume
+    );
+    let sec = s_after.section_z("a", 0.0).unwrap();
+    assert_eq!(sec.loops, 2, "expected outer + hole loop, got {:?}", sec);
+
+    // 2. Curved 32-gon vertical cylinder must not be chewed up by EdgeSelector::Vertical
+    let mut s_cyl = Scene::new();
+    s_cyl.add_cyl("c", 1.0, 0.4, 32, Vec3::ZERO, 'z').unwrap();
+    assert!(
+        s_cyl.bevel("c", &EdgeSelector::Vertical, 0.1, 1).is_err(),
+        "smooth cylinder has no sharp vertical corners to bevel"
+    );
+
+    // 3. Fallback general polyhedron bevel with segs > 1 emits warning via bevel_edges_with_warning
+    let b = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
+    let (res, warn) = forma_core::ops::bevel_edges_with_warning(&b, &EdgeSelector::All, 0.3, 4, 2).unwrap();
+    assert!(MeshInvariants::compute(&res).is_valid_solid());
+    assert!(warn.is_some_and(|w| w.contains("fell back to 1-segment chamfer")));
+}
