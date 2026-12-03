@@ -16,8 +16,8 @@ fn print_help() {
         "forma 0.4.2 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
-           forma render [--size 512] --out preview.png [file|-]\n\
+           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
+           forma render [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--gbnf]\n\
            forma --help\n\
@@ -137,6 +137,7 @@ fn main() {
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
+    let mut render_view: String = "quad".into();
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -189,6 +190,14 @@ fn main() {
                     process::exit(2);
                 }
                 render_size = args[i + 1].parse().unwrap_or(512);
+                i += 2;
+            }
+            "--view" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso)");
+                    process::exit(2);
+                }
+                render_view = args[i + 1].clone();
                 i += 2;
             }
             "--strict" => {
@@ -257,7 +266,7 @@ fn main() {
                 }
             }
             if let Some(ref png) = render_path {
-                if let Err(e) = scene.render_preview(png, None, render_size) {
+                if let Err(e) = scene.render_preview_view(png, None, render_size, &render_view) {
                     eprintln!("ERR: render failed: {e}");
                     process::exit(1);
                 }

@@ -118,18 +118,23 @@ impl PolyMesh {
     }
 
     /// Compute per-face-corner shading normals respecting `smooth_angle_deg` and `weighted_normals`.
-    /// When `smooth_angle_deg` is `None`, returns exact flat face normals (100% backward compatible).
+    /// When `smooth_angle_deg` is `None`, returns flat face normals with guaranteed unit-length
+    /// fallback from incident non-degenerate faces on collinear/micro-sliver faces.
     pub fn compute_corner_normals(&self) -> Vec<Vec<Vec3>> {
         let nf = self.faces.len();
         let face_n: Vec<Vec3> = (0..nf).map(|fi| self.face_normal(fi)).collect();
-        let Some(angle_deg) = self.smooth_angle_deg else {
+        let any_degen = face_n.iter().any(|n| n.len_sq() <= 1e-18);
+
+        if self.smooth_angle_deg.is_none() && !any_degen {
             return (0..nf)
                 .map(|fi| vec![face_n[fi]; self.faces[fi].verts.len()])
                 .collect();
-        };
+        }
 
-        let cos_thresh = angle_deg.clamp(0.0, 180.0).to_radians().cos();
-        let face_area: Vec<f64> = if self.weighted_normals {
+        let cos_thresh = self
+            .smooth_angle_deg
+            .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
+        let face_area: Vec<f64> = if self.weighted_normals || any_degen {
             (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect()
         } else {
             vec![1.0; nf]
@@ -144,34 +149,73 @@ impl PolyMesh {
             }
         }
 
+        let incident_fallback = |vi: usize| -> Vec3 {
+            let mut acc = Vec3::ZERO;
+            if vi < v_faces.len() {
+                for &(nfi, _) in &v_faces[vi] {
+                    let fn1 = face_n[nfi];
+                    if fn1.len_sq() > 1e-18 {
+                        acc += fn1 * face_area[nfi];
+                    }
+                }
+            }
+            acc
+        };
+
         let mut out = Vec::with_capacity(nf);
         for (fi, f) in self.faces.iter().enumerate() {
             let fn0 = face_n[fi];
+            let fn0_valid = fn0.len_sq() > 1e-18;
             let mut cn = Vec::with_capacity(f.verts.len());
             for &vi in &f.verts {
                 let mut acc = Vec3::ZERO;
-                if vi < v_faces.len() {
-                    for &(nfi, nci) in &v_faces[vi] {
-                        let fn1 = face_n[nfi];
-                        if fn0.dot(fn1) >= cos_thresh - 1e-6 {
-                            let mut w = face_area[nfi];
-                            // Multiply by corner opening angle at vertex vi for exact angle+area weighting
-                            let nf_verts = &self.faces[nfi].verts;
-                            let k = nf_verts.len();
-                            if k >= 3 {
-                                let p = self.verts[nf_verts[nci]];
-                                let prev = self.verts[nf_verts[(nci + k - 1) % k]];
-                                let next = self.verts[nf_verts[(nci + 1) % k]];
-                                let e1 = (prev - p).normalized();
-                                let e2 = (next - p).normalized();
-                                let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
-                                w *= ang;
+                if let Some(ct) = cos_thresh {
+                    if fn0_valid && vi < v_faces.len() {
+                        for &(nfi, nci) in &v_faces[vi] {
+                            let fn1 = face_n[nfi];
+                            if fn1.len_sq() > 1e-18 && fn0.dot(fn1) >= ct - 1e-6 {
+                                let mut w = if self.weighted_normals { face_area[nfi] } else { 1.0 };
+                                // Multiply by corner opening angle at vertex vi for exact angle+area weighting
+                                let nf_verts = &self.faces[nfi].verts;
+                                let k = nf_verts.len();
+                                if k >= 3 {
+                                    let p = self.verts[nf_verts[nci]];
+                                    let prev = self.verts[nf_verts[(nci + k - 1) % k]];
+                                    let next = self.verts[nf_verts[(nci + 1) % k]];
+                                    let e1 = (prev - p).normalized();
+                                    let e2 = (next - p).normalized();
+                                    let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+                                    w *= ang;
+                                }
+                                acc += fn1 * w;
                             }
-                            acc += fn1 * w;
                         }
                     }
+                } else if fn0_valid {
+                    acc = fn0;
                 }
-                let n = if acc.len_sq() > 1e-14 { acc.normalized() } else { fn0 };
+
+                let n = if acc.len_sq() > 1e-18 {
+                    acc.normalized()
+                } else if fn0_valid {
+                    fn0.normalized()
+                } else {
+                    // Degenerate/collinear sliver face: inherit unit normal from incident valid faces
+                    let fb = incident_fallback(vi);
+                    if fb.len_sq() > 1e-18 {
+                        fb.normalized()
+                    } else {
+                        let mut face_fb = Vec3::ZERO;
+                        for &ovi in &f.verts {
+                            face_fb += incident_fallback(ovi);
+                        }
+                        if face_fb.len_sq() > 1e-18 {
+                            face_fb.normalized()
+                        } else {
+                            Vec3::Z
+                        }
+                    }
+                };
                 cn.push(n);
             }
             out.push(cn);
@@ -279,17 +323,23 @@ impl PolyMesh {
         bb
     }
 
-    /// Newell's method for robust polygon normal.
+    /// Origin-shifted Newell's method for translation-invariant, robust polygon normal.
     pub fn face_normal(&self, fi: usize) -> Vec3 {
         let fv = &self.faces[fi].verts;
         let n = fv.len();
         if n < 3 {
             return Vec3::ZERO;
         }
+        let origin = self.verts[fv[0]];
+        if n == 3 {
+            let e1 = self.verts[fv[1]] - origin;
+            let e2 = self.verts[fv[2]] - origin;
+            return e1.cross(e2).normalized();
+        }
         let mut norm = Vec3::ZERO;
         for i in 0..n {
-            let a = self.verts[fv[i]];
-            let b = self.verts[fv[(i + 1) % n]];
+            let a = self.verts[fv[i]] - origin;
+            let b = self.verts[fv[(i + 1) % n]] - origin;
             norm.x += (a.y - b.y) * (a.z + b.z);
             norm.y += (a.z - b.z) * (a.x + b.x);
             norm.z += (a.x - b.x) * (a.y + b.y);

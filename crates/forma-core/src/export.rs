@@ -22,8 +22,45 @@ fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
     }
 }
 
-/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O).
-pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
+#[inline]
+fn normalize_f32_unit(n: [f32; 3], fallback: [f32; 3], yup: bool) -> [f32; 3] {
+    if n[0].is_finite() && n[1].is_finite() && n[2].is_finite() {
+        let l2 = (n[0] as f64) * (n[0] as f64) + (n[1] as f64) * (n[1] as f64) + (n[2] as f64) * (n[2] as f64);
+        if l2 > 1e-12 {
+            let inv = 1.0 / l2.sqrt();
+            return [(n[0] as f64 * inv) as f32, (n[1] as f64 * inv) as f32, (n[2] as f64 * inv) as f32];
+        }
+    }
+    if fallback[0].is_finite() && fallback[1].is_finite() && fallback[2].is_finite() {
+        let l2 = (fallback[0] as f64) * (fallback[0] as f64)
+            + (fallback[1] as f64) * (fallback[1] as f64)
+            + (fallback[2] as f64) * (fallback[2] as f64);
+        if l2 > 1e-12 {
+            let inv = 1.0 / l2.sqrt();
+            return [
+                (fallback[0] as f64 * inv) as f32,
+                (fallback[1] as f64 * inv) as f32,
+                (fallback[2] as f64 * inv) as f32,
+            ];
+        }
+    }
+    if yup { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+}
+
+struct PackedGlbPrim {
+    gid: usize,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+}
+
+/// Build per-material-group compacted, unconditionally welded triangle primitives with
+/// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
+fn pack_glb_primitives(mesh: &PolyMesh, yup: bool) -> Vec<PackedGlbPrim> {
+    use std::collections::HashMap;
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
             [p.x as f32, p.z as f32, (-p.y) as f32]
@@ -34,150 +71,216 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
 
     let has_mats = !mesh.materials.is_empty();
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
-    let est_tris = mesh.faces.len() * 2;
     let corner_normals = mesh.compute_corner_normals();
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_tris * 3);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_tris * 3);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_tris * 3);
-    let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
-    if num_groups == 1 {
-        group_indices[0].reserve(est_tris * 3);
+
+    type WeldKey = ([i64; 3], [i64; 3], [u32; 2]);
+    struct GroupBuilder {
+        positions: Vec<[f32; 3]>,
+        normals: Vec<[f32; 3]>,
+        uvs: Vec<[f32; 2]>,
+        indices: Vec<u32>,
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+        cache: HashMap<WeldKey, u32>,
     }
 
-    let mut bmin = [f32::INFINITY; 3];
-    let mut bmax = [f32::NEG_INFINITY; 3];
-
-    let use_weld = mesh.smooth_angle_deg.is_some() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
-    let mut vert_cache: std::collections::HashMap<([i32; 3], [i32; 3], [i32; 2]), u32> = if use_weld {
-        std::collections::HashMap::with_capacity(mesh.verts.len() * 2)
-    } else {
-        std::collections::HashMap::new()
-    };
+    let mut groups: Vec<GroupBuilder> = (0..num_groups)
+        .map(|_| GroupBuilder {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            bmin: [f32::INFINITY; 3],
+            bmax: [f32::NEG_INFINITY; 3],
+            cache: HashMap::new(),
+        })
+        .collect();
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
         let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
-        let idxs = &mut group_indices[gid];
+        let grp = &mut groups[gid];
         let has_face_uvs = f.uvs.len() == f.verts.len();
         let cn = &corner_normals[fi];
 
         for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-            for ci in [ca, cb, cc] {
+            let va = mesh.verts[f.verts[ca]];
+            let vb = mesh.verts[f.verts[cb]];
+            let vc = mesh.verts[f.verts[cc]];
+            let tri_n = (vb - va).cross(vc - va).normalized();
+            let fallback_n = if tri_n.len_sq() > 1e-18 {
+                conv(tri_n)
+            } else {
+                conv(raw_n)
+            };
+            let proj_n = if raw_n.len_sq() > 1e-18 {
+                raw_n
+            } else if tri_n.len_sq() > 1e-18 {
+                tri_n
+            } else {
+                cn[ca]
+            };
+
+            let mut tri_idx = [0u32; 3];
+            for (slot, ci) in [ca, cb, cc].into_iter().enumerate() {
                 let vi = f.verts[ci];
                 let v = mesh.verts[vi];
                 let p = conv(v);
-                let n = conv(cn[ci]);
-                let uv = if has_face_uvs { f.uvs[ci] } else { triplanar_uv(v, raw_n) };
-                for k in 0..3 {
-                    bmin[k] = bmin[k].min(p[k]);
-                    bmax[k] = bmax[k].max(p[k]);
-                }
-                if use_weld {
-                    let key = (
-                        [(p[0] * 1e5).round() as i32, (p[1] * 1e5).round() as i32, (p[2] * 1e5).round() as i32],
-                        [(n[0] * 1e4).round() as i32, (n[1] * 1e4).round() as i32, (n[2] * 1e4).round() as i32],
-                        [(uv[0] * 1e5).round() as i32, (uv[1] * 1e5).round() as i32],
-                    );
-                    let idx = *vert_cache.entry(key).or_insert_with(|| {
-                        let id = positions.len() as u32;
-                        positions.push(p);
-                        normals.push(n);
-                        uvs.push(uv);
-                        id
-                    });
-                    idxs.push(idx);
+                let n = normalize_f32_unit(conv(cn[ci]), fallback_n, yup);
+                let uv = if has_face_uvs {
+                    let u = f.uvs[ci];
+                    [
+                        if u[0].is_finite() { u[0] } else { 0.0 },
+                        if u[1].is_finite() { u[1] } else { 0.0 },
+                    ]
                 } else {
-                    let id = positions.len() as u32;
-                    positions.push(p);
-                    normals.push(n);
-                    uvs.push(uv);
-                    idxs.push(id);
-                }
+                    triplanar_uv(v, proj_n)
+                };
+                let uv_bits = |x: f32| -> u32 {
+                    if x == 0.0 { 0 } else { x.to_bits() }
+                };
+                let key = (
+                    [
+                        (p[0] as f64 * 1e6).round() as i64,
+                        (p[1] as f64 * 1e6).round() as i64,
+                        (p[2] as f64 * 1e6).round() as i64,
+                    ],
+                    [
+                        (n[0] as f64 * 1e4).round() as i64,
+                        (n[1] as f64 * 1e4).round() as i64,
+                        (n[2] as f64 * 1e4).round() as i64,
+                    ],
+                    [uv_bits(uv[0]), uv_bits(uv[1])],
+                );
+                let idx = *grp.cache.entry(key).or_insert_with(|| {
+                    let id = grp.positions.len() as u32;
+                    for (k, &coord) in p.iter().enumerate() {
+                        grp.bmin[k] = grp.bmin[k].min(coord);
+                        grp.bmax[k] = grp.bmax[k].max(coord);
+                    }
+                    grp.positions.push(p);
+                    grp.normals.push(n);
+                    grp.uvs.push(uv);
+                    id
+                });
+                tri_idx[slot] = idx;
+            }
+            if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
+                grp.indices.extend_from_slice(&tri_idx);
             }
         }
     }
 
-    if positions.is_empty() {
+    groups
+        .into_iter()
+        .enumerate()
+        .filter(|(_, g)| !g.indices.is_empty() && !g.positions.is_empty())
+        .map(|(gid, g)| PackedGlbPrim {
+            gid,
+            positions: g.positions,
+            normals: g.normals,
+            uvs: g.uvs,
+            indices: g.indices,
+            bmin: g.bmin,
+            bmax: g.bmax,
+        })
+        .collect()
+}
+
+/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O).
+pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
+    let has_mats = !mesh.materials.is_empty();
+    let prims = pack_glb_primitives(mesh, yup);
+    if prims.is_empty() {
         return Err("cannot export empty mesh to GLB".into());
     }
 
-    // Build BIN chunk: positions | normals | uvs | indices_group_0 | indices_group_1 ...
-    let pos_bytes_len = positions.len() * 12;
-    let nrm_bytes_len = normals.len() * 12;
-    let uv_bytes_len = uvs.len() * 8;
-    let total_idx_count: usize = group_indices.iter().map(|g| g.len()).sum();
-    let mut bin = Vec::with_capacity(pos_bytes_len + nrm_bytes_len + uv_bytes_len + total_idx_count * 4 + 8);
-    for p in &positions {
-        bin.extend_from_slice(&p[0].to_le_bytes());
-        bin.extend_from_slice(&p[1].to_le_bytes());
-        bin.extend_from_slice(&p[2].to_le_bytes());
-    }
-    let nrm_offset = bin.len();
-    for n in &normals {
-        bin.extend_from_slice(&n[0].to_le_bytes());
-        bin.extend_from_slice(&n[1].to_le_bytes());
-        bin.extend_from_slice(&n[2].to_le_bytes());
-    }
-    let uv_offset = bin.len();
-    for uv in &uvs {
-        bin.extend_from_slice(&uv[0].to_le_bytes());
-        bin.extend_from_slice(&uv[1].to_le_bytes());
-    }
-
-    // Emit index slices for each non-empty material group
-    let mut idx_views: Vec<(usize, usize, usize, usize)> = Vec::new(); // (gid, byte_offset, byte_len, count)
-    for (gid, idxs) in group_indices.iter().enumerate() {
-        if idxs.is_empty() {
-            continue;
-        }
-        let off = bin.len();
-        for &i in idxs {
-            bin.extend_from_slice(&i.to_le_bytes());
-        }
-        idx_views.push((gid, off, idxs.len() * 4, idxs.len()));
-    }
-    while bin.len() % 4 != 0 {
-        bin.push(0);
-    }
-
-    // Direct JSON serialization (zero serde_json::Value DOM allocation)
+    let est_bytes: usize = prims
+        .iter()
+        .map(|p| p.positions.len() * 32 + p.indices.len() * 4 + 16)
+        .sum();
+    let mut bin = Vec::with_capacity(est_bytes);
+    let mut bviews_json = String::new();
+    let mut accs_json = String::new();
     let mut prims_json = String::new();
-    let mut bviews_json = format!(
-        r#"{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}}"#,
-        pos_bytes_len, nrm_offset, nrm_bytes_len, uv_offset, uv_bytes_len
-    );
-    let mut accs_json = format!(
-        r#"{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":1,"componentType":5126,"count":{},"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":{},"type":"VEC2"}}"#,
-        positions.len(),
-        bmin[0], bmin[1], bmin[2],
-        bmax[0], bmax[1], bmax[2],
-        normals.len(),
-        uvs.len(),
-    );
+    let mut bv_idx = 0usize;
+    let mut acc_idx = 0usize;
 
-    for (k, &(gid, off, blen, cnt)) in idx_views.iter().enumerate() {
-        let bv_idx = 3 + k;
-        let acc_idx = 3 + k;
-        bviews_json.push_str(&format!(
-            r#",{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}"#,
-            off, blen
-        ));
-        accs_json.push_str(&format!(
-            r#",{{"bufferView":{},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
-            bv_idx, cnt
-        ));
+    for (k, p) in prims.iter().enumerate() {
+        while (bin.len() & 3) != 0 {
+            bin.push(0);
+        }
+        let pos_off = bin.len();
+        for v in &p.positions {
+            bin.extend_from_slice(&v[0].to_le_bytes());
+            bin.extend_from_slice(&v[1].to_le_bytes());
+            bin.extend_from_slice(&v[2].to_le_bytes());
+        }
+        let pos_blen = p.positions.len() * 12;
+
+        let nrm_off = bin.len();
+        for n in &p.normals {
+            bin.extend_from_slice(&n[0].to_le_bytes());
+            bin.extend_from_slice(&n[1].to_le_bytes());
+            bin.extend_from_slice(&n[2].to_le_bytes());
+        }
+        let nrm_blen = p.normals.len() * 12;
+
+        let uv_off = bin.len();
+        for uv in &p.uvs {
+            bin.extend_from_slice(&uv[0].to_le_bytes());
+            bin.extend_from_slice(&uv[1].to_le_bytes());
+        }
+        let uv_blen = p.uvs.len() * 8;
+
+        let idx_off = bin.len();
+        let use_u16 = p.positions.len() < u16::MAX as usize;
+        let (idx_ctype, idx_blen) = if use_u16 {
+            for &ix in &p.indices {
+                bin.extend_from_slice(&(ix as u16).to_le_bytes());
+            }
+            (5123u32, p.indices.len() * 2)
+        } else {
+            for &ix in &p.indices {
+                bin.extend_from_slice(&ix.to_le_bytes());
+            }
+            (5125u32, p.indices.len() * 4)
+        };
+        while (bin.len() & 3) != 0 {
+            bin.push(0);
+        }
+
         if k > 0 {
+            bviews_json.push(',');
+            accs_json.push(',');
             prims_json.push(',');
         }
+        let (pos_bv, nrm_bv, uv_bv, idx_bv) = (bv_idx, bv_idx + 1, bv_idx + 2, bv_idx + 3);
+        let (pos_acc, nrm_acc, uv_acc, idx_acc) = (acc_idx, acc_idx + 1, acc_idx + 2, acc_idx + 3);
+        bv_idx += 4;
+        acc_idx += 4;
+
+        bviews_json.push_str(&format!(
+            r#"{{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_blen},"target":34962}},{{"buffer":0,"byteOffset":{nrm_off},"byteLength":{nrm_blen},"target":34962}},{{"buffer":0,"byteOffset":{uv_off},"byteLength":{uv_blen},"target":34962}},{{"buffer":0,"byteOffset":{idx_off},"byteLength":{idx_blen},"target":34963}}"#
+        ));
+        accs_json.push_str(&format!(
+            r#"{{"bufferView":{pos_bv},"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":{nrm_bv},"componentType":5126,"count":{},"type":"VEC3"}},{{"bufferView":{uv_bv},"componentType":5126,"count":{},"type":"VEC2"}},{{"bufferView":{idx_bv},"componentType":{idx_ctype},"count":{},"type":"SCALAR"}}"#,
+            p.positions.len(),
+            p.bmin[0], p.bmin[1], p.bmin[2],
+            p.bmax[0], p.bmax[1], p.bmax[2],
+            p.normals.len(),
+            p.uvs.len(),
+            p.indices.len(),
+        ));
+
         if has_mats {
             prims_json.push_str(&format!(
-                r#"{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":{},"material":{},"mode":4}}"#,
-                acc_idx, gid
+                r#"{{"attributes":{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"TEXCOORD_0":{uv_acc}}},"indices":{idx_acc},"material":{},"mode":4}}"#,
+                p.gid
             ));
         } else {
             prims_json.push_str(&format!(
-                r#"{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":{},"mode":4}}"#,
-                acc_idx
+                r#"{{"attributes":{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"TEXCOORD_0":{uv_acc}}},"indices":{idx_acc},"mode":4}}"#,
             ));
         }
     }
@@ -264,81 +367,57 @@ pub fn write_scene_glb_bytes(
         } else {
             let mesh = arc_mesh.as_ref();
             let has_mats = !mesh.materials.is_empty();
-            let num_groups = if has_mats { mesh.materials.len() } else { 1 };
-            let corner_normals = mesh.compute_corner_normals();
-            let mut positions: Vec<[f32; 3]> = Vec::new();
-            let mut normals: Vec<[f32; 3]> = Vec::new();
-            let mut uvs: Vec<[f32; 2]> = Vec::new();
-            let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
-            let mut bmin = [f32::INFINITY; 3];
-            let mut bmax = [f32::NEG_INFINITY; 3];
-
-            for (fi, f) in mesh.faces.iter().enumerate() {
-                let raw_n = mesh.face_normal(fi);
-                let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
-                let has_uvs = f.uvs.len() == f.verts.len();
-                let cn = &corner_normals[fi];
-                for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-                    for ci in [ca, cb, cc] {
-                        let vi = f.verts[ci];
-                        let v = mesh.verts[vi];
-                        let p = conv(v);
-                        let n = conv(cn[ci]);
-                        let uv = if has_uvs { f.uvs[ci] } else { triplanar_uv(v, raw_n) };
-                        for k in 0..3 {
-                            bmin[k] = bmin[k].min(p[k]);
-                            bmax[k] = bmax[k].max(p[k]);
-                        }
-                        let id = positions.len() as u32;
-                        positions.push(p);
-                        normals.push(n);
-                        uvs.push(uv);
-                        group_indices[gid].push(id);
-                    }
-                }
-            }
-            if positions.is_empty() {
+            let packed = pack_glb_primitives(mesh, yup);
+            if packed.is_empty() {
                 continue;
             }
 
-            while bin.len() % 4 != 0 { bin.push(0); }
-            let pos_off = bin.len();
-            for p in &positions { for c in p { bin.extend_from_slice(&c.to_le_bytes()); } }
-            let pos_bv = bviews.len();
-            bviews.push(serde_json::json!({"buffer":0,"byteOffset":pos_off,"byteLength":positions.len()*12,"target":34962}));
-            let pos_acc = accessors.len();
-            accessors.push(serde_json::json!({"bufferView":pos_bv,"componentType":5126,"count":positions.len(),"type":"VEC3","min":bmin,"max":bmax}));
+            let mut prims: Vec<serde_json::Value> = Vec::with_capacity(packed.len());
+            for p in &packed {
+                while (bin.len() & 3) != 0 { bin.push(0); }
+                let pos_off = bin.len();
+                for v in &p.positions { for c in v { bin.extend_from_slice(&c.to_le_bytes()); } }
+                let pos_bv = bviews.len();
+                bviews.push(serde_json::json!({"buffer":0,"byteOffset":pos_off,"byteLength":p.positions.len()*12,"target":34962}));
+                let pos_acc = accessors.len();
+                accessors.push(serde_json::json!({"bufferView":pos_bv,"componentType":5126,"count":p.positions.len(),"type":"VEC3","min":p.bmin,"max":p.bmax}));
 
-            let nrm_off = bin.len();
-            for n in &normals { for c in n { bin.extend_from_slice(&c.to_le_bytes()); } }
-            let nrm_bv = bviews.len();
-            bviews.push(serde_json::json!({"buffer":0,"byteOffset":nrm_off,"byteLength":normals.len()*12,"target":34962}));
-            let nrm_acc = accessors.len();
-            accessors.push(serde_json::json!({"bufferView":nrm_bv,"componentType":5126,"count":normals.len(),"type":"VEC3"}));
+                let nrm_off = bin.len();
+                for n in &p.normals { for c in n { bin.extend_from_slice(&c.to_le_bytes()); } }
+                let nrm_bv = bviews.len();
+                bviews.push(serde_json::json!({"buffer":0,"byteOffset":nrm_off,"byteLength":p.normals.len()*12,"target":34962}));
+                let nrm_acc = accessors.len();
+                accessors.push(serde_json::json!({"bufferView":nrm_bv,"componentType":5126,"count":p.normals.len(),"type":"VEC3"}));
 
-            let uv_off = bin.len();
-            for uv in &uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
-            let uv_bv = bviews.len();
-            bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":uvs.len()*8,"target":34962}));
-            let uv_acc = accessors.len();
-            accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":uvs.len(),"type":"VEC2"}));
+                let uv_off = bin.len();
+                for uv in &p.uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
+                let uv_bv = bviews.len();
+                bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":p.uvs.len()*8,"target":34962}));
+                let uv_acc = accessors.len();
+                accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":p.uvs.len(),"type":"VEC2"}));
 
-            let mut prims: Vec<serde_json::Value> = Vec::new();
-            for (gid, idxs) in group_indices.iter().enumerate() {
-                if idxs.is_empty() { continue; }
                 let ioff = bin.len();
-                for &ix in idxs { bin.extend_from_slice(&ix.to_le_bytes()); }
+                let use_u16 = p.positions.len() < u16::MAX as usize;
+                let (ictype, iblen) = if use_u16 {
+                    for &ix in &p.indices { bin.extend_from_slice(&(ix as u16).to_le_bytes()); }
+                    (5123u32, p.indices.len() * 2)
+                } else {
+                    for &ix in &p.indices { bin.extend_from_slice(&ix.to_le_bytes()); }
+                    (5125u32, p.indices.len() * 4)
+                };
+                while (bin.len() & 3) != 0 { bin.push(0); }
                 let ibv = bviews.len();
-                bviews.push(serde_json::json!({"buffer":0,"byteOffset":ioff,"byteLength":idxs.len()*4,"target":34963}));
+                bviews.push(serde_json::json!({"buffer":0,"byteOffset":ioff,"byteLength":iblen,"target":34963}));
                 let iacc = accessors.len();
-                accessors.push(serde_json::json!({"bufferView":ibv,"componentType":5125,"count":idxs.len(),"type":"SCALAR"}));
+                accessors.push(serde_json::json!({"bufferView":ibv,"componentType":ictype,"count":p.indices.len(),"type":"SCALAR"}));
 
                 let mut prim = serde_json::json!({
                     "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc},
-                    "indices": iacc
+                    "indices": iacc,
+                    "mode": 4
                 });
                 if has_mats {
-                    let mat = &mesh.materials[gid];
+                    let mat = &mesh.materials[p.gid];
                     let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
                     let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                         let idx = gltf_materials.len();

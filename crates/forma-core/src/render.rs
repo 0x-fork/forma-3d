@@ -143,7 +143,8 @@ impl Framebuffer {
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
         let steps = dx.abs().max(dy.abs()).ceil() as i32;
-        if steps <= 0 || steps > 2048 {
+        let max_steps = (self.w.max(self.h) * 2).max(2048) as i32;
+        if steps <= 0 || steps > max_steps {
             return;
         }
         let inv = 1.0 / (steps as f32);
@@ -154,9 +155,9 @@ impl Framebuffer {
             if x < vp.0 || x >= vp.2 || y < vp.1 || y >= vp.3 {
                 continue;
             }
-            let z = p0[2] + (p1[2] - p0[2]) * t - 0.008;
+            let z = p0[2] + (p1[2] - p0[2]) * t - 0.0025;
             let pi = y as usize * self.w + x as usize;
-            if z <= self.zbuf[pi] + 0.002 {
+            if z <= self.zbuf[pi] + 0.001 {
                 let ci = pi * 3;
                 // Crisp dark blend
                 self.rgb[ci] = ((self.rgb[ci] as u16 * 3 + color[0] as u16 * 5) / 8) as u8;
@@ -169,12 +170,22 @@ impl Framebuffer {
     fn draw_label(&mut self, mut x: i32, y: i32, text: &str) {
         for ch in text.bytes() {
             let glyph: [u8; 5] = match ch {
+                b'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+                b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+                b'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+                b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
                 b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-                b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
-                b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+                b'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+                b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
                 b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-                b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+                b'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+                b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+                b'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
                 b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+                b'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+                b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+                b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+                b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
                 _ => [0; 5],
             };
             for (row, &bits) in glyph.iter().enumerate() {
@@ -208,18 +219,32 @@ impl OrthoCam {
     }
 }
 
-/// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
-/// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
-pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
-    let bytes = render_quad_png_bytes(mesh, size)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+fn project_view_bounds(verts: &[Vec3], cam: &OrthoCam) -> (f64, f64, f64, f64, f64, f64) {
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut d_min, mut d_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in verts {
+        let u = p.dot(cam.right);
+        let v = p.dot(cam.up);
+        let d = p.dot(cam.fwd);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+        d_min = d_min.min(d);
+        d_max = d_max.max(d);
+    }
+    (u_min, u_max, v_min, v_max, d_min, d_max)
 }
 
-/// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
-pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
+type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
+
+fn render_views_to_png(
+    mesh: &PolyMesh,
+    size: usize,
+    views: &[ViewSpec<'_>],
+    draw_crosshairs: bool,
+) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot render empty mesh".into());
     }
@@ -227,16 +252,15 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     let half = size / 2;
     let mut fb = Framebuffer::new(size, size);
 
-    let bb = mesh.aabb();
-    let center = bb.center();
-    let radius = (bb.size().len() * 0.5).max(1e-4);
-
     // Pre-extract triangles with normals & base colors
     let mut tris: Vec<([Vec3; 3], Vec3, [f32; 3])> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
+        if n.len_sq() <= 1e-18 {
+            continue;
+        }
         let base_rgb = if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
             [mat.color[0], mat.color[1], mat.color[2]]
         } else {
@@ -265,37 +289,33 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         let is_sharp = if inc.len() != 2 {
             true
         } else {
-            face_normals[inc[0]].dot(face_normals[inc[1]]) < cos_thresh
+            let n0 = face_normals[inc[0]];
+            let n1 = face_normals[inc[1]];
+            n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
         };
         if is_sharp {
             feature_edges.push((mesh.verts[u], mesh.verts[v]));
         }
     }
 
-    // 4 canonical engineering + studio views: Front (-Y -> +Y), Right (+X -> -X), Top (+Z -> -Z), Iso 3/4
-    let views: [(&str, OrthoCam, (i32, i32, i32, i32)); 4] = [
-        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
-        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
-        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
-        (
-            "ISO",
-            OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
-            (half as i32, half as i32, size as i32, size as i32),
-        ),
-    ];
-
-    for (label, cam, vp) in &views {
+    for (label, cam, vp) in views {
         let vpw = (vp.2 - vp.0) as f64;
         let vph = (vp.3 - vp.1) as f64;
-        let scale = 0.42 * vpw.min(vph) / radius;
+        let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
+        let u_mid = 0.5 * (u_min + u_max);
+        let v_mid = 0.5 * (v_min + v_max);
+        let u_span = (u_max - u_min).max(1e-4);
+        let v_span = (v_max - v_min).max(1e-4);
+        let d_span = (d_max - d_min).max(1e-4);
+        let label_pad = 22.0f64.min(vph * 0.12);
+        let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
         let cx = vp.0 as f64 + 0.5 * vpw;
-        let cy = vp.1 as f64 + 0.5 * vph;
+        let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
 
         let project = |p: Vec3| -> [f32; 3] {
-            let d = p - center;
-            let sx = cx + d.dot(cam.right) * scale;
-            let sy = cy - d.dot(cam.up) * scale;
-            let sz = (d.dot(cam.fwd) / (radius * 2.0)) + 0.5;
+            let sx = cx + (p.dot(cam.right) - u_mid) * scale;
+            let sy = cy - (p.dot(cam.up) - v_mid) * scale;
+            let sz = (p.dot(cam.fwd) - d_min) / d_span;
             [sx as f32, sy as f32, sz as f32]
         };
 
@@ -334,15 +354,101 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         fb.draw_label(vp.0 + 8, vp.1 + 8, label);
     }
 
-    // Draw clean 1px quadrant crosshairs
-    for x in 0..size as i32 {
-        fb.set_px(x, half as i32, 196, 204, 218);
-    }
-    for y in 0..size as i32 {
-        fb.set_px(half as i32, y, 196, 204, 218);
+    if draw_crosshairs {
+        for x in 0..size as i32 {
+            fb.set_px(x, half as i32, 196, 204, 218);
+        }
+        for y in 0..size as i32 {
+            fb.set_px(half as i32, y, 196, 204, 218);
+        }
     }
 
     Ok(encode_png_rgb(size as u32, size as u32, &fb.rgb))
+}
+
+/// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
+/// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
+pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
+    let bytes = render_quad_png_bytes(mesh, size)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+/// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
+/// Each quadrant independently frames the mesh's exact 2D projected extents so elongated props stay readable.
+pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
+    let size = size.clamp(128, 2048);
+    let half = size / 2;
+    let views: [ViewSpec<'_>; 4] = [
+        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
+        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
+        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
+        (
+            "ISO",
+            OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
+            (half as i32, half as i32, size as i32, size as i32),
+        ),
+    ];
+    render_views_to_png(mesh, size, &views, true)
+}
+
+/// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
+pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result<Vec<u8>, String> {
+    let size = size.clamp(128, 2048);
+    let vp = (0, 0, size as i32, size as i32);
+    match view.to_ascii_lowercase().as_str() {
+        "quad" | "all" => render_quad_png_bytes(mesh, size),
+        "front" | "f" => render_views_to_png(
+            mesh,
+            size,
+            &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
+            false,
+        ),
+        "back" | "b" => render_views_to_png(
+            mesh,
+            size,
+            &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
+            false,
+        ),
+        "right" | "r" => render_views_to_png(
+            mesh,
+            size,
+            &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
+            false,
+        ),
+        "left" | "l" => render_views_to_png(
+            mesh,
+            size,
+            &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
+            false,
+        ),
+        "top" | "t" => render_views_to_png(
+            mesh,
+            size,
+            &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
+            false,
+        ),
+        "iso" | "hero" => render_views_to_png(
+            mesh,
+            size,
+            &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
+            false,
+        ),
+        other => Err(format!(
+            "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
+        )),
+    }
+}
+
+/// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) to a PNG file.
+pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) -> Result<(), String> {
+    let bytes = render_view_png_bytes(mesh, size, view)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
 }
 
 /// Fast screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
@@ -638,9 +744,7 @@ pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<Strin
     }
     let inv = crate::invariants::MeshInvariants::compute(mesh);
     let bb = mesh.aabb();
-    let center = bb.center();
     let sz = bb.size();
-    let radius = (sz.len() * 0.5).max(1e-4);
 
     // Collect crisp feature edges (dihedral > 22 deg or boundary)
     let face_normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
@@ -684,9 +788,16 @@ pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<Strin
     ];
 
     for (label, cam, (vx, vy, vw, vh), dims) in &views {
-        let scale = 0.34 * vw.min(*vh) / radius;
-        let cx = vx + 0.5 * vw;
-        let cy = vy + 0.5 * vh;
+        let (u_min, u_max, v_min, v_max, _, _) = project_view_bounds(&mesh.verts, cam);
+        let u_mid = 0.5 * (u_min + u_max);
+        let v_mid = 0.5 * (v_min + v_max);
+        let u_span = (u_max - u_min).max(1e-4);
+        let v_span = (v_max - v_min).max(1e-4);
+        let avail_w = if dims.is_some() { vw - 120.0 } else { vw - 50.0 };
+        let avail_h = if dims.is_some() { vh - 105.0 } else { vh - 60.0 };
+        let scale = (avail_w.max(40.0) / u_span).min(avail_h.max(40.0) / v_span);
+        let cx = vx + if dims.is_some() { 0.46 * vw } else { 0.5 * vw };
+        let cy = vy + if dims.is_some() { 0.48 * vh } else { 0.52 * vh };
 
         svg.push_str(&format!(
             r##"<text x="{:.1}" y="{:.1}" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#475569">{label}</text>"##,
@@ -702,12 +813,10 @@ pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<Strin
 
         svg.push_str(r##"<g stroke="#0f172a" stroke-width="1.35" stroke-linecap="round">"##);
         for &(a, b) in &feature_edges {
-            let da = a - center;
-            let db = b - center;
-            let x0 = cx + da.dot(cam.right) * scale;
-            let y0 = cy - da.dot(cam.up) * scale;
-            let x1 = cx + db.dot(cam.right) * scale;
-            let y1 = cy - db.dot(cam.up) * scale;
+            let x0 = cx + (a.dot(cam.right) - u_mid) * scale;
+            let y0 = cy - (a.dot(cam.up) - v_mid) * scale;
+            let x1 = cx + (b.dot(cam.right) - u_mid) * scale;
+            let y1 = cy - (b.dot(cam.up) - v_mid) * scale;
             min_x = min_x.min(x0).min(x1);
             max_x = max_x.max(x0).max(x1);
             min_y = min_y.min(y0).min(y1);

@@ -2186,7 +2186,39 @@ pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
     let mesh_scale = global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z).max(1e-9);
     let aabb_eps = 1e-6 * mesh_scale;
 
-    // 3. Lazy per-component triangle + BVH build ONLY for components with an AABB overlap
+    // 3. Axis-sorted 1D Sweep-and-Prune over component AABBs (O(S log S + K) instead of O(S^2))
+    let mut sum_c = Vec3::ZERO;
+    let mut sum_c2 = Vec3::ZERO;
+    for bb in &comp_bbs {
+        let c = bb.center();
+        sum_c += c;
+        sum_c2 += Vec3::new(c.x * c.x, c.y * c.y, c.z * c.z);
+    }
+    let inv_nc = 1.0 / (nc as f64);
+    let mean_c = sum_c * inv_nc;
+    let var_x = (sum_c2.x * inv_nc) - mean_c.x * mean_c.x;
+    let var_y = (sum_c2.y * inv_nc) - mean_c.y * mean_c.y;
+    let var_z = (sum_c2.z * inv_nc) - mean_c.z * mean_c.z;
+    let sweep_axis = if var_x >= var_y && var_x >= var_z {
+        0usize
+    } else if var_y >= var_z {
+        1usize
+    } else {
+        2usize
+    };
+    let axis_val = |v: Vec3, ax: usize| -> f64 {
+        match ax {
+            0 => v.x,
+            1 => v.y,
+            _ => v.z,
+        }
+    };
+    let mut order: Vec<usize> = (0..nc).collect();
+    order.sort_unstable_by(|&a, &b| {
+        axis_val(comp_bbs[a].min, sweep_axis).total_cmp(&axis_val(comp_bbs[b].min, sweep_axis))
+    });
+
+    // 4. Lazy per-component triangle + BVH build ONLY for components with an AABB overlap
     let mut comp_data: Vec<Option<(Vec<Tri>, TriBvh)>> = (0..nc).map(|_| None).collect();
     let ensure_comp = |cid: usize, comp_data: &mut [Option<(Vec<Tri>, TriBvh)>]| {
         if comp_data[cid].is_some() {
@@ -2205,8 +2237,13 @@ pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
     };
 
     let mut hits: Vec<u32> = Vec::with_capacity(32);
-    for ci in 0..nc {
-        for cj in (ci + 1)..nc {
+    for a in 0..nc {
+        let ci = order[a];
+        let max_sweep = axis_val(comp_bbs[ci].max, sweep_axis) + aabb_eps;
+        for &cj in &order[(a + 1)..] {
+            if axis_val(comp_bbs[cj].min, sweep_axis) > max_sweep {
+                break;
+            }
             if !comp_bbs[ci].overlaps(&comp_bbs[cj], aabb_eps) {
                 continue;
             }
@@ -2215,11 +2252,20 @@ pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
             let (tris_i, bvh_i) = comp_data[ci].as_ref().unwrap();
             let (tris_j, bvh_j) = comp_data[cj].as_ref().unwrap();
 
-            // Check triangle-triangle crossing or coplanar face overlap
-            for ta in tris_i {
-                bvh_j.query_aabb(&ta.aabb, aabb_eps, &mut hits);
+            // Iterate smaller component's triangles against larger component's BVH,
+            // pre-filtering triangles against the partner component's AABB.
+            let (small_tris, big_tris, big_bvh, big_bb) = if tris_i.len() <= tris_j.len() {
+                (tris_i, tris_j, bvh_j, &comp_bbs[cj])
+            } else {
+                (tris_j, tris_i, bvh_i, &comp_bbs[ci])
+            };
+            for ta in small_tris {
+                if !ta.aabb.overlaps(big_bb, aabb_eps) {
+                    continue;
+                }
+                big_bvh.query_aabb(&ta.aabb, aabb_eps, &mut hits);
                 for &tb_idx in &hits {
-                    if tris_overlap_3d(ta, &tris_j[tb_idx as usize], mesh_scale) {
+                    if tris_overlap_3d(ta, &big_tris[tb_idx as usize], mesh_scale) {
                         return true;
                     }
                 }
@@ -2228,12 +2274,12 @@ pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
             // Check solid-inside-solid full containment (skip valid negative-volume inner cavities!)
             if comp_vols[ci] > 1e-12 && comp_vols[cj] > 1e-12 {
                 if let Some(t0) = tris_i.first() {
-                    if bvh_j.point_inside(tris_j, t0.centroid) {
+                    if comp_bbs[cj].overlaps(&t0.aabb, aabb_eps) && bvh_j.point_inside(tris_j, t0.centroid) {
                         return true;
                     }
                 }
                 if let Some(t0) = tris_j.first() {
-                    if bvh_i.point_inside(tris_i, t0.centroid) {
+                    if comp_bbs[ci].overlaps(&t0.aabb, aabb_eps) && bvh_i.point_inside(tris_i, t0.centroid) {
                         return true;
                     }
                 }
