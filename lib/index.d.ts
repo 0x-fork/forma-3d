@@ -1,3 +1,23 @@
+export type WasmSource =
+  | WebAssembly.Module
+  | WebAssembly.Instance
+  | FormaEngine
+  | ArrayBuffer
+  | ArrayBufferView
+  | Response
+  | URL
+  | string
+  | Promise<
+      | WebAssembly.Module
+      | WebAssembly.Instance
+      | FormaEngine
+      | ArrayBuffer
+      | ArrayBufferView
+      | Response
+      | URL
+      | string
+    >;
+
 export interface FormaObservation {
   ok: boolean;
   elapsed_ms: number;
@@ -15,9 +35,16 @@ export interface FormaInvariants {
   volume: number;
 }
 
+export interface LoadFormaOptions {
+  /** Create a fresh WebAssembly.Instance instead of reusing the cached engine. */
+  fresh?: boolean;
+}
+
 export interface EvalOptions {
   dialect?: "pipe" | "compact";
   strict?: boolean;
+  /** Optional WASM module/bytes/Response/URL for edge & browser runtimes. */
+  wasm?: WasmSource;
 }
 
 export interface ExportOptions extends EvalOptions {
@@ -28,6 +55,13 @@ export interface ExportOptions extends EvalOptions {
 export interface SpecOptions {
   dialect?: "pipe" | "compact";
   gbnf?: boolean;
+  /** Optional WASM module/bytes/Response/URL for edge & browser runtimes. */
+  wasm?: WasmSource;
+}
+
+export interface TopicOptions {
+  /** Optional WASM module/bytes/Response/URL for edge & browser runtimes. */
+  wasm?: WasmSource;
 }
 
 export class FormaSession {
@@ -43,13 +77,14 @@ export class FormaSession {
   free(): void;
 }
 
-export interface FormaEngine {
+export class FormaEngine {
+  constructor(instance: WebAssembly.Instance);
   spec(opts?: SpecOptions): string;
   specTopic(topic: string): string;
   createSession(): FormaSession;
 }
 
-export function loadForma(wasmSource?: string | URL | Uint8Array | ArrayBuffer): Promise<FormaEngine>;
+export function loadForma(wasmSource?: WasmSource, opts?: LoadFormaOptions): Promise<FormaEngine>;
 export function evalPipe(code: string, opts?: EvalOptions): Promise<FormaObservation>;
 export function exportMesh(
   code: string,
@@ -59,4 +94,4 @@ export function exportMesh(
 export function renderPng(code: string, size?: number, opts?: EvalOptions): Promise<Uint8Array>;
 export function drawSvg(code: string, opts?: EvalOptions): Promise<string>;
 export function getSpec(opts?: SpecOptions): Promise<string>;
-export function getSpecTopic(topic: string): Promise<string>;
+export function getSpecTopic(topic: string, opts?: TopicOptions): Promise<string>;

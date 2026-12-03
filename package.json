@@ -10,8 +10,30 @@
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
-      "import": "./lib/index.mjs"
-    }
+      "workerd": "./lib/workerd.mjs",
+      "edge-light": "./lib/edge.mjs",
+      "fastly": "./lib/edge.mjs",
+      "browser": "./lib/edge.mjs",
+      "node": "./lib/index.mjs",
+      "default": "./lib/index.mjs"
+    },
+    "./edge": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/edge.mjs"
+    },
+    "./workerd": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/workerd.mjs"
+    },
+    "./forma.wasm": {
+      "types": "./lib/wasm.d.ts",
+      "default": "./wasm/forma.wasm"
+    },
+    "./wasm": {
+      "types": "./lib/wasm.d.ts",
+      "default": "./wasm/forma.wasm"
+    },
+    "./wasm/forma.wasm": "./wasm/forma.wasm"
   },
   "bin": {
     "forma": "bin/forma.mjs",
@@ -31,7 +53,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm",
+    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm && (command -v wasm-opt >/dev/null 2>&1 && wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int wasm/forma.wasm -o wasm/forma.wasm || true)",
     "test": "node tests/npm_smoke.mjs"
   },
   "keywords": [

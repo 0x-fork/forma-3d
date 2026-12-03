@@ -26,3 +26,9 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.static-release]
+inherits = "release"
+lto = true
+codegen-units = 1
+strip = "symbols"

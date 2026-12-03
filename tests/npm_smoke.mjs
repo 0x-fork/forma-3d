@@ -5,6 +5,15 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadForma, evalPipe, exportMesh, renderPng, drawSvg, getSpec, getSpecTopic } from "../lib/index.mjs";
+import {
+  loadForma as loadEdgeForma,
+  evalPipe as evalEdgePipe,
+  exportMesh as exportEdgeMesh,
+  renderPng as renderEdgePng,
+  drawSvg as drawEdgeSvg,
+  getSpec as getEdgeSpec,
+  getSpecTopic as getEdgeSpecTopic,
+} from "../lib/edge.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -49,7 +58,77 @@ section(flange, 0.0)
   assert.ok(s.inspect().text.includes("parts=2"));
   assert.ok(s.tx("rollback", "v1").includes("parts=1"));
   s.free();
-  console.log("PASS 1/4: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");
+  console.log("PASS 1/5: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");
+
+  // 1b. Cloudflare Workers / Edge / Browser compatibility (zero node:* imports + WebAssembly.Module + Response + trap recovery)
+  const edgeSrc = readFileSync(join(ROOT, "lib", "edge.mjs"), "utf-8");
+  const workerdSrc = readFileSync(join(ROOT, "lib", "workerd.mjs"), "utf-8");
+  const indexSrc = readFileSync(join(ROOT, "lib", "index.mjs"), "utf-8");
+  assert.ok(!edgeSrc.includes("node:"), "lib/edge.mjs must contain zero node:* references");
+  assert.ok(!workerdSrc.includes("node:"), "lib/workerd.mjs must contain zero node:* references");
+  assert.ok(
+    workerdSrc.includes("../wasm/forma.wasm"),
+    "lib/workerd.mjs must statically import ../wasm/forma.wasm (ending in .wasm for Wrangler)"
+  );
+  assert.ok(
+    !/^\s*import\s+.*["']node:/m.test(indexSrc),
+    "lib/index.mjs must have zero top-level node:* imports"
+  );
+
+  const wasmBytes = readFileSync(join(ROOT, "wasm", "forma.wasm"));
+  const wasmModule = new WebAssembly.Module(wasmBytes);
+  const edgeEngine1 = await loadEdgeForma(wasmModule);
+  const edgeEngine2 = await loadEdgeForma(wasmModule);
+  assert.equal(edgeEngine1, edgeEngine2, "WebAssembly.Module engine is cached");
+  const edgeFresh = await loadEdgeForma(wasmModule, { fresh: true });
+  assert.notEqual(edgeFresh, edgeEngine1, "{ fresh: true } allocates a distinct WASM instance");
+
+  const edgeObs = await evalEdgePipe(flangeCode, { wasm: wasmModule, strict: true });
+  assert.equal(edgeObs.ok, true);
+  assert.ok(edgeObs.text.includes("WT=ok") && edgeObs.text.includes("NM=0"), edgeObs.text);
+  const edgeGlb = await exportEdgeMesh(flangeCode, "glb", { wasm: wasmModule, strict: true });
+  assert.ok(edgeGlb instanceof Uint8Array && edgeGlb.length > 500, "edge GLB non-empty");
+  const edgePng = await renderEdgePng(flangeCode, 128, { wasm: wasmModule, strict: true });
+  assert.equal(edgePng[0], 0x89);
+  assert.equal(edgePng[1], 0x50);
+  const edgeSvg = await drawEdgeSvg(flangeCode, { wasm: wasmModule, strict: true });
+  assert.ok(edgeSvg.includes("<svg"));
+  assert.ok((await getEdgeSpec({ wasm: wasmModule })).includes("Forma-Pipe"));
+  assert.ok((await getEdgeSpecTopic("deform", { wasm: wasmModule })).includes("solidify"));
+
+  const es = edgeEngine1.createSession();
+  es.eval("a = box(1,1,1)\nb = cyl(0.3, 2, z0=1)", { strict: true });
+  const sceneGlb = es.exportSceneBytes();
+  assert.ok(sceneGlb instanceof Uint8Array && sceneGlb.length > 200, "edge exportSceneBytes non-empty");
+  es.free();
+
+  // Browser Response + WebAssembly.Instance loading paths
+  const fakeRes = new Response(wasmBytes, { headers: { "content-type": "application/wasm" } });
+  const resEngine = await loadEdgeForma(fakeRes, { fresh: true });
+  const rs = resEngine.createSession();
+  assert.equal(rs.eval("a = box(1,1,1)", { strict: true }).ok, true);
+  rs.free();
+
+  const rawInstance = new WebAssembly.Instance(wasmModule, {});
+  const instEngine = await loadForma(rawInstance, { fresh: true });
+  const is = instEngine.createSession();
+  assert.equal(is.eval("a = cyl(0.5, 2)", { strict: true }).ok, true);
+  is.free();
+
+  // Trap recovery: WebAssembly.RuntimeError evicts cached engine cleanly
+  const trapMod = new WebAssembly.Module(wasmBytes);
+  const cachedBeforeTrap = await loadEdgeForma(trapMod);
+  cachedBeforeTrap.exports = {
+    ...cachedBeforeTrap.exports,
+    forma_spec() {
+      throw new WebAssembly.RuntimeError("unreachable");
+    },
+  };
+  assert.throws(() => cachedBeforeTrap.spec(), WebAssembly.RuntimeError);
+  const recoveredEngine = await loadEdgeForma(trapMod);
+  assert.notEqual(recoveredEngine, cachedBeforeTrap, "trapped WASM engine is evicted from cache");
+  assert.ok(recoveredEngine.spec().includes("Forma-Pipe"));
+  console.log("PASS 2/5: Edge / Cloudflare Workers / Browser API (WebAssembly.Module, Response, trap recovery, zero node:*)");
 
   // 2. CLI bin/forma.mjs
   const cli = join(ROOT, "bin", "forma.mjs");
@@ -66,7 +145,7 @@ section(flange, 0.0)
   );
   assert.ok(cliOut.includes("WT=ok") && cliOut.includes("NM=0"), cliOut);
   assert.ok(statSync(cliGlb).size > 500 && statSync(cliPng).size > 1000 && statSync(cliSvg).size > 500);
-  console.log("PASS 2/4: CLI bin/forma.mjs (eval --strict + .glb/.png/.svg)");
+  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict + .glb/.png/.svg)");
 
   // 3. Test every recipe inside SKILL.md via npm WASM CLI
   const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
@@ -79,7 +158,7 @@ section(flange, 0.0)
     });
     assert.ok(out.includes("WT=ok") && out.includes("NM=0"), `SKILL.md recipe ${i + 1} failed: ${out}`);
   }
-  console.log(`PASS 3/4: SKILL.md (${recipes.length}/${recipes.length} recipes verified on WASM CLI)`);
+  console.log(`PASS 4/5: SKILL.md (${recipes.length}/${recipes.length} recipes verified on WASM CLI)`);
 
   // 4. MCP stdio server bin/forma-mcp.mjs
   const mcpGlb = join(tmp, "mcp.glb");
@@ -119,7 +198,7 @@ section(flange, 0.0)
   assert.equal(mcpResponses[3].result.isError, false);
   assert.ok(mcpResponses[3].result.content[0].text.includes("solidify"));
   assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpSceneGlb).size > 200 && statSync(mcpPng).size > 1000);
-  console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + inspect(topic) + scene/glb/png export)");
+  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (4 tools + inspect(topic) + scene/glb/png export)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
