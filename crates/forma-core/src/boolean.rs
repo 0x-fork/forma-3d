@@ -1400,6 +1400,9 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 if ab_len_sq < end_tol_sq * 4.0 {
                     continue;
                 }
+                // Endpoint exclusion as a fraction of the edge, capped to an absolute length so a
+                // very long edge (large part, small cutter) still accepts seam vertices near its ends.
+                let t_eps = (1e-5_f64).min(1e-5 / ab_len_sq.sqrt());
                 let mut hits: SmallVec<[(f64, usize); 4]> = SmallVec::new();
                 for &(_, bv) in &bx[lo..hi] {
                     if bv == tri[0] || bv == tri[1] || bv == tri[2] {
@@ -1414,7 +1417,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                         continue;
                     }
                     let t = (q - a).dot(ab) / ab_len_sq;
-                    if t > 1e-5 && t < 1.0 - 1e-5 {
+                    if t > t_eps && t < 1.0 - t_eps {
                         let proj = a + ab * t;
                         if (q - proj).len_sq() < seg_tol_sq {
                             hits.push((t, bv));
@@ -1746,7 +1749,120 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh) -> usize {
 
 /// Execute a scale-invariant, tolerance-guided BVH-localized CSG boolean operation
 /// between two closed solids, with post-assembly manifold repair and perturbation retries.
+/// Largest combined-extent / thinnest-operand-dimension ratio handled by normalizing to the
+/// combined extent. Past it the operands are normalized to the thin feature instead.
+const BOOL_FEATURE_RATIO: f64 = 32.0;
+/// Upper bound on normalized coordinates (keeps absolute tolerances far above f64 round-off).
+const BOOL_MAX_NORM_EXTENT: f64 = 1.0e6;
+
 pub fn boolean_op(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let res = boolean_op_unchecked(a, b, op, b_name, op_id)?;
+    if let Some(msg) = silent_noop_reason(a, b, op, &res) {
+        return Err(msg);
+    }
+    Ok(res)
+}
+
+/// Safety net against a boolean that silently returns operand A untouched (or nothing) although
+/// B measurably penetrates A. Only runs when the result looks unchanged, so it is free otherwise.
+fn silent_noop_reason(a: &PolyMesh, b: &PolyMesh, op: BoolOp, res: &PolyMesh) -> Option<String> {
+    let unchanged = match op {
+        BoolOp::Difference | BoolOp::Union => {
+            res.verts.len() == a.verts.len() && res.faces.len() <= a.faces.len().max(1) * 2 && {
+                let (va, vr) = (a.signed_volume(), res.signed_volume());
+                (va - vr).abs() <= 1e-12 * va.abs()
+            }
+        }
+        BoolOp::Intersect => res.faces.is_empty(),
+    };
+    if !unchanged || a.faces.is_empty() || b.faces.is_empty() {
+        return None;
+    }
+    let (bb_a, bb_b) = (a.aabb(), b.aabb());
+    if !bb_a.is_valid() || !bb_b.is_valid() || b.signed_volume().abs() <= 0.0 {
+        return None;
+    }
+    let sb = bb_b.size();
+    let b_max = sb.x.max(sb.y).max(sb.z);
+    if !(b_max > 0.0) || !b_max.is_finite() {
+        return None;
+    }
+    let mut b_min = b_max;
+    for d in [sb.x, sb.y, sb.z] {
+        if d > b_max * 1e-12 && d < b_min {
+            b_min = d;
+        }
+    }
+    // Work in B-sized coordinates so the ray tolerances are small against the cutter.
+    let c = bb_b.center();
+    let inv = 1.0 / b_min;
+    let to_local = |p: Vec3| (p - c) * inv;
+    let mut tris: Vec<Tri> = Vec::with_capacity(a.faces.len() * 2);
+    for fi in 0..a.faces.len() {
+        for [i, j, k] in a.triangulate_face(fi) {
+            if let Some(t) = Tri::from_verts(to_local(a.verts[i]), to_local(a.verts[j]), to_local(a.verts[k]), 0, 0, 0) {
+                tris.push(t);
+            }
+        }
+    }
+    let bvh = TriBvh::build(&tris);
+    let delta = 1e-3;
+    let mut near: Vec<u32> = Vec::new();
+    // For cut/intersect the evidence is a B vertex well inside A; for union, well outside A.
+    let want_inside = !matches!(op, BoolOp::Union);
+    // Sample B's surface: vertices plus face centroids (a long cutter can have every vertex
+    // outside the part while its walls pass straight through it).
+    let v_stride = (b.verts.len() / 48).max(1);
+    let f_stride = (b.faces.len() / 48).max(1);
+    let samples = b
+        .verts
+        .iter()
+        .step_by(v_stride)
+        .copied()
+        .chain((0..b.faces.len()).step_by(f_stride).map(|fi| b.face_centroid(fi)));
+    let mut evidence = false;
+    for p in samples {
+        if !p.is_finite() {
+            continue;
+        }
+        let q = to_local(p);
+        // Decisive only when the sample is on the wanted side of A and at least `delta` away
+        // from A's surface (coincident or touching surfaces are legitimate no-ops).
+        if bvh.point_inside(&tris, q) != want_inside {
+            continue;
+        }
+        bvh.query_aabb(&Aabb { min: q, max: q }, delta, &mut near);
+        let clear = near.iter().all(|&ti| {
+            let t = &tris[ti as usize];
+            (crate::spatial::closest_pt_on_tri(q, t.v[0], t.v[1], t.v[2]) - q).len_sq() > delta * delta
+        });
+        if clear {
+            evidence = true;
+            break;
+        }
+    }
+    if !evidence {
+        return None;
+    }
+    let sa = bb_a.size();
+    let ratio = sa.x.max(sa.y).max(sa.z) / b_min;
+    let (name, what) = match op {
+        BoolOp::Difference => ("cut", "removed no material although the cutter penetrates the part"),
+        BoolOp::Union => ("add", "added nothing although the tool extends outside the part"),
+        BoolOp::Intersect => ("intersect", "returned nothing although the operands overlap"),
+    };
+    Some(format!(
+        "{name}: {what} (part/tool size ratio {ratio:.1e} is beyond what the boolean tolerance resolves; rescale or split the operation)"
+    ))
+}
+
+fn boolean_op_unchecked(
     a: &PolyMesh,
     b: &PolyMesh,
     op: BoolOp,
@@ -1792,6 +1908,28 @@ pub fn boolean_op(
     // the geometry is far from unit scale or far from the origin, keeping all boolean
     // tolerances scale-invariant while avoiding unnecessary floating-point churn at unit scale.
     let needs_norm = scale < 0.25 || scale > 8.0 || center.len() > 1e3;
+    // The kernel's weld/coplanarity tolerances are absolute in normalized space, so they must
+    // be small against the smallest operand feature, not against the combined extent: a 2 mm
+    // cutter in a 10 m part normalized to the part would fall below them and be dropped whole.
+    // When the extents are far apart, normalize to the thinnest operand dimension instead.
+    let feature = {
+        let floor = scale * 1e-12;
+        let mut f = scale;
+        for bb in [&bb_a, &bb_b] {
+            let s = bb.size();
+            for d in [s.x, s.y, s.z] {
+                if d > floor && d < f {
+                    f = d;
+                }
+            }
+        }
+        f
+    };
+    let scale = if scale > BOOL_FEATURE_RATIO * feature {
+        (feature * BOOL_FEATURE_RATIO).max(scale / BOOL_MAX_NORM_EXTENT)
+    } else {
+        scale
+    };
     let (an_buf, bn_buf);
     let (a_ref, b_ref): (&PolyMesh, &PolyMesh) = if needs_norm {
         let inv_scale = 1.0 / scale;

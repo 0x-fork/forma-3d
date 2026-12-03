@@ -131,3 +131,66 @@ fn issue17_overlap_check_still_detects_crossing_contained_and_coplanar_shells() 
     assert_eq!(inv.components, 2);
     let _ = MeshInvariants::compute(s.get_part("b").unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #23: `cut` silently did nothing at large part/cutter size ratios.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn issue23_cut_resolves_small_cutter_in_large_part() {
+    use forma_core::boolean::BoolOp;
+    // 32-gon prism area for r = 1.
+    let ngon_area = 0.5 * 32.0 * (2.0 * std::f64::consts::PI / 32.0).sin();
+    for size in [1.0e3, 1.0e4, 1.0e5, 1.0e6] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        s.add_box("p", size, size, size, Vec3::ZERO).unwrap();
+        s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z').unwrap();
+        let inv = s
+            .boolean_parts("p", "c", BoolOp::Difference, false)
+            .unwrap_or_else(|e| panic!("cut at ratio {size:e} must succeed: {e}"));
+        assert_eq!(inv.genus, 1, "through hole must exist at ratio {size:e}");
+        let removed = size * size * size - inv.volume;
+        let expect = ngon_area * size;
+        assert!(
+            (removed - expect).abs() <= expect * 1e-3 + size * size * size * 1e-12,
+            "ratio {size:e}: removed {removed} expected {expect}"
+        );
+        assert_eq!(inv.degenerate_faces, 0, "no slivers at ratio {size:e}");
+    }
+}
+
+#[test]
+fn issue23_millimetre_plate_small_hole_is_clean() {
+    use forma_core::boolean::{has_self_intersections, BoolOp};
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_box("p", 500.0, 300.0, 4.0, Vec3::ZERO).unwrap();
+    s.add_cyl("c", 0.5, 10.0, 32, Vec3::ZERO, 'z').unwrap();
+    let inv = s.boolean_parts("p", "c", BoolOp::Difference, false).unwrap();
+    assert_eq!(inv.genus, 1);
+    assert_eq!(inv.degenerate_faces, 0, "plate hole must not leave micro-sliver faces");
+    assert!(!has_self_intersections(s.get_part("p").unwrap()));
+}
+
+#[test]
+fn issue23_unresolvable_ratio_fails_loudly_never_silently() {
+    use forma_core::boolean::BoolOp;
+    // Far past f64-resolvable ratios the cut must either work or say why: never return the box.
+    for size in [1.0e9, 1.0e12, 1.0e15] {
+        let mut s = Scene::new();
+        s.add_box("p", size, size, size, Vec3::ZERO).unwrap();
+        // The tool is a needle a billion times longer than wide, which strict mode refuses as a
+        // part of its own (negligible volume). The cut is what is under test, so strict goes on
+        // once the tool exists.
+        s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z').unwrap();
+        s.strict_manifold = true;
+        match s.boolean_parts("p", "c", BoolOp::Difference, false) {
+            Ok(inv) => assert_eq!(inv.genus, 1, "ratio {size:e}: OK result must contain the hole"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(!msg.contains("components overlap"), "ratio {size:e}: misleading error: {msg}");
+            }
+        }
+    }
+}
