@@ -123,6 +123,7 @@ pub struct Scene {
     pub unit: Unit,
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
+    pub fs_import_root: Option<std::path::PathBuf>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
@@ -148,6 +149,7 @@ impl Scene {
             unit: Unit::default(),
             strict_manifold: false,
             allow_fs_import: true,
+            fs_import_root: None,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             assets: BTreeMap::new(),
@@ -202,7 +204,25 @@ impl Scene {
                 "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
             ));
         }
-        crate::import::import_mesh_with_opts(Path::new(path_or_key), yup)
+        let target_path = Path::new(path_or_key);
+        if let Some(ref root) = self.fs_import_root {
+            let canon_root = std::fs::canonicalize(root).map_err(|e| {
+                format!(
+                    "invalid filesystem import root '{}': {e}",
+                    root.display()
+                )
+            })?;
+            let canon_file = std::fs::canonicalize(target_path)
+                .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
+            if !canon_file.starts_with(&canon_root) {
+                return Err(format!(
+                    "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
+                    root.display()
+                ));
+            }
+            return crate::import::import_mesh_with_opts(&canon_file, yup);
+        }
+        crate::import::import_mesh_with_opts(target_path, yup)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
