@@ -9,7 +9,6 @@ pub mod compact;
 pub mod pipeline;
 
 use forma_core::{Observation, Scene};
-use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -34,15 +33,7 @@ impl Dialect {
 pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Observation, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
-    let prev = {
-        let mut map = BTreeMap::new();
-        for name in scene.part_names() {
-            if let Ok(m) = scene.get_part(&name) {
-                map.insert(name, forma_core::MeshInvariants::compute(m));
-            }
-        }
-        map
-    };
+    let prev = scene.invariants_map();
     let tx = scene.begin_transaction();
     scene.take_notes();
     scene.take_warnings();

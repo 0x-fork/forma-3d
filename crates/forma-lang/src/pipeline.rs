@@ -8,11 +8,17 @@
 //!   arg   := [ID '='] expr
 
 use forma_core::boolean::BoolOp;
-use forma_core::math::Vec3;
+use forma_core::math::{Aabb, Vec3};
 use forma_core::selector::{EdgeSelector, FaceSelector};
 use forma_core::{PolyMesh, Scene};
 use std::collections::HashMap;
 use std::f64::consts::PI;
+
+#[derive(Default)]
+struct ArgNames {
+    pos: Vec<Option<String>>,
+    kw: HashMap<String, String>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -571,6 +577,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<(), String> {
+        let stmt_line = self.line();
         // Check `def name(p1, p2=default) = expr`
         if matches!(self.peek(), Tok::Ident(s) if s == "def")
             && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
@@ -586,9 +593,17 @@ impl<'a> Parser<'a> {
                 let stored_val = match val {
                     Val::Mesh(m) => {
                         if !name.starts_with('_') {
-                            self.scene.set_part(name.clone(), m).map_err(|e| e.to_string())?;
+                            self.scene
+                                .set_part(name.clone(), m)
+                                .map_err(|e| format!("line {stmt_line}: {e}"))?;
                             // Keep Parser::vars synced with the winding-corrected mesh stored in Scene.
-                            Val::Mesh((**self.scene.get_part(&name).map_err(|e| e.to_string())?).clone())
+                            Val::Mesh(
+                                (**self
+                                    .scene
+                                    .get_part(&name)
+                                    .map_err(|e| format!("line {stmt_line}: {e}"))?)
+                                .clone(),
+                            )
                         } else {
                             Val::Mesh(m)
                         }
@@ -609,7 +624,9 @@ impl<'a> Parser<'a> {
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
         if let Val::Mesh(m) = val {
             if self.scene.part_names().is_empty() {
-                self.scene.set_part("result", m).map_err(|e| e.to_string())?;
+                self.scene
+                    .set_part("result", m)
+                    .map_err(|e| format!("line {stmt_line}: {e}"))?;
             }
         }
         Ok(())
@@ -745,7 +762,7 @@ impl<'a> Parser<'a> {
                 let line = self.line();
                 let op_name = match self.bump() {
                     Tok::Ident(s) => s,
-                    other => return Err(format!("line {line}: expected op name after '|', got {other:?}")),
+                    other => return Err(format!("line {line}: expected op name after '|', got {}", other.describe())),
                 };
                 let (pos_args, kw_args) = self.parse_call_args()?;
                 let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
@@ -761,12 +778,14 @@ impl<'a> Parser<'a> {
     fn parse_add(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_mul()?;
         while matches!(self.peek(), Tok::Plus | Tok::Minus) {
+            let line = self.line();
             let op = self.bump();
             let rhs = self.parse_mul()?;
-            let a = lhs.as_num("arithmetic")?;
-            let b = rhs.as_num("arithmetic")?;
+            let ctx = format!("line {line}: arithmetic");
+            let a = lhs.as_num(&ctx)?;
+            let b = rhs.as_num(&ctx)?;
             let r = if op == Tok::Plus { a + b } else { a - b };
-            lhs = Val::Num(check_finite(r, "arithmetic")?);
+            lhs = Val::Num(check_finite(r, &ctx)?);
         }
         Ok(lhs)
     }
@@ -774,12 +793,14 @@ impl<'a> Parser<'a> {
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
         while matches!(self.peek(), Tok::Star | Tok::Slash) {
+            let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
-            let a = lhs.as_num("arithmetic")?;
-            let b = rhs.as_num("arithmetic")?;
+            let ctx = format!("line {line}: arithmetic");
+            let a = lhs.as_num(&ctx)?;
+            let b = rhs.as_num(&ctx)?;
             let r = if op == Tok::Star { a * b } else { a / b };
-            lhs = Val::Num(check_finite(r, "arithmetic")?);
+            lhs = Val::Num(check_finite(r, &ctx)?);
         }
         Ok(lhs)
     }
@@ -787,9 +808,10 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Val, String> {
         self.enter()?;
         let res = if matches!(self.peek(), Tok::Minus) {
+            let line = self.line();
             self.bump();
             let v = self.parse_unary()?;
-            Ok(Val::Num(-v.as_num("unary '-'")?))
+            Ok(Val::Num(-v.as_num(&format!("line {line}: unary '-'"))?))
         } else if matches!(self.peek(), Tok::Plus) {
             self.bump();
             self.parse_unary()
@@ -845,8 +867,8 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(id) => {
                 if matches!(self.peek(), Tok::LParen) {
-                    let (pos_args, kw_args) = self.parse_call_args()?;
-                    return self.eval_call(&id, pos_args, kw_args, line);
+                    let (pos_args, kw_args, arg_names) = self.parse_call_args_named()?;
+                    return self.eval_call(&id, pos_args, kw_args, &arg_names, line);
                 }
                 match id.as_str() {
                     "true" | "True" => Ok(Val::Bool(true)),
@@ -886,12 +908,27 @@ impl<'a> Parser<'a> {
                         ) {
                             Ok(Val::Str(id))
                         } else {
-                            Err(format!("line {line}: unknown identifier '{id}'"))
+                            let mut candidates: Vec<String> = self.vars.keys().cloned().collect();
+                            for p in self.scene.part_names() {
+                                if !self.vars.contains_key(&p) {
+                                    candidates.push(p);
+                                }
+                            }
+                            let lower = id.to_lowercase();
+                            let best = candidates
+                                .iter()
+                                .map(|k| (edit_distance(&lower, &k.to_lowercase()), k.as_str()))
+                                .min();
+                            let hint = match best {
+                                Some((d, k)) if d <= 2.max(id.len() / 3) => format!(" (did you mean '{k}'?)"),
+                                _ => String::new(),
+                            };
+                            Err(format!("line {line}: unknown identifier '{id}'{hint}"))
                         }
                     }
                 }
             }
-            other => Err(format!("line {line}: unexpected token {other:?}")),
+            other => Err(format!("line {line}: unexpected {}", other.describe())),
         }
     }
 
@@ -1114,21 +1151,57 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call_args(&mut self) -> Result<(Vec<Val>, HashMap<String, Val>), String> {
+        let (pos, kw, _) = self.parse_call_args_named()?;
+        Ok((pos, kw))
+    }
+
+    fn parse_call_args_named(&mut self) -> Result<(Vec<Val>, HashMap<String, Val>, ArgNames), String> {
         self.expect(&Tok::LParen)?;
         let mut pos_args = Vec::new();
         let mut kw_args = HashMap::new();
+        let mut names = ArgNames::default();
         while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
             if let Tok::Ident(k) = self.peek().clone() {
                 if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
                     self.bump();
                     self.bump();
+                    let arg_start = self.pos;
                     let v = self.parse_pipe()?;
+                    if self.pos == arg_start + 1 {
+                        if let Tok::Ident(ref id) = self.toks[arg_start].0 {
+                            names.kw.insert(k.clone(), id.clone());
+                        }
+                    }
                     kw_args.insert(k, v);
                 } else {
-                    pos_args.push(self.parse_pipe()?);
+                    let arg_start = self.pos;
+                    let v = self.parse_pipe()?;
+                    let arg_name = if self.pos == arg_start + 1 {
+                        if let Tok::Ident(ref id) = self.toks[arg_start].0 {
+                            Some(id.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    pos_args.push(v);
+                    names.pos.push(arg_name);
                 }
             } else {
-                pos_args.push(self.parse_pipe()?);
+                let arg_start = self.pos;
+                let v = self.parse_pipe()?;
+                let arg_name = if self.pos == arg_start + 1 {
+                    if let Tok::Ident(ref id) = self.toks[arg_start].0 {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                pos_args.push(v);
+                names.pos.push(arg_name);
             }
             if matches!(self.peek(), Tok::Comma) {
                 self.bump();
@@ -1137,7 +1210,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RParen)?;
-        Ok((pos_args, kw_args))
+        Ok((pos_args, kw_args, names))
     }
 
     fn eval_call(
@@ -1145,6 +1218,7 @@ impl<'a> Parser<'a> {
         name: &str,
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
+        arg_names: &ArgNames,
         line: usize,
     ) -> Result<Val, String> {
         if let Some(mdef) = self.macros.get(name).cloned() {
@@ -1213,17 +1287,37 @@ impl<'a> Parser<'a> {
                 return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
             }
             "clearance" => {
-                let ma = pos.first().or_else(|| kw.get("a")).ok_or(format!("{ctx}: missing part a"))?.as_mesh(&ctx)?;
-                let mb = pos.get(1).or_else(|| kw.get("b")).ok_or(format!("{ctx}: missing part b"))?.as_mesh(&ctx)?;
+                let (ma, a_name) = if let Some(v) = pos.first() {
+                    (v.as_mesh(&ctx)?, arg_names.pos.first().and_then(|o| o.as_deref()).unwrap_or("a"))
+                } else if let Some(v) = kw.get("a") {
+                    (v.as_mesh(&ctx)?, arg_names.kw.get("a").map(String::as_str).unwrap_or("a"))
+                } else {
+                    return Err(format!("{ctx}: missing part a"));
+                };
+                let (mb, b_name) = if let Some(v) = pos.get(1) {
+                    (v.as_mesh(&ctx)?, arg_names.pos.get(1).and_then(|o| o.as_deref()).unwrap_or("b"))
+                } else if let Some(v) = kw.get("b") {
+                    (v.as_mesh(&ctx)?, arg_names.kw.get("b").map(String::as_str).unwrap_or("b"))
+                } else {
+                    return Err(format!("{ctx}: missing part b"));
+                };
                 let rep = forma_core::spatial::clearance(&ma, &mb);
-                self.scene.push_note(rep.summary("a", "b"));
+                self.scene.push_note(rep.summary(a_name, b_name));
                 return Ok(Val::Num(rep.min_distance));
             }
             "section" => {
-                let m = pos.first().or_else(|| kw.get("part")).or_else(|| kw.get("p")).ok_or(format!("{ctx}: missing part"))?.as_mesh(&ctx)?;
+                let (m, part_name) = if let Some(v) = pos.first() {
+                    (v.as_mesh(&ctx)?, arg_names.pos.first().and_then(|o| o.as_deref()).unwrap_or("part"))
+                } else if let Some(v) = kw.get("part") {
+                    (v.as_mesh(&ctx)?, arg_names.kw.get("part").map(String::as_str).unwrap_or("part"))
+                } else if let Some(v) = kw.get("p") {
+                    (v.as_mesh(&ctx)?, arg_names.kw.get("p").map(String::as_str).unwrap_or("part"))
+                } else {
+                    return Err(format!("{ctx}: missing part"));
+                };
                 let z = get_num(1, "z", Some(0.0))?;
                 let rep = forma_core::spatial::section_z(&m, z);
-                self.scene.push_note(rep.summary("part"));
+                self.scene.push_note(rep.summary(part_name));
                 return Ok(Val::Num(rep.area));
             }
             "checkpoint" => {
@@ -1555,18 +1649,36 @@ impl<'a> Parser<'a> {
                     mesh.translate(pts[0]);
                 } else if pts.len() > 1 {
                     let base = mesh;
+                    let base_bb = base.aabb();
                     let mut combined = PolyMesh::new();
+                    let mut inst_bbs: Vec<Aabb> = Vec::with_capacity(pts.len());
                     for p in pts {
                         let mut inst = base.clone();
                         inst.translate(p);
+                        let ibb = if base_bb.is_valid() {
+                            Aabb {
+                                min: base_bb.min + p,
+                                max: base_bb.max + p,
+                            }
+                        } else {
+                            inst.aabb()
+                        };
                         if combined.faces.is_empty() {
                             combined = inst;
-                        } else if combined.aabb().overlaps(&inst.aabb(), 1e-5) {
+                        } else if inst_bbs.iter().any(|b| b.overlaps(&ibb, 1e-5)) {
                             combined = forma_core::boolean::boolean_op(&combined, &inst, BoolOp::Union, None, op_id)
                                 .map_err(|e| format!("{ctx}: {e}"))?;
                         } else {
                             combined.append_mesh(&inst);
                         }
+                        if self.scene.max_faces_per_part > 0 && combined.faces.len() > self.scene.max_faces_per_part {
+                            return Err(format!(
+                                "{ctx}: at=[...] exceeded face limit ({} > {})",
+                                combined.faces.len(),
+                                self.scene.max_faces_per_part
+                            ));
+                        }
+                        inst_bbs.push(ibb);
                     }
                     mesh = combined;
                 }

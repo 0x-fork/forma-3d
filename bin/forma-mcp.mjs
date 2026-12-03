@@ -36,7 +36,11 @@ function buildToolsSchema(specPipe) {
       inputSchema: {
         type: "object",
         properties: {
-          topic: { type: "string" },
+          topic: {
+            type: "string",
+            enum: ["deform", "curves", "uv", "remesh", "scene"],
+            description: "Optional domain spec topic.",
+          },
         },
       },
     },
@@ -60,8 +64,8 @@ function buildToolsSchema(specPipe) {
         properties: {
           path: { type: "string" },
           part: { type: "string" },
-          scene: { type: "boolean" },
-          size: { type: "integer" },
+          scene: { type: "boolean", description: "Export/render all named parts together." },
+          size: { type: "integer", description: "PNG preview size in px (default 512)." },
         },
         required: ["path"],
       },
@@ -164,7 +168,7 @@ async function handleToolCall(engine, session, name, args) {
         `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} vol=${Number(inv.volume).toFixed(3)}`,
       ];
     }
-    return [true, `ERR: unknown tool '${name}'`];
+    return [true, `ERR: unknown tool '${name}' (valid: eval, inspect, tx, export)`];
   } catch (err) {
     return [true, `ERR: ${err instanceof Error ? err.message : String(err)}`];
   }

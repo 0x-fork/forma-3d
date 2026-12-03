@@ -1,7 +1,7 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
-use crate::boolean::{boolean_op, BoolOp};
+use crate::boolean::{boolean_op, BoolOp, OverlapCheck};
 use crate::export::export_mesh_with_unit;
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
@@ -13,15 +13,15 @@ use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum SceneError {
     #[error("unknown part '{0}' (existing parts: {1})")]
     UnknownPart(String, String),
-    #[error("unknown checkpoint '{0}'")]
-    UnknownCheckpoint(String),
+    #[error("unknown checkpoint '{0}'{1}")]
+    UnknownCheckpoint(String, String),
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("scene has no parts to export")]
@@ -32,9 +32,60 @@ pub enum SceneError {
     InvariantViolation { part: String, reason: String },
 }
 
+#[derive(Debug)]
+struct CachedPart {
+    mesh: Arc<PolyMesh>,
+    inv: MeshInvariants,
+    overlap: OnceLock<OverlapCheck>,
+    self_ix: OnceLock<OverlapCheck>,
+}
+
+impl CachedPart {
+    fn new(
+        mesh: Arc<PolyMesh>,
+        inv: MeshInvariants,
+        overlap: Option<OverlapCheck>,
+        self_ix: Option<OverlapCheck>,
+    ) -> Self {
+        let overlap_cell = OnceLock::new();
+        if let Some(ov) = overlap {
+            let _ = overlap_cell.set(ov);
+        }
+        let self_ix_cell = OnceLock::new();
+        if let Some(si) = self_ix {
+            let _ = self_ix_cell.set(si);
+        }
+        Self {
+            mesh,
+            inv,
+            overlap: overlap_cell,
+            self_ix: self_ix_cell,
+        }
+    }
+
+    fn overlap_check(&self) -> OverlapCheck {
+        *self.overlap.get_or_init(|| {
+            if self.inv.components > 1 {
+                crate::boolean::check_overlapping_components(&self.mesh)
+            } else {
+                OverlapCheck::Clear
+            }
+        })
+    }
+
+    fn self_ix_check(&self) -> OverlapCheck {
+        *self.self_ix.get_or_init(|| {
+            crate::boolean::check_self_intersections(
+                &self.mesh,
+                crate::boolean::SELF_INTERSECTION_BUDGET,
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
-    parts: BTreeMap<String, Arc<PolyMesh>>,
+    parts: BTreeMap<String, Arc<CachedPart>>,
     scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     op_counter: u32,
@@ -62,7 +113,7 @@ pub struct Observation {
 
 #[derive(Debug, Clone)]
 pub struct Scene {
-    parts: BTreeMap<String, Arc<PolyMesh>>,
+    parts: BTreeMap<String, Arc<CachedPart>>,
     scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
@@ -252,7 +303,7 @@ impl Scene {
         let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
             .parts
             .iter()
-            .map(|(name, mesh)| (name.as_str(), mesh, [0.0, 0.0, 0.0]))
+            .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
             .collect();
         crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, self.unit).map_err(SceneError::OpFailed)
     }
@@ -298,7 +349,24 @@ impl Scene {
     pub fn get_part(&self, name: &str) -> Result<&Arc<PolyMesh>, SceneError> {
         self.parts
             .get(name)
+            .map(|entry| &entry.mesh)
             .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+    }
+
+    /// Return cached `MeshInvariants` for a named part without recomputing.
+    pub fn get_invariants(&self, name: &str) -> Result<&MeshInvariants, SceneError> {
+        self.parts
+            .get(name)
+            .map(|entry| &entry.inv)
+            .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+    }
+
+    /// Snapshot cached `MeshInvariants` for all named parts without recomputing.
+    pub fn invariants_map(&self) -> BTreeMap<String, MeshInvariants> {
+        self.parts
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.inv.clone()))
+            .collect()
     }
 
     fn capture_snapshot(&self) -> SceneSnapshot {
@@ -361,11 +429,15 @@ impl Scene {
     }
 
     pub fn rollback(&mut self, name: &str) -> Result<(), SceneError> {
-        let snap = self
-            .snapshots
-            .get(name)
-            .cloned()
-            .ok_or_else(|| SceneError::UnknownCheckpoint(name.to_string()))?;
+        let snap = self.snapshots.get(name).cloned().ok_or_else(|| {
+            let avail = if self.snapshots.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<&str> = self.snapshots.keys().map(String::as_str).collect();
+                format!(" (existing checkpoints: {})", names.join(", "))
+            };
+            SceneError::UnknownCheckpoint(name.to_string(), avail)
+        })?;
         self.push_undo();
         self.parts = snap.parts;
         self.scalars = snap.scalars;
@@ -408,6 +480,12 @@ impl Scene {
             mesh.flip_winding();
             inv = MeshInvariants::compute(&mesh);
         }
+        let mut cached_overlap = if inv.components <= 1 {
+            Some(OverlapCheck::Clear)
+        } else {
+            None
+        };
+        let mut cached_self_ix = None;
         if self.strict_manifold {
             if mesh.faces.is_empty() {
                 return Err(SceneError::InvariantViolation {
@@ -442,9 +520,9 @@ impl Scene {
             let overlap = if inv.components > 1 {
                 crate::boolean::check_overlapping_components(&mesh)
             } else {
-                crate::boolean::OverlapCheck::Clear
+                OverlapCheck::Clear
             };
-            if overlap == crate::boolean::OverlapCheck::Overlap {
+            if overlap == OverlapCheck::Overlap {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
@@ -453,7 +531,7 @@ impl Scene {
                     ),
                 });
             }
-            if overlap == crate::boolean::OverlapCheck::Unverified {
+            if overlap == OverlapCheck::Unverified {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
@@ -462,15 +540,18 @@ impl Scene {
                     ),
                 });
             }
+            cached_overlap = Some(overlap);
             match crate::boolean::check_self_intersections(&mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
-                crate::boolean::OverlapCheck::Clear => {}
-                crate::boolean::OverlapCheck::Overlap => {
+                OverlapCheck::Clear => {
+                    cached_self_ix = Some(OverlapCheck::Clear);
+                }
+                OverlapCheck::Overlap => {
                     return Err(SceneError::InvariantViolation {
                         part: name,
                         reason: "self-intersecting surface (faces of one shell pass through each other)".into(),
                     });
                 }
-                crate::boolean::OverlapCheck::Unverified => {
+                OverlapCheck::Unverified => {
                     return Err(SceneError::InvariantViolation {
                         part: name,
                         reason: "self-intersection check exceeded its work budget (mesh too dense to verify; simplify or run without --strict)".into(),
@@ -480,7 +561,13 @@ impl Scene {
         }
         self.last_modified = Some(name.clone());
         self.scalars.remove(&name);
-        self.parts.insert(name, Arc::new(mesh));
+        let entry = Arc::new(CachedPart::new(
+            Arc::new(mesh),
+            inv.clone(),
+            cached_overlap,
+            cached_self_ix,
+        ));
+        self.parts.insert(name, entry);
         Ok(inv)
     }
 
@@ -720,9 +807,9 @@ impl Scene {
             return Err(SceneError::EmptyScene);
         }
         let mut iter = self.parts.values();
-        let mut out = (**iter.next().unwrap()).clone();
+        let mut out = (*iter.next().unwrap().mesh).clone();
         for p in iter {
-            out.append_mesh(p);
+            out.append_mesh(&p.mesh);
         }
         Ok(out)
     }
@@ -733,13 +820,26 @@ impl Scene {
             return Ok((**self.get_part(p)?).clone());
         }
         if let Some(last) = self.last_part_name() {
-            return Ok((**self.parts.get(last).unwrap()).clone());
+            return Ok((*self.parts.get(last).unwrap().mesh).clone());
         }
         self.merged_scene_mesh()
     }
 
     pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {
-        let mesh = self.merged_mesh(part_opt)?;
+        if let Some(p) = part_opt {
+            let entry = self
+                .parts
+                .get(p)
+                .ok_or_else(|| SceneError::UnknownPart(p.to_string(), self.part_list_str()))?;
+            export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
+            return Ok(entry.inv.clone());
+        }
+        if let Some(last) = self.last_part_name() {
+            let entry = self.parts.get(last).unwrap();
+            export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
+            return Ok(entry.inv.clone());
+        }
+        let mesh = self.merged_scene_mesh()?;
         export_mesh_with_unit(&mesh, path, self.unit).map_err(SceneError::OpFailed)?;
         Ok(MeshInvariants::compute(&mesh))
     }
@@ -748,16 +848,11 @@ impl Scene {
     pub fn observe(&self, elapsed_ms: f64, prev: Option<&BTreeMap<String, MeshInvariants>>) -> Observation {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
-        let mut lines = Vec::new();
-        if self.unit == Unit::default() {
-            lines.push(format!("OK [{elapsed_ms:.2}ms] parts={}", self.parts.len()));
-        } else {
-            lines.push(format!("OK [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit));
-        }
+        let mut lines = vec![String::new()];
 
         let mut all_manifold = true;
-        for (name, mesh) in &self.parts {
-            let inv = MeshInvariants::compute(mesh);
+        for (name, entry) in &self.parts {
+            let inv = &entry.inv;
             if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
                 all_manifold = false;
                 warnings.push(format!(
@@ -765,33 +860,29 @@ impl Scene {
                     inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
                 ));
             }
-            let overlap = if inv.components > 1 {
-                crate::boolean::check_overlapping_components(mesh)
-            } else {
-                crate::boolean::OverlapCheck::Clear
-            };
-            if overlap == crate::boolean::OverlapCheck::Overlap {
+            let overlap = entry.overlap_check();
+            if overlap == OverlapCheck::Overlap {
                 all_manifold = false;
                 warnings.push(format!(
                     "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
                     inv.components
                 ));
             }
-            if overlap == crate::boolean::OverlapCheck::Unverified {
+            if overlap == OverlapCheck::Unverified {
                 warnings.push(format!(
-                    "part '{name}': shell overlap check skipped, work budget exceeded ({} shells too densely interleaved to verify)",
+                    "part '{name}': shell overlap check unverified (work budget exceeded; {} shells too densely interleaved to verify)",
                     inv.components
                 ));
             }
-            if overlap == crate::boolean::OverlapCheck::Clear {
-                match crate::boolean::check_self_intersections(mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
-                    crate::boolean::OverlapCheck::Clear => {}
-                    crate::boolean::OverlapCheck::Overlap => {
+            if overlap != OverlapCheck::Overlap {
+                match entry.self_ix_check() {
+                    OverlapCheck::Clear => {}
+                    OverlapCheck::Overlap => {
                         all_manifold = false;
                         warnings.push(format!("part '{name}' has a self-intersecting surface (faces pass through each other)"));
                     }
-                    crate::boolean::OverlapCheck::Unverified => {
-                        warnings.push(format!("part '{name}': self-intersection check skipped, work budget exceeded"));
+                    OverlapCheck::Unverified => {
+                        warnings.push(format!("part '{name}': self-intersection check unverified (work budget exceeded)"));
                     }
                 }
             }
@@ -799,8 +890,15 @@ impl Scene {
                 warnings.push(format!("part '{name}' has {} micro-sliver faces", inv.degenerate_faces));
             }
             lines.push(inv.summary_line(name));
-            invs.insert(name.clone(), inv);
+            invs.insert(name.clone(), inv.clone());
         }
+
+        let status = if all_manifold { "OK" } else { "ERR" };
+        lines[0] = if self.unit == Unit::default() {
+            format!("{status} [{elapsed_ms:.2}ms] parts={}", self.parts.len())
+        } else {
+            format!("{status} [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit)
+        };
 
         let mut diff_parts = Vec::new();
         if let Some(prev_map) = prev {
@@ -840,5 +938,55 @@ impl Scene {
             warnings,
             text: lines.join("\n"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_part_persists_across_snapshots_and_unverified_still_checks_self_ix() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+        let entry_ptr = Arc::clone(s.parts.get("a").unwrap());
+        assert_eq!(entry_ptr.overlap.get(), Some(&OverlapCheck::Clear));
+        assert_eq!(entry_ptr.self_ix.get(), Some(&OverlapCheck::Clear));
+
+        s.checkpoint("v1");
+        s.add_box("a", 4.0, 4.0, 4.0, Vec3::ZERO).unwrap();
+        assert!(!Arc::ptr_eq(&entry_ptr, s.parts.get("a").unwrap()));
+        s.rollback("v1").unwrap();
+        assert!(Arc::ptr_eq(&entry_ptr, s.parts.get("a").unwrap()));
+
+        // Simulate an Unverified multi-shell overlap alongside a self-intersecting single shell:
+        // observe() must NOT skip self_ix_check() when overlap is Unverified.
+        let mut m = primitives::make_box(2.0, 2.0, 2.0, 1);
+        let corner = m
+            .verts
+            .iter()
+            .position(|v| v.x > 0.0 && v.y > 0.0 && v.z > 0.0)
+            .unwrap();
+        m.verts[corner] = Vec3::new(-3.0, -3.0, -0.2);
+        let inv = MeshInvariants::compute(&m);
+        let entry = Arc::new(CachedPart::new(
+            Arc::new(m),
+            inv,
+            Some(OverlapCheck::Unverified),
+            None,
+        ));
+        let mut s2 = Scene::new();
+        s2.parts.insert("bad".into(), entry);
+        let obs = s2.observe(1.0, None);
+        assert!(!obs.ok, "self-intersection must mark ok=false even when overlap is Unverified");
+        assert!(obs.text.starts_with("ERR [1.00ms]"), "obs.text={}", obs.text);
+        assert!(obs.warnings.iter().any(|w| w.contains("unverified")), "{:?}", obs.warnings);
+        assert!(obs.warnings.iter().any(|w| w.contains("self-intersecting")), "{:?}", obs.warnings);
+        assert_eq!(
+            s2.parts.get("bad").unwrap().self_ix.get(),
+            Some(&OverlapCheck::Overlap),
+            "self_ix result should be cached after observe()"
+        );
     }
 }
