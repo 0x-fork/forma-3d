@@ -35,6 +35,7 @@ pub enum SceneError {
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PolyMesh>>,
+    scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
@@ -53,6 +54,7 @@ pub struct Observation {
 #[derive(Debug, Clone)]
 pub struct Scene {
     parts: BTreeMap<String, Arc<PolyMesh>>,
+    scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
@@ -78,6 +80,7 @@ impl Scene {
     pub fn new() -> Self {
         Self {
             parts: BTreeMap::new(),
+            scalars: BTreeMap::new(),
             last_modified: None,
             snapshots: BTreeMap::new(),
             undo_stack: Vec::new(),
@@ -91,6 +94,26 @@ impl Scene {
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
         }
+    }
+
+    /// Persist a scalar variable on the scene (participates in transactional checkpoints, rollbacks, and undo).
+    pub fn set_scalar(&mut self, name: impl Into<String>, val: f64) {
+        self.scalars.insert(name.into(), val);
+    }
+
+    /// Look up a persisted scalar variable on the scene.
+    pub fn get_scalar(&self, name: &str) -> Option<f64> {
+        self.scalars.get(name).copied()
+    }
+
+    /// Borrow all persisted scalar variables on the scene.
+    pub fn scalars(&self) -> &BTreeMap<String, f64> {
+        &self.scalars
+    }
+
+    /// Remove all persisted scalar variables from the scene.
+    pub fn clear_scalars(&mut self) {
+        self.scalars.clear();
     }
 
     /// Attach an in-memory binary asset (e.g. `.glb`, `.obj`, `.stl`) for zero-disk `load("name")` in servers/WASM.
@@ -169,10 +192,43 @@ impl Scene {
         crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
     }
 
+    /// Render a 2x2 studio quad preview PNG of ALL named parts in the scene combined.
+    pub fn render_preview_scene(&self, path: &Path, size: usize) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::render_quad_png(&mesh, path, size).map_err(SceneError::OpFailed)
+    }
+
+    /// Render a named view (`quad|front|back|right|left|top|iso`) of ALL named parts in the scene combined.
+    pub fn render_preview_scene_view(&self, path: &Path, size: usize, view: &str) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
+    }
+
+    /// Render a 2x2 studio quad preview PNG of ALL named parts in the scene directly to in-memory bytes.
+    pub fn render_preview_scene_bytes(&self, size: usize) -> Result<Vec<u8>, SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::render_quad_png_bytes(&mesh, size).map_err(SceneError::OpFailed)
+    }
+
     pub fn export_blueprint_svg(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {
         let mesh = self.merged_mesh(part_opt)?;
         let title = part_opt.or_else(|| self.last_part_name()).unwrap_or("forma_part");
-        crate::render::write_blueprint_svg(&mesh, title, path).map_err(SceneError::OpFailed)
+        crate::render::write_blueprint_svg_with_unit(&mesh, title, path, self.unit)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Export a 1200x900 engineering SVG blueprint of ALL named parts in the scene combined.
+    pub fn export_blueprint_svg_scene(&self, path: &Path) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::write_blueprint_svg_with_unit(&mesh, "forma_scene", path, self.unit)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Render a 1200x900 engineering SVG blueprint of ALL named parts in the scene as a String.
+    pub fn export_blueprint_svg_scene_string(&self) -> Result<String, SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::render_blueprint_svg_string_with_unit(&mesh, "forma_scene", self.unit)
+            .map_err(SceneError::OpFailed)
     }
 
     /// Export `mesh` (typically from [`Scene::merged_mesh`]) to in-memory bytes by extension,
@@ -189,6 +245,32 @@ impl Scene {
             .map(|(name, mesh)| (name.as_str(), mesh, [0.0, 0.0, 0.0]))
             .collect();
         crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, self.unit).map_err(SceneError::OpFailed)
+    }
+
+    /// Export all named scene parts as a multi-node `.glb` or `.blend` scene file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_scene_path(&self, path: &Path) -> Result<usize, SceneError> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        let bytes = self.export_scene_glb_bytes(true)?;
+        match ext.as_str() {
+            "glb" => {
+                std::fs::write(path, &bytes).map_err(|e| SceneError::OpFailed(e.to_string()))?;
+                Ok(bytes.len())
+            }
+            "blend" => {
+                crate::export::write_blend_from_glb_bytes(&bytes, path)
+                    .map_err(SceneError::OpFailed)?;
+                let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+                Ok(len)
+            }
+            _ => Err(SceneError::OpFailed(format!(
+                "multi-node scene export requires .glb or .blend (got '.{ext}')"
+            ))),
+        }
     }
 
     pub fn part_names(&self) -> Vec<String> {
@@ -212,6 +294,7 @@ impl Scene {
     pub fn push_undo(&mut self) {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
+            scalars: self.scalars.clone(),
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
@@ -231,6 +314,7 @@ impl Scene {
             name.to_string(),
             SceneSnapshot {
                 parts: self.parts.clone(),
+                scalars: self.scalars.clone(),
                 last_modified: self.last_modified.clone(),
                 op_counter: self.op_counter,
                 unit: self.unit,
@@ -246,6 +330,7 @@ impl Scene {
             .ok_or_else(|| SceneError::UnknownCheckpoint(name.to_string()))?;
         self.push_undo();
         self.parts = snap.parts;
+        self.scalars = snap.scalars;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
@@ -255,6 +340,7 @@ impl Scene {
     pub fn undo(&mut self) -> Result<(), SceneError> {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
+        self.scalars = snap.scalars;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
@@ -351,6 +437,7 @@ impl Scene {
             }
         }
         self.last_modified = Some(name.clone());
+        self.scalars.remove(&name);
         self.parts.insert(name, Arc::new(mesh));
         Ok(inv)
     }
@@ -585,14 +672,8 @@ impl Scene {
         self.set_part(target, res)
     }
 
-    /// Return the requested part, or the last modified part (avoiding exporting leaked temp operands).
-    pub fn merged_mesh(&self, part_opt: Option<&str>) -> Result<PolyMesh, SceneError> {
-        if let Some(p) = part_opt {
-            return Ok((**self.get_part(p)?).clone());
-        }
-        if let Some(last) = self.last_part_name() {
-            return Ok((**self.parts.get(last).unwrap()).clone());
-        }
+    /// Combine ALL named scene parts into a single `PolyMesh`, preserving every part's materials and colors.
+    pub fn merged_scene_mesh(&self) -> Result<PolyMesh, SceneError> {
         if self.parts.is_empty() {
             return Err(SceneError::EmptyScene);
         }
@@ -602,6 +683,17 @@ impl Scene {
             out.append_mesh(p);
         }
         Ok(out)
+    }
+
+    /// Return the requested part, or the last modified part (avoiding exporting leaked temp operands).
+    pub fn merged_mesh(&self, part_opt: Option<&str>) -> Result<PolyMesh, SceneError> {
+        if let Some(p) = part_opt {
+            return Ok((**self.get_part(p)?).clone());
+        }
+        if let Some(last) = self.last_part_name() {
+            return Ok((**self.parts.get(last).unwrap()).clone());
+        }
+        self.merged_scene_mesh()
     }
 
     pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {

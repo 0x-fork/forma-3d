@@ -123,8 +123,31 @@ pub extern "C" fn forma_session_new() -> u32 {
         let mut s = st.borrow_mut();
         let id = s.next_id;
         s.next_id = s.next_id.wrapping_add(1).max(1);
-        s.sessions.insert(id, Scene::new());
+        let mut scene = Scene::new();
+        scene.allow_fs_import = false;
+        s.sessions.insert(id, scene);
         id
+    })
+}
+
+/// Set the model unit for a session (`m`, `cm`, `mm`, `um`, `in`, `ft`).
+#[no_mangle]
+pub extern "C" fn forma_session_set_unit(id: u32, unit_ptr: *const u8, unit_len: usize) -> u32 {
+    let unit_str = match unsafe { read_utf8(unit_ptr, unit_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let unit = match forma_core::Unit::parse(&unit_str) {
+        Ok(u) => u,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.unit = unit;
+        s.set_ok_str(unit.symbol())
     })
 }
 
@@ -220,9 +243,12 @@ pub extern "C" fn forma_session_tx(
                 .map_err(|e| e.to_string()),
             "reset" => {
                 *scene = Scene::new();
+                scene.allow_fs_import = false;
                 Ok("OK scene reset".into())
             }
-            other => Err(format!("unknown tx action '{other}'")),
+            other => Err(format!(
+                "unknown tx action '{other}' (valid: checkpoint, rollback, undo, reset)"
+            )),
         };
         match res {
             Ok(msg) => s.set_ok_str(msg),
@@ -267,7 +293,7 @@ pub extern "C" fn forma_session_export(
             }
             "svg" => {
                 let title = part_opt.as_deref().unwrap_or("FORMA PART");
-                forma_core::render::render_blueprint_svg_string(&mesh, title)
+                forma_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
                     .map(|svg| svg.into_bytes())
             }
             other => scene.export_mesh_bytes(&mesh, other),
@@ -289,6 +315,37 @@ pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
         };
         match scene.export_scene_glb_bytes(true) {
             Ok(bytes) => s.set_ok_bytes(bytes),
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Render a 2x2 studio quad preview PNG of all named scene parts combined.
+#[no_mangle]
+pub extern "C" fn forma_session_export_scene_png(id: u32, size: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let sz = if size == 0 { 512 } else { size as usize };
+        match scene.render_preview_scene_bytes(sz) {
+            Ok(bytes) => s.set_ok_bytes(bytes),
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Render a 1200x900 dimensioned engineering SVG blueprint of all named scene parts combined.
+#[no_mangle]
+pub extern "C" fn forma_session_export_scene_svg(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        match scene.export_blueprint_svg_scene_string() {
+            Ok(svg) => s.set_ok_str(svg),
             Err(e) => s.set_err(e.to_string()),
         }
     })

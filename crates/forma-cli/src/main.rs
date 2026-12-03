@@ -1,65 +1,41 @@
-//! forma: Unix-composable headless 3D modeling CLI for LLM agents.
+//! forma: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict] [--json] [--out FILE] [SCRIPT_FILE | -]
-//!   forma spec [--dialect pipe|compact]
-//!   forma version
+//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   forma draw [--scene] --out blueprint.svg [file|-]
+//!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
+//!   forma version | --version | -V
 
 use forma_core::{Scene, Unit};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{self, Command};
+use std::process;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
     println!(
-        "forma 0.4.2 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
+        "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
-           forma render [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
-           forma draw --out blueprint.svg [file|-]\n\
+           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
+           forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
+           forma draw [--scene] --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
+           forma version | --version | -V\n\
            forma --help\n\
+         \n\
+         EXIT CODES:\n\
+           0  Success\n\
+           1  Script, I/O, or export error\n\
+           2  Invalid CLI usage or flag\n\
+           3  Strict manifold/invariant check failed\n\
          \n\
          Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
          emits compact spatial/topological diagnostics to stdout, and exports deterministically."
     );
-}
-
-fn export_with_blend_bridge(scene: &Scene, out: &PathBuf) -> Result<(), String> {
-    let ext = out
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_lowercase())
-        .unwrap_or_default();
-    if ext == "blend" {
-        let tmp_glb = out.with_extension("tmp_forma.glb");
-        scene.export(&tmp_glb, None).map_err(|e| e.to_string())?;
-        let blender = std::env::var("BLENDER_BIN")
-            .unwrap_or_else(|_| "/Applications/Blender.app/Contents/MacOS/Blender".into());
-        let py = format!(
-            "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
-             bpy.ops.import_scene.gltf(filepath={:?}); \
-             bpy.ops.wm.save_as_mainfile(filepath={:?})",
-            tmp_glb.to_string_lossy(),
-            out.to_string_lossy()
-        );
-        let status = Command::new(&blender)
-            .args(["--background", "--factory-startup", "--python-expr", &py])
-            .output()
-            .map_err(|e| format!("failed to invoke blender bridge ({blender}): {e}"))?;
-        let _ = std::fs::remove_file(&tmp_glb);
-        if !status.status.success() {
-            return Err(format!(
-                "blender .blend bridge failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            ));
-        }
-        Ok(())
-    } else {
-        scene.export(out, None).map(|_| ()).map_err(|e| e.to_string())
-    }
 }
 
 fn main() {
@@ -71,7 +47,7 @@ fn main() {
 
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
-            println!("forma 0.4.2");
+            println!("forma {VERSION}");
             return;
         }
         "spec" => {
@@ -80,23 +56,42 @@ fn main() {
             let mut topic: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
-                if (args[i] == "--dialect" || args[i] == "-d") && i + 1 < args.len() {
-                    dialect = Dialect::parse_name(&args[i + 1]).unwrap_or_else(|e| {
-                        eprintln!("ERR: {e}");
+                match args[i].as_str() {
+                    "--dialect" | "-d" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("ERR: --dialect requires value (pipe|compact)");
+                            process::exit(2);
+                        }
+                        dialect = Dialect::parse_name(&args[i + 1]).unwrap_or_else(|e| {
+                            eprintln!("ERR: {e}");
+                            process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--topic" | "-t" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene)");
+                            process::exit(2);
+                        }
+                        topic = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--gbnf" => {
+                        gbnf = true;
+                        i += 1;
+                    }
+                    arg if arg.starts_with('-') => {
+                        eprintln!("ERR: unknown flag '{arg}' for `forma spec`. Run `forma --help`.");
                         process::exit(2);
-                    });
-                    i += 2;
-                } else if (args[i] == "--topic" || args[i] == "-t") && i + 1 < args.len() {
-                    topic = Some(args[i + 1].clone());
-                    i += 2;
-                } else if args[i] == "--gbnf" {
-                    gbnf = true;
-                    i += 1;
-                } else if !args[i].starts_with('-') && topic.is_none() {
-                    topic = Some(args[i].clone());
-                    i += 1;
-                } else {
-                    i += 1;
+                    }
+                    arg if topic.is_none() => {
+                        topic = Some(arg.to_string());
+                        i += 1;
+                    }
+                    arg => {
+                        eprintln!("ERR: unexpected argument '{arg}' for `forma spec`. Run `forma --help`.");
+                        process::exit(2);
+                    }
                 }
             }
             if let Some(t) = topic {
@@ -231,11 +226,28 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            arg if arg.starts_with('-') && arg != "-" => {
+                eprintln!("ERR: unknown flag '{arg}'. Run `forma --help`.");
+                process::exit(2);
+            }
             arg => {
+                if in_file.is_some() {
+                    eprintln!("ERR: unexpected extra input file '{arg}' (only one script file is accepted)");
+                    process::exit(2);
+                }
                 in_file = Some(arg.to_string());
                 i += 1;
             }
         }
+    }
+
+    if is_render_cmd && render_path.is_none() {
+        eprintln!("ERR: `forma render` requires `--out preview.png`");
+        process::exit(2);
+    }
+    if is_draw_cmd && draw_path.is_none() {
+        eprintln!("ERR: `forma draw` requires `--out blueprint.svg`");
+        process::exit(2);
     }
 
     let src = match in_file.as_deref() {
@@ -266,31 +278,33 @@ fn main() {
         Ok(obs) => {
             if let Some(ref out) = out_path {
                 if export_scene {
-                    match scene.export_scene_glb_bytes(true) {
-                        Ok(bytes) => {
-                            if let Err(e) = std::fs::write(out, bytes) {
-                                eprintln!("ERR: scene export failed: {e}");
-                                process::exit(1);
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("ERR: scene export failed: {e}");
-                            process::exit(1);
-                        }
+                    if let Err(e) = scene.export_scene_path(out) {
+                        eprintln!("ERR: scene export failed: {e}");
+                        process::exit(1);
                     }
-                } else if let Err(e) = export_with_blend_bridge(&scene, out) {
+                } else if let Err(e) = scene.export(out, None) {
                     eprintln!("ERR: export failed: {e}");
                     process::exit(1);
                 }
             }
             if let Some(ref png) = render_path {
-                if let Err(e) = scene.render_preview_view(png, None, render_size, &render_view) {
+                let res = if export_scene {
+                    scene.render_preview_scene_view(png, render_size, &render_view)
+                } else {
+                    scene.render_preview_view(png, None, render_size, &render_view)
+                };
+                if let Err(e) = res {
                     eprintln!("ERR: render failed: {e}");
                     process::exit(1);
                 }
             }
             if let Some(ref svg) = draw_path {
-                if let Err(e) = scene.export_blueprint_svg(svg, None) {
+                let res = if export_scene {
+                    scene.export_blueprint_svg_scene(svg)
+                } else {
+                    scene.export_blueprint_svg(svg, None)
+                };
+                if let Err(e) = res {
                     eprintln!("ERR: draw failed: {e}");
                     process::exit(1);
                 }

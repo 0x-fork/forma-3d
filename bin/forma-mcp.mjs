@@ -1,22 +1,26 @@
 #!/usr/bin/env node
 /**
- * forma-3d-mcp — Thin, minimal-schema stdio JSON-RPC 2.0 MCP server (4 tools, 789 o200k tokens).
+ * forma-3d-mcp — Minimal-schema stdio JSON-RPC 2.0 MCP server (4 tools, 721 o200k tokens).
  * Powered by Forma's bundled pure-Rust WebAssembly engine (zero external dependencies).
  */
 
-import { createInterface } from "node:readline";
-import { writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { stat, writeFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline";
 import { loadForma } from "../lib/index.mjs";
+import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
 
-const VERSION = "0.4.2";
+const VERSION = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf-8")
+).version;
 
 function buildToolsSchema(specPipe) {
   return [
     {
       name: "eval",
-      description: `Run transactional Forma-Pipe code (auto-rollback on error); returns compact bbox/vol/manifold diff.\n${specPipe}`,
+      description: `Run transactional Forma-Pipe code; returns bbox/vol/manifold diff.\n${specPipe}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -28,7 +32,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "inspect",
-      description: "Scene invariants/tags, or domain spec if topic set.",
+      description: "Scene invariants/tags, or topic spec if topic set.",
       inputSchema: {
         type: "object",
         properties: {
@@ -38,7 +42,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "tx",
-      description: "CoW snapshot control: checkpoint|rollback|undo|reset.",
+      description: "CoW snapshot: checkpoint|rollback|undo|reset.",
       inputSchema: {
         type: "object",
         properties: {
@@ -50,7 +54,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export to .glb/.step/.3mf/.stl/.obj/.svg or 2x2 studio preview .png.",
+      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend or 4-view .png.",
       inputSchema: {
         type: "object",
         properties: {
@@ -71,12 +75,9 @@ async function handleToolCall(engine, session, name, args) {
       if (typeof args?.code !== "string") {
         return [true, "ERR: missing 'code' string"];
       }
-      const t0 = performance.now();
       const strict = args.strict === undefined ? true : Boolean(args.strict);
       const obs = session.eval(args.code, { strict });
-      const ms = performance.now() - t0;
-      const text = obs.text.replace("[0.00ms]", `[${ms.toFixed(2)}ms]`);
-      return [false, text];
+      return [false, obs.text];
     }
     if (name === "inspect") {
       if (typeof args?.topic === "string" && args.topic.trim().length > 0) {
@@ -96,18 +97,54 @@ async function handleToolCall(engine, session, name, args) {
         return [true, "ERR: missing 'path'"];
       }
       const p = args.path;
+      const ext = extname(p).replace(/^\./, "").toLowerCase();
       if (args.scene === true) {
+        const partsCount = Object.keys(session.inspect().parts ?? {}).length;
+        const size = Number.isInteger(args.size) ? args.size : 512;
+        if (ext === "png") {
+          const t0 = performance.now();
+          const bytes = session.exportScenePngBytes(size);
+          await writeFile(p, bytes);
+          const ms = performance.now() - t0;
+          return [
+            false,
+            `OK rendered ${size}x${size} scene quad preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
+          ];
+        }
+        if (ext === "svg") {
+          const t0 = performance.now();
+          const svg = session.exportSceneSvg();
+          await writeFile(p, svg, "utf-8");
+          const ms = performance.now() - t0;
+          return [
+            false,
+            `OK drew scene engineering blueprint '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
+          ];
+        }
+        if (ext === "blend") {
+          await writeBlendFromGlbBytes(session.exportSceneBytes(), p);
+          const byteLen = (await stat(p)).size;
+          return [false, `OK exported multi-node scene '${p}' (${byteLen} bytes, parts=${partsCount})`];
+        }
+        if (ext !== "glb") {
+          return [
+            true,
+            `ERR: multi-node scene export requires .glb, .blend, .png, or .svg (got '.${ext}')`,
+          ];
+        }
         const bytes = session.exportSceneBytes();
         await writeFile(p, bytes);
-        const partsCount = Object.keys(session.inspect().parts ?? {}).length;
         return [false, `OK exported multi-node scene '${p}' (${bytes.length} bytes, parts=${partsCount})`];
       }
       const part = typeof args.part === "string" ? args.part : "";
-      const ext = extname(p).replace(/^\./, "").toLowerCase();
       const size = Number.isInteger(args.size) ? args.size : 512;
       const t0 = performance.now();
-      const bytes = session.exportBytes(ext, { part, size });
-      await writeFile(p, bytes);
+      if (ext === "blend") {
+        await writeBlendFromGlbBytes(session.exportBytes("glb", { part }), p);
+      } else {
+        const bytes = session.exportBytes(ext, { part, size });
+        await writeFile(p, bytes);
+      }
       const ms = performance.now() - t0;
       if (ext === "png") {
         return [false, `OK rendered ${size}x${size} quad preview '${p}' [${ms.toFixed(2)}ms]`];
@@ -118,7 +155,7 @@ async function handleToolCall(engine, session, name, args) {
       const inv = session.invariants(part);
       return [
         false,
-        `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight} NM=${inv.non_manifold_edges} vol=${Number(inv.volume).toFixed(3)}`,
+        `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} vol=${Number(inv.volume).toFixed(3)}`,
       ];
     }
     return [true, `ERR: unknown tool '${name}'`];

@@ -1,11 +1,10 @@
-//! forma-mcp: Thin, minimal-schema, model-agnostic stdio JSON-RPC MCP server.
+//! forma-mcp: Minimal-schema stdio JSON-RPC 2.0 MCP server (<800 o200k tokens across 4 tools).
 //!
-//! Designed specifically for minimal context-window schema tax (<650 tokens total across
-//! all tools!) with 4 composable stateful tools:
-//!   1. `eval`     — Execute Forma modeling script (transactional; returns compact ~120-tok state + diff)
-//!   2. `inspect`  — Return compact spatial/topological summary + face tags without mutating state
-//!   3. `tx`       — Instant copy-on-write snapshot/rollback/undo/reset (`checkpoint`, `rollback`, `undo`, `reset`)
-//!   4. `export`   — Export scene or single part to `.glb`, `.obj`, `.stl` (or `.blend` via bridge)
+//! Tools:
+//!   1. `eval`    — Execute transactional Forma-Pipe code; returns compact state & spatial diff
+//!   2. `inspect` — Return scene invariants/tags or a domain topic spec without mutating state
+//!   3. `tx`      — Copy-on-write snapshot control (`checkpoint`, `rollback`, `undo`, `reset`)
+//!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
 
 use forma_core::Scene;
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
@@ -29,7 +28,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Scene invariants/tags, or domain spec if topic set.",
+            "description": "Scene invariants/tags, or topic spec if topic set.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -51,7 +50,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg or 4-view .png.",
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend or 4-view .png.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -108,7 +107,9 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                     *scene = Scene::new();
                     Ok("OK scene reset".into())
                 }
-                _ => Err(format!("unknown tx action '{action}'")),
+                _ => Err(format!(
+                    "unknown tx action '{action}' (valid: checkpoint, rollback, undo, reset)"
+                )),
             };
             match res {
                 Ok(msg) => (false, msg),
@@ -121,20 +122,53 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
             };
             let part = args.get("part").and_then(|v| v.as_str());
             let path = PathBuf::from(p);
-            let is_png = path
+            let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
-                .map_or(false, |s| s.eq_ignore_ascii_case("png"));
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
             if is_scene {
-                match scene.export_scene_glb_bytes(true) {
-                    Ok(bytes) => match std::fs::write(&path, &bytes) {
-                        Ok(()) => (false, format!("OK exported multi-node scene '{p}' ({} bytes, parts={})", bytes.len(), scene.part_names().len())),
+                if ext == "png" {
+                    let sz = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+                    let t0 = std::time::Instant::now();
+                    match scene.render_preview_scene(&path, sz) {
+                        Ok(()) => (
+                            false,
+                            format!(
+                                "OK rendered {sz}x{sz} scene quad preview '{p}' (parts={}) [{:.2}ms]",
+                                scene.part_names().len(),
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        ),
                         Err(e) => (true, format!("ERR: {e}")),
-                    },
-                    Err(e) => (true, format!("ERR: {e}")),
+                    }
+                } else if ext == "svg" {
+                    let t0 = std::time::Instant::now();
+                    match scene.export_blueprint_svg_scene(&path) {
+                        Ok(()) => (
+                            false,
+                            format!(
+                                "OK drew scene engineering blueprint '{p}' (parts={}) [{:.2}ms]",
+                                scene.part_names().len(),
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        ),
+                        Err(e) => (true, format!("ERR: {e}")),
+                    }
+                } else {
+                    match scene.export_scene_path(&path) {
+                        Ok(byte_len) => (
+                            false,
+                            format!(
+                                "OK exported multi-node scene '{p}' ({byte_len} bytes, parts={})",
+                                scene.part_names().len()
+                            ),
+                        ),
+                        Err(e) => (true, format!("ERR: {e}")),
+                    }
                 }
-            } else if is_png {
+            } else if ext == "png" {
                 let sz = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
                 let t0 = std::time::Instant::now();
                 match scene.render_preview(&path, part, sz) {
@@ -144,13 +178,26 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                     ),
                     Err(e) => (true, format!("ERR: {e}")),
                 }
+            } else if ext == "svg" {
+                let t0 = std::time::Instant::now();
+                match scene.export_blueprint_svg(&path, part) {
+                    Ok(()) => (
+                        false,
+                        format!("OK drew engineering blueprint '{p}' [{:.2}ms]", t0.elapsed().as_secs_f64() * 1000.0),
+                    ),
+                    Err(e) => (true, format!("ERR: {e}")),
+                }
             } else {
                 match scene.export(&path, part) {
                     Ok(inv) => (
                         false,
                         format!(
                             "OK exported '{p}' V={} F={} WT={} NM={} vol={:.3}",
-                            inv.verts, inv.faces, inv.watertight, inv.non_manifold_edges, inv.volume
+                            inv.verts,
+                            inv.faces,
+                            if inv.watertight { "ok" } else { "BAD" },
+                            inv.non_manifold_edges,
+                            inv.volume
                         ),
                     ),
                     Err(e) => (true, format!("ERR: {e}")),
@@ -203,7 +250,7 @@ fn main() {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "forma-mcp", "version": "0.4.2" }
+                    "serverInfo": { "name": "forma-mcp", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),

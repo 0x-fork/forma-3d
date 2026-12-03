@@ -1,9 +1,9 @@
-//! forma-lang: Dual notation parsers/evaluators for empirical LLM ablation.
+//! forma-lang: Parsers and transactional evaluators for Forma's modeling languages.
 //!
-//! - Candidate A (`pipeline` / Forma-Pipe): In-distribution declarative/pipeline dialect
+//! - `pipeline` (`Forma-Pipe`, default): Declarative pipe notation
 //!   (`name = prim(...) | op(...)`) with named keyword arguments and semantic selectors.
-//! - Candidate B (`compact` / Forma-DSL): Compact EBNF-specified positional line-oriented DSL
-//!   (`box f 4 2 .4` / `sub f cyl .5 1 @ ...`).
+//! - `compact` (`Forma-DSL`): Positional line-oriented notation
+//!   (`new f box 4 2 .4` / `sub f cyl .5 1 @ ...`).
 
 pub mod compact;
 pub mod pipeline;
@@ -68,24 +68,22 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
 /// Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp / XGrammar / vLLM).
 pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf");
 
-/// Concise system prompt spec for Candidate A (Forma-Pipe), ~355 o200k tokens.
-/// Keeps core MCP schema strictly <800 tokens; advanced Tier-1 domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up, unit-agnostic numbers, default meters, watertight 3D):
-`name = expr | op | op` (multi-line `|`, math `+ - * / sqrt sin cos pi`, last assigned part exports).
-Primitives (`at=(x,y,z)` or `[(x,y,z),...]`; `z0=Z` sets bottom):
-- `box(sx,sy,sz, at=, z0=)` | `cyl(r,h, segs=32, axis=z, at=, z0=)` (`segs=6`: verts k*60deg)
-- `cone(r0,r1,h)` | `sphere(r)` | `torus(R,r)` | `revolve([(r,z),...], segs=32)` (auto-closes r=0)
-- `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | `tube([(x,y,z),...], r=0.08)`
-- `extrude2d([(x,y),...], z0, z1, holes=)` | `pipe(ro,ri,h)` | `loft([(z,[(x,y),...]),...])` | `thread(r0,r1,pitch,turns)`
-Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
-- `add(b, at=)` | `cut(b, at=)` | `intersect(b)` | `mirror(x|y|z)` | `array(n,step)` | `radial(n,r=,axis=z)` | `shell(t, open_top=true)` | `subsurf(levels=1, crease=false)`
-- `bevel(edges, w, segs=1)` (vertical|top_rim|bottom_rim|outer_rim|sharp|all) | `extrude(faces, d)` | `inset(faces, amt, depth=0)`
-- `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(sx,sy,sz)` | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
-- `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
-- `units("mm")` (m|cm|mm|um|in|ft): declare the unit your numbers are in; .3mf/.step carry it, .glb is scaled to metres
-More: `inspect(topic="deform|curves|uv|remesh|scene")`"#;
+/// Concise reference for Forma-Pipe (~485 o200k tokens).
+/// Keeps core MCP tool schemas strictly under 800 tokens; advanced topics load on demand via `spec_topic`.
+pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up, watertight, default m; scalars persist):
+name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; [e for i in range(n)]; math +-*/ sqrt sin cos tan asin acos atan atan2 abs pi; last exports, export scene=true for .glb/.png/.svg).
+Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
+box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h) sphere(r) torus(R,r) pipe(ro,ri,h)
+revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y),...]),...]) gear(z,m=,h=,bore=)
+arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
+Ops (| or op(m,...); add/cut take at=):
+add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
+bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
+move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
+mat(name,color=(r,g,b),metallic=,roughness=) color(r,g,b) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z)
+Topics: deform|curves|uv|remesh|scene"#;
 
-/// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
+/// Progressive on-demand domain specs (loaded only when requested).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
     match topic.trim().to_lowercase().as_str() {
         "deform" => Ok(
@@ -93,7 +91,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `solidify(t, offset=-1.0, open_top=false)` — true vertex-normal offset shell (safe on concave/curved shapes)\n\
              - `deform(\"bend\"|\"twist\"|\"taper\", axis=x|y|z, angle=45, factor=0.5, subdivs=0)` — auto-subdivides & deforms\n\
              - `deform(\"curve\", path=[(x,y,z),...], axis=x|y|z)` — parallel-transport curve warp (accepts `bezier()`/`nurbs()`)\n\
-             - `deform(\"lattice\", corners=[8 Vec3 points])` — trilinear 3D FFD cage"
+             - `deform(\"lattice\", corners=[8 Vec3 points in (x,y,z) bit order: 000,100,010,110,001,101,011,111])` — trilinear 3D FFD cage"
         ),
         "curves" => Ok(
             "Forma-Pipe // Curves & Sketch Holes:\n\
@@ -110,19 +108,22 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         ),
         "remesh" => Ok(
             "Forma-Pipe // Remesh, Bisect & Import:\n\
-             - `remesh(voxel_size=0.08)` — pure-Rust Surface Nets voxel remesh (heals dirty/multi-shell meshes to watertight)\n\
+             - `remesh(voxel_size=0.0)` — Surface Nets voxel remesh (0 = auto diag/28; heals dirty/multi-shell meshes to watertight)\n\
              - `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)` — exact watertight half-space plane cut + planar cap\n\
              - `load(\"path.glb|obj|stl\")` — import external 3D asset (or uploaded key in forma-server)"
         ),
         "scene" => Ok(
-            "Forma-Pipe // Multi-Object glTF Scene Graph:\n\
-             - Pass `scene: true` to MCP `export` or `--scene` to `forma eval --out scene.glb` to export all named parts as separate glTF 2.0 nodes with shared Arc<PolyMesh> instancing."
+            "Forma-Pipe // Multi-Object Scene Graph & Previews:\n\
+             - Pass `scene: true` to MCP `export` (or `--scene` in `forma eval`) for:\n\
+               - `.glb` / `.blend`: export all named parts as separate scene nodes with shared mesh instancing.\n\
+               - `.png` / `.svg`: render or draw all named scene parts together with their materials (no need to boolean-merge a dummy assembly).\n\
+             - Prefix temporary/helper meshes with `_` (e.g. `_cut = ...`) so they stay local and do not appear in `scene.parts` or `scene: true` exports; remove an existing named part with `del(\"name\")`."
         ),
         other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
     }
 }
 
-/// Concise system prompt spec + EBNF for Candidate B (Forma-DSL), ~330 o200k tokens.
+/// Concise reference and EBNF for Forma-DSL (compact positional notation).
 pub const SPEC_COMPACT: &str = r#"Forma-DSL (Z-up, default meters, watertight 3D line DSL; last modified part exports):
 EBNF:
   stmt := 'new' ID prim | ('add'|'sub'|'int') ID (ID|prim) ['@' x y z (',' x y z)*] | mod | tx
@@ -141,7 +142,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_issue_2_unknown_kwargs_and_clamp_warnings() {
+    fn test_unknown_kwargs_and_clamp_warnings() {
         let mut s = Scene::new();
         s.strict_manifold = true;
         // Unknown kwarg rejected
@@ -196,7 +197,7 @@ mod tests {
         let mut s = Scene::new();
         let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1)").unwrap();
         assert_eq!(s.unit, forma_core::Unit::Meter);
-        assert!(!obs.text.contains("unit="), "metre scenes keep the legacy observation text");
+        assert!(!obs.text.contains("unit="), "default metre scenes omit the unit= suffix");
 
         let err = eval_script(&mut s, Dialect::Pipe, "units(\"parsec\")").unwrap_err();
         assert!(err.contains("unknown unit 'parsec'"), "err={err}");
@@ -209,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn test_issue_35_fallback_bevel_segs_warning() {
+    fn test_fallback_bevel_segs_warning() {
         let mut s = Scene::new();
         s.strict_manifold = true;
         let obs = eval_script(&mut s, Dialect::Pipe, "a = box(2, 2, 2) | bevel(all, 0.3, segs=4)").unwrap();

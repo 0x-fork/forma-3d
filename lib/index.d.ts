@@ -18,21 +18,40 @@ export type WasmSource =
       | string
     >;
 
-export interface FormaObservation {
-  ok: boolean;
-  elapsed_ms: number;
-  text: string;
-  parts: Record<string, unknown>;
-}
+export type FormaDialect = "pipe" | "forma-pipe" | "a" | "default" | "compact" | "dsl" | "forma-dsl" | "b";
+export type FormaUnit = "m" | "cm" | "mm" | "um" | "in" | "ft";
+export type FormaExportFormat = "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png";
 
 export interface FormaInvariants {
   verts: number;
+  edges: number;
   faces: number;
+  tris: number;
   watertight: boolean;
   non_manifold_edges: number;
   boundary_edges: number;
+  euler: number;
   genus: number;
+  consistent_winding: boolean;
+  degenerate_faces: number;
+  nan_verts: number;
+  components: number;
+  signed_volume: number;
   volume: number;
+  surface_area: number;
+  bbox_min: [number, number, number];
+  bbox_max: [number, number, number];
+  size: [number, number, number];
+  tags: Record<string, number>;
+}
+
+export interface FormaObservation {
+  ok: boolean;
+  elapsed_ms: number;
+  parts: Record<string, FormaInvariants>;
+  diff: string;
+  warnings: string[];
+  text: string;
 }
 
 export interface LoadFormaOptions {
@@ -40,21 +59,35 @@ export interface LoadFormaOptions {
   fresh?: boolean;
 }
 
-export interface EvalOptions {
-  dialect?: "pipe" | "compact";
+export interface SessionEvalOptions {
+  /** Modeling notation: `"pipe"` (default) or `"compact"`. */
+  dialect?: FormaDialect;
+  /** Roll back automatically if strict manifold/invariant checks fail (default `true`). */
   strict?: boolean;
+  /** Model unit (`m|cm|mm|um|in|ft`; defaults to current scene unit / `"m"`). */
+  unit?: FormaUnit | string;
+}
+
+export interface EvalOptions extends SessionEvalOptions {
   /** Optional WASM module/bytes/Response/URL for edge & browser runtimes. */
   wasm?: WasmSource;
 }
 
 export interface ExportOptions extends EvalOptions {
+  /** Named part to export (defaults to the last assigned part). */
   part?: string;
+  /** Combine/export all named scene parts instead of only the last part (`.glb`, `.png`, `.svg`). */
+  scene?: boolean;
+  /** Render resolution in pixels for PNG exports (default `512`). */
   size?: number;
 }
 
-export interface SpecOptions {
-  dialect?: "pipe" | "compact";
+export interface EngineSpecOptions {
+  dialect?: FormaDialect;
   gbnf?: boolean;
+}
+
+export interface SpecOptions extends EngineSpecOptions {
   /** Optional WASM module/bytes/Response/URL for edge & browser runtimes. */
   wasm?: WasmSource;
 }
@@ -64,34 +97,56 @@ export interface TopicOptions {
   wasm?: WasmSource;
 }
 
+/** Stateful transactional modeling session backed by the WASM engine. */
 export class FormaSession {
-  eval(code: string, opts?: EvalOptions): FormaObservation;
+  /** Set the session model unit (`m`, `cm`, `mm`, `um`, `in`, `ft`). */
+  setUnit(unit: FormaUnit | string): string;
+  /** Evaluate a modeling script transactionally and return invariants + diff. */
+  eval(code: string, opts?: SessionEvalOptions): FormaObservation;
+  /** Inspect current scene invariants without mutating state. */
   inspect(): FormaObservation;
+  /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
-  exportBytes(
-    format: "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png",
-    opts?: { part?: string; size?: number }
-  ): Uint8Array;
+  /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or 4-view `.png` bytes. */
+  exportBytes(format: FormaExportFormat, opts?: { part?: string; size?: number }): Uint8Array;
+  /** Export all named parts as a multi-node binary glTF 2.0 (`.glb`) scene graph. */
   exportSceneBytes(): Uint8Array;
+  /** Render a 4-view studio PNG preview of all named scene parts combined. */
+  exportScenePngBytes(size?: number): Uint8Array;
+  /** Render a 1200x900 dimensioned SVG blueprint of all named scene parts combined. */
+  exportSceneSvg(): string;
+  /** Compute topological & spatial invariants for the current or named part. */
   invariants(part?: string): FormaInvariants;
+  /** Release this session's memory from the WASM heap. */
   free(): void;
 }
 
+/** Loaded Forma WebAssembly engine instance. */
 export class FormaEngine {
   constructor(instance: WebAssembly.Instance);
-  spec(opts?: SpecOptions): string;
+  /** Return the compact language reference or formal GBNF grammar. */
+  spec(opts?: EngineSpecOptions): string;
+  /** Return an on-demand domain spec (`deform|curves|uv|remesh|scene`). */
   specTopic(topic: string): string;
+  /** Create a new stateful modeling session. */
   createSession(): FormaSession;
 }
 
+/** Load and instantiate the Forma WASM engine (cached by default). */
 export function loadForma(wasmSource?: WasmSource, opts?: LoadFormaOptions): Promise<FormaEngine>;
+/** One-shot helper: evaluate a script and return the parsed Observation. */
 export function evalPipe(code: string, opts?: EvalOptions): Promise<FormaObservation>;
+/** One-shot helper: evaluate a script and export binary bytes. */
 export function exportMesh(
   code: string,
-  format?: "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png",
+  format?: FormaExportFormat,
   opts?: ExportOptions
 ): Promise<Uint8Array>;
-export function renderPng(code: string, size?: number, opts?: EvalOptions): Promise<Uint8Array>;
-export function drawSvg(code: string, opts?: EvalOptions): Promise<string>;
+/** One-shot helper: evaluate a script and render a 4-view studio PNG. */
+export function renderPng(code: string, size?: number, opts?: ExportOptions): Promise<Uint8Array>;
+/** One-shot helper: evaluate a script and render a 1200x900 dimensioned SVG blueprint string. */
+export function drawSvg(code: string, opts?: ExportOptions): Promise<string>;
+/** Return the compact language reference or formal GBNF grammar. */
 export function getSpec(opts?: SpecOptions): Promise<string>;
+/** Return an on-demand domain spec (`deform|curves|uv|remesh|scene`). */
 export function getSpecTopic(topic: string, opts?: TopicOptions): Promise<string>;
