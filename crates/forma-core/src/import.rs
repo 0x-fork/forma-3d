@@ -37,8 +37,8 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
 
     for line in text.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
+        let l = line.split('#').next().unwrap_or("").trim();
+        if l.is_empty() {
             continue;
         }
         let mut parts = l.split_whitespace();
