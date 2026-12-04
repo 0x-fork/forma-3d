@@ -1470,6 +1470,8 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     let n_edges = edge_keys.len();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
     out.verts.reserve(n_verts + n_faces + n_edges);
     out.faces.reserve(n_faces * 4);
 
@@ -2117,6 +2119,8 @@ pub fn decimate_mesh(
     // Compact live vertices and triangles into output PolyMesh
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
     for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] { continue; }

@@ -200,11 +200,13 @@ async function main() {
     }
     const obs = session.eval(src, { dialect, strict });
 
-    const totalParts = Object.keys(obs.parts ?? {}).length;
+    const partCount = Object.keys(obs.parts ?? {}).length;
+    const instMatch = /\binsts=(\d+)/.exec(obs.text ?? "");
+    const totalObjs = partCount + (instMatch ? Number.parseInt(instMatch[1], 10) : 0);
     const wroteAny = Boolean(outPath || renderPath || drawPath);
-    if (!exportScene && wroteAny && totalParts > 1) {
+    if (!exportScene && wroteAny && totalObjs > 1) {
       process.stderr.write(
-        `NOTE: scene has ${totalParts} parts, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalParts} parts together.\n`
+        `NOTE: scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.\n`
       );
     }
 

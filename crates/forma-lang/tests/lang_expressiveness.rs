@@ -365,3 +365,212 @@ wheel = gear(z2, m=m, h=h, bore=8, rot=(0, 0, 180 / z2), at=(center_dist, 0, 0),
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(png.len() > 2000);
 }
+
+#[test]
+fn test_spec_smooth_hollow_loft_and_draped_poncho_sheet() {
+    // 1. Core SPEC_PIPE exposes smooth/flat and sheet/loft thickness directly
+    assert!(forma_lang::SPEC_PIPE.contains("smooth(angle=35)"));
+    assert!(forma_lang::SPEC_PIPE.contains("flat()"));
+    assert!(forma_lang::SPEC_PIPE.contains("sheet("));
+
+    // 2. End-to-end Forma-Pipe script combining draped 3D poncho sheet, hollow pleated loft,
+    //    default auto-smooth dome, and explicit flat() opt-out under strict manifold checking.
+    let (s, obs) = eval_strict(
+        r#"
+dome = revolve([(0.0, 1.0), (0.35, 0.94), (0.65, 0.78), (0.85, 0.5), (0.95, 0.15), (0.95, 0.0)], segs=32)
+  | mat("terracotta", color=(0.78, 0.42, 0.28))
+
+faceted = sphere(0.4, at=(2.0, 0, 0.4)) | flat()
+
+skirt = loft([
+  (0.0, [((0.6 + 0.05 * sin(6 * 2 * pi * i / 36)) * cos(2 * pi * i / 36), (0.6 + 0.05 * sin(6 * 2 * pi * i / 36)) * sin(2 * pi * i / 36)) for i in range(36)]),
+  (0.8, [(0.35 * cos(2 * pi * i / 36), 0.35 * sin(2 * pi * i / 36)) for i in range(36)])
+], segs=36, t=0.03) | move(-2.0, 0, 0)
+
+poncho = sheet([
+  [
+    (
+      ((0.62 * (1 - v / 7) + 0.22 * (v / 7)) + (1 - v / 7) * 0.04 * sin(5 * 2 * pi * u / 24)) * cos(2 * pi * u / 24),
+      ((0.62 * (1 - v / 7) + 0.22 * (v / 7)) + (1 - v / 7) * 0.04 * sin(5 * 2 * pi * u / 24)) * sin(2 * pi * u / 24),
+      0.7 * (v / 7) - (1 - v / 7) * 0.15 * abs(cos(2 * pi * u / 24))
+    )
+    for u in range(24)
+  ]
+  for v in range(8)
+], t=0.025, closed=true) | mat("ochre_cloth", color=(0.76, 0.56, 0.24), roughness=0.85)
+"#,
+    );
+    assert!(obs.ok);
+
+    let dome = s.get_part("dome").unwrap();
+    assert_eq!(dome.smooth_angle_deg, Some(forma_core::mesh::DEFAULT_SMOOTH_ANGLE_DEG));
+    assert!(dome.weighted_normals);
+
+    let faceted = s.get_part("faceted").unwrap();
+    assert!(faceted.smooth_angle_deg.is_none());
+
+    let skirt = s.get_part("skirt").unwrap();
+    let inv_s = MeshInvariants::compute(skirt);
+    assert!(inv_s.watertight && inv_s.non_manifold_edges == 0 && inv_s.boundary_edges == 0);
+    assert_eq!(inv_s.genus, 1);
+    assert!(!has_self_intersections(skirt));
+
+    let poncho = s.get_part("poncho").unwrap();
+    let inv_p = MeshInvariants::compute(poncho);
+    assert!(inv_p.watertight && inv_p.non_manifold_edges == 0 && inv_p.boundary_edges == 0);
+    assert_eq!(inv_p.genus, 1);
+    assert!(!has_self_intersections(poncho));
+
+    // Scene renders cleanly with smooth Gouraud shading
+    let png = s.render_preview_scene_bytes(512).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[test]
+fn test_scene_hierarchy_instancing_automatic_dedup_and_gpu_instancing() {
+    use forma_core::import::read_glb_bytes;
+    use forma_core::instancing::GlbSceneOptions;
+
+    fn extract_glb_json_str(glb: &[u8]) -> String {
+        assert!(glb.len() > 20 && &glb[0..4] == b"glTF");
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        String::from_utf8(glb[20..20 + jlen].to_vec()).expect("valid UTF-8 glTF JSON")
+    }
+
+    // 1. Layer 1: Automatic O(V) deduplication on 48 separate deep-transformed parts
+    //    (simulates naive agent scripts that bake move/rot/scale into distinct named parts)
+    let mut naive_src = String::new();
+    for i in 0..48 {
+        let ang = (i as f64) * 360.0 / 48.0;
+        let rad = ang.to_radians();
+        let x = 2.0 * rad.cos();
+        let y = 2.0 * rad.sin();
+        naive_src.push_str(&format!(
+            "bar_{i} = cyl(0.05, 1.2, segs=16) | rot(0, 0, {ang:.4}) | move({x:.5}, {y:.5}, 0.6)\n"
+        ));
+    }
+    let (s_naive, _) = eval_strict(&naive_src);
+    let glb_dedup = s_naive.export_scene_glb_bytes(true).expect("dedup glb");
+    let glb_raw = s_naive
+        .export_scene_glb_bytes_with_options(GlbSceneOptions {
+            deduplicate: false,
+            ..Default::default()
+        })
+        .expect("undeduplicated glb");
+    let j_dedup = extract_glb_json_str(&glb_dedup);
+    let j_raw = extract_glb_json_str(&glb_raw);
+    assert_eq!(j_raw.matches("\"primitives\":").count(), 48);
+    assert_eq!(
+        j_dedup.matches("\"primitives\":").count(),
+        1,
+        "48 deep-transformed cylinders must auto-deduplicate to 1 shared glTF mesh"
+    );
+    assert!(
+        glb_dedup.len() * 5 < glb_raw.len(),
+        "auto-dedup GLB ({} B) should be >5x smaller than raw ({} B)",
+        glb_dedup.len(),
+        glb_raw.len()
+    );
+    // Round-trip import reconstructs all 48 instances' exact triangle count
+    let rt = read_glb_bytes(&glb_dedup).expect("round-trip dedup glb");
+    let one_tris = s_naive.get_part("bar_0").unwrap().triangulated().faces.len();
+    assert_eq!(rt.faces.len(), one_tris * 48);
+
+    // 2. Layer 2 + Layer 3: 504-instance Pavilion with nested group hierarchy + inst()
+    let (mut s, obs) = eval_strict(
+        r#"
+dome = revolve([(0.0, 2.2), (0.5, 2.1), (1.0, 1.8), (1.4, 1.3), (1.6, 0.8), (1.6, 0.7)], segs=24)
+  | mat("gold", color=(0.85, 0.70, 0.28), metallic=0.8, roughness=0.3)
+  | group("pavilion/roof")
+
+drum = pipe(1.65, 1.50, 0.75, segs=24, z0=0)
+  | mat("stone", color=(0.82, 0.77, 0.68), roughness=0.75)
+  | group("pavilion/drum")
+
+_bar = cyl(0.03, 0.65, segs=12) | mat("wood", color=(0.45, 0.30, 0.18))
+inst(_bar,
+  at=[(1.58 * cos(2 * pi * i / 480), 1.58 * sin(2 * pi * i / 480), 0.37) for i in range(480)],
+  rot=[(0, 0, i * 360 / 480) for i in range(480)],
+  group="pavilion/drum/grille",
+  name="grille_bar"
+)
+
+_stud = sphere(0.05, segs=12) | mat("brass", color=(0.9, 0.75, 0.3), metallic=0.9)
+inst(_stud,
+  at=[(1.64 * cos(2 * pi * i / 24), 1.64 * sin(2 * pi * i / 24), 0.75) for i in range(24)],
+  group="pavilion/roof/rim",
+  name="stud"
+)
+"#,
+    );
+    assert!(obs.ok);
+    assert_eq!(s.total_instance_count(), 504);
+
+    // Token-efficient observation collapses 504 instances into 1 compact summary line!
+    assert!(obs.text.contains("insts=504"), "obs header should report insts=504: {}", obs.text);
+    assert!(
+        obs.text.contains("grille_bar x480 [pavilion/drum/grille]"),
+        "obs should summarize instance proto + group: {}",
+        obs.text
+    );
+    assert!(
+        obs.text.lines().count() <= 14,
+        "obs must stay compact (got {} lines):\n{}",
+        obs.text.lines().count(),
+        obs.text
+    );
+
+    // Default core glTF 2.0 export: nested hierarchy + only 4 unique meshes + tiny file size!
+    let glb_core = s.export_scene_glb_bytes(true).expect("pavilion core glb");
+    let j_core = extract_glb_json_str(&glb_core);
+    assert_eq!(j_core.matches("\"primitives\":").count(), 4);
+    assert!(!j_core.contains("extensionsRequired"), "default export stays core glTF 2.0");
+    assert!(
+        glb_core.len() < 120_000,
+        "504-instance pavilion GLB should be <120 KB (got {} bytes)",
+        glb_core.len()
+    );
+    assert!(j_core.contains("\"name\":\"pavilion\""));
+    assert!(j_core.contains("\"name\":\"roof\""));
+    assert!(j_core.contains("\"name\":\"drum\""));
+    assert!(j_core.contains("\"name\":\"grille\""));
+    assert!(j_core.contains("\"scenes\":[{\"nodes\":[0]}]"), "single root 'pavilion' node: {}", &j_core[..j_core.len().min(300)]);
+
+    // Realtime profile triggers the int4 packaging policy -> EXT_mesh_gpu_instancing!
+    let glb_gpu = s
+        .export_scene_glb_bytes_with_options(GlbSceneOptions::realtime())
+        .expect("pavilion gpu glb");
+    let j_gpu = extract_glb_json_str(&glb_gpu);
+    assert_eq!(j_gpu.matches("\"primitives\":").count(), 4);
+    assert!(j_gpu.contains("\"extensionsUsed\":[\"EXT_mesh_gpu_instancing\"]"));
+    assert!(j_gpu.contains("\"extensionsRequired\":[\"EXT_mesh_gpu_instancing\"]"));
+    assert!(
+        glb_gpu.len() < glb_core.len(),
+        "GPU-instanced GLB ({} B) should be even smaller than data-instanced GLB ({} B)",
+        glb_gpu.len(),
+        glb_core.len()
+    );
+    eprintln!(
+        "Pavilion benchmark (504 insts + 2 hero parts): 48-part naive raw={} B -> dedup={} B | 504-inst core={} B | 504-inst GPU={} B",
+        glb_raw.len(),
+        glb_dedup.len(),
+        glb_core.len(),
+        glb_gpu.len()
+    );
+
+    // Software studio PNG preview renders all 504 instances cleanly
+    let png = s.render_preview_scene_bytes(256).expect("pavilion preview");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Transactional rollback & del() work cleanly on instance sets and groups
+    s.checkpoint("full_pavilion");
+    let obs_del = eval_script(&mut s, Dialect::Pipe, r#"del("grille_bar")"#).unwrap();
+    assert!(obs_del.ok);
+    assert_eq!(s.total_instance_count(), 24);
+    s.rollback("full_pavilion").unwrap();
+    assert_eq!(s.total_instance_count(), 504);
+
+    // Spec visibility check
+    assert!(forma_lang::SPEC_PIPE.contains("group(path)"));
+    assert!(forma_lang::SPEC_PIPE.contains("inst(p,at=,rot=,group=)"));
+}

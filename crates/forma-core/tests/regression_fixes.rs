@@ -96,7 +96,9 @@ fn test_glb_unconditional_welding_per_prim_compaction_and_u16_indices() {
         },
         None,
     );
-    // Raw mesh: smooth_angle_deg = None, no UVs
+    // Explicitly test flat raw mesh (smooth_angle_deg = None, no UVs)
+    a.smooth_angle_deg = None;
+    a.weighted_normals = false;
     a.append_mesh(&b);
     assert!(a.smooth_angle_deg.is_none());
 
@@ -375,4 +377,178 @@ fn test_glb_omits_unused_texcoord0_and_welds_smooth_vertices_without_45deg_split
     let mpos = mjson["accessors"][mattrs["POSITION"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
     let muv = mjson["accessors"][mattrs["TEXCOORD_0"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
     assert_eq!(mpos, muv, "mixed-UV primitive TEXCOORD_0 count must match POSITION count");
+}
+
+#[test]
+fn test_auto_smooth_default_propagation_and_smooth_render() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    use forma_core::mesh::DEFAULT_SMOOTH_ANGLE_DEG;
+    use forma_core::ops::{decimate_mesh, subsurf_catmull_clark_creased};
+    use forma_core::primitives::make_sphere;
+    use forma_core::render::render_view_png_bytes;
+
+    // 1. Primitives default to 35° weighted auto-smooth
+    let sphere = make_sphere(1.0, 24, 16, 1);
+    assert_eq!(sphere.smooth_angle_deg, Some(DEFAULT_SMOOTH_ANGLE_DEG));
+    assert!(sphere.weighted_normals);
+
+    let mut flat_sphere = sphere.clone();
+    flat_sphere.smooth_angle_deg = None;
+    flat_sphere.weighted_normals = false;
+
+    let smooth_glb = write_glb_bytes(&sphere, true).expect("smooth glb");
+    let flat_glb = write_glb_bytes(&flat_sphere, true).expect("flat glb");
+    let (sjson, _) = parse_glb(&smooth_glb);
+    let (fjson, _) = parse_glb(&flat_glb);
+    let smooth_v = sjson["accessors"][sjson["meshes"][0]["primitives"][0]["attributes"]["POSITION"].as_u64().unwrap() as usize]["count"]
+        .as_u64()
+        .unwrap();
+    let flat_v = fjson["accessors"][fjson["meshes"][0]["primitives"][0]["attributes"]["POSITION"].as_u64().unwrap() as usize]["count"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        smooth_v * 2 < flat_v,
+        "default auto-smooth sphere should weld far fewer GLB vertices than flat ({smooth_v} vs {flat_v})"
+    );
+    assert!(smooth_glb.len() < flat_glb.len());
+
+    // 2. Sharp 90° box and 60° hex prism remain razor-sharp flat under 35° auto-smooth
+    for sharp_mesh in [make_box(2.0, 2.0, 2.0, 2), make_cylinder(1.0, 2.0, 6, 3)] {
+        let cn = sharp_mesh.compute_corner_normals();
+        for (fi, face_cn) in cn.iter().enumerate() {
+            let fnrm = sharp_mesh.face_normal(fi).normalized();
+            for &n in face_cn {
+                assert!(n.dot(fnrm) > 0.9999);
+            }
+        }
+    }
+
+    // 3. Smooth settings propagate across boolean, subsurf, and decimate
+    let hole = make_cylinder(0.4, 3.0, 24, 4);
+    let cut_res = boolean_op(&sphere, &hole, BoolOp::Difference, Some("hole"), 5).unwrap();
+    assert_eq!(cut_res.smooth_angle_deg, Some(DEFAULT_SMOOTH_ANGLE_DEG));
+    assert!(cut_res.weighted_normals);
+
+    let sub = subsurf_catmull_clark_creased(&make_box(1.0, 1.0, 1.0, 6), 1, Some(35.0), 7);
+    assert_eq!(sub.smooth_angle_deg, Some(DEFAULT_SMOOTH_ANGLE_DEG));
+    assert!(sub.weighted_normals);
+
+    let dec = decimate_mesh(&sphere, 0.6, None, 8).unwrap();
+    assert_eq!(dec.smooth_angle_deg, Some(DEFAULT_SMOOTH_ANGLE_DEG));
+    assert!(dec.weighted_normals);
+
+    let flat_cut = boolean_op(&flat_sphere, &hole, BoolOp::Difference, Some("hole"), 9).unwrap();
+    assert!(flat_cut.smooth_angle_deg.is_none());
+
+    // 4. Studio renderer visibly distinguishes smooth Gouraud shading from flat shading
+    let smooth_png = render_view_png_bytes(&sphere, 256, "iso").expect("smooth png");
+    let flat_png = render_view_png_bytes(&flat_sphere, 256, "iso").expect("flat png");
+    assert!(smooth_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_ne!(smooth_png, flat_png);
+}
+
+#[test]
+fn test_concave_loft_alignment_hollow_loft_and_3d_sheet() {
+    use forma_core::boolean::has_self_intersections;
+    use forma_core::invariants::MeshInvariants;
+    use forma_core::primitives::{make_loft_ext, make_sheet};
+
+    let c_profile = |dx: f64, dy: f64, scale: f64, rot_idx: usize| -> Vec<(f64, f64)> {
+        let mut pts = vec![
+            (1.0, 0.2),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (1.0, -0.2),
+            (0.4, -0.2),
+            (0.4, -0.6),
+            (-0.4, -0.6),
+            (-0.4, 0.6),
+            (0.4, 0.6),
+            (0.4, 0.2),
+        ];
+        for p in &mut pts {
+            p.0 = p.0 * scale + dx;
+            p.1 = p.1 * scale + dy;
+        }
+        let len = pts.len();
+        pts.rotate_left(rot_idx % len);
+        pts
+    };
+
+    let secs = vec![
+        (0.0, c_profile(0.0, 0.0, 1.0, 0)),
+        (1.0, c_profile(0.35, -0.2, 0.9, 5)),
+        (2.0, c_profile(0.7, -0.4, 0.8, 9)),
+    ];
+    let solid_c = make_loft_ext(&secs, 48, 0.0, true, 1).expect("concave solid loft");
+    let inv_c = MeshInvariants::compute(&solid_c);
+    assert!(inv_c.watertight && inv_c.non_manifold_edges == 0 && inv_c.boundary_edges == 0);
+    assert_eq!(inv_c.genus, 0);
+    assert!(inv_c.signed_volume > 2.0);
+    assert!(!has_self_intersections(&solid_c));
+
+    let pleated_ring = |r_base: f64, amp: f64, n: usize| -> Vec<(f64, f64)> {
+        (0..n)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+                let r = r_base + amp * (6.0 * a).sin();
+                (r * a.cos(), r * a.sin())
+            })
+            .collect()
+    };
+    let mantle_secs = vec![
+        (0.0, pleated_ring(0.75, 0.07, 48)),
+        (0.5, pleated_ring(0.52, 0.04, 48)),
+        (1.0, pleated_ring(0.28, 0.01, 48)),
+    ];
+    let mantle = make_loft_ext(&mantle_secs, 48, 0.035, true, 2).expect("hollow loft mantle");
+    let inv_m = MeshInvariants::compute(&mantle);
+    assert!(inv_m.watertight && inv_m.non_manifold_edges == 0 && inv_m.boundary_edges == 0);
+    assert_eq!(inv_m.genus, 1);
+    assert!(inv_m.signed_volume > 0.0);
+    assert!(!has_self_intersections(&mantle));
+
+    let open_grid: Vec<Vec<Vec3>> = (0..10)
+        .map(|r| {
+            let v = (r as f64) / 9.0 * 2.0 - 1.0;
+            (0..12)
+                .map(|c| {
+                    let u = (c as f64) / 11.0 * 2.0 - 1.0;
+                    let z = 0.25 * (u * u - v * v) + 0.08 * (3.0 * u).sin();
+                    Vec3::new(u, v, z)
+                })
+                .collect()
+        })
+        .collect();
+    let canopy = make_sheet(&open_grid, 0.03, false, 3).expect("open 3D sheet");
+    let inv_canopy = MeshInvariants::compute(&canopy);
+    assert!(inv_canopy.watertight && inv_canopy.non_manifold_edges == 0 && inv_canopy.boundary_edges == 0);
+    assert_eq!(inv_canopy.genus, 0);
+    assert!(inv_canopy.signed_volume > 0.0);
+    assert!(!has_self_intersections(&canopy));
+
+    let poncho_grid: Vec<Vec<Vec3>> = (0..9)
+        .map(|r| {
+            let t = (r as f64) / 8.0;
+            let r_base = 0.65 * (1.0 - t) + 0.20 * t;
+            let z_base = 0.72 * t;
+            (0..28)
+                .map(|c| {
+                    let a = 2.0 * std::f64::consts::PI * (c as f64) / 28.0;
+                    let pleat = (1.0 - t) * 0.045 * (5.0 * a).sin();
+                    let dip = (1.0 - t) * (-0.14 * a.cos().abs());
+                    let rad = r_base + pleat;
+                    Vec3::new(rad * a.cos(), rad * a.sin(), z_base + dip)
+                })
+                .collect()
+        })
+        .collect();
+    let poncho = make_sheet(&poncho_grid, 0.025, true, 4).expect("wrapped 3D poncho sheet");
+    let inv_p = MeshInvariants::compute(&poncho);
+    assert!(inv_p.watertight && inv_p.non_manifold_edges == 0 && inv_p.boundary_edges == 0);
+    assert_eq!(inv_p.genus, 1);
+    assert!(inv_p.signed_volume > 0.0);
+    assert!(!has_self_intersections(&poncho));
 }

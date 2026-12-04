@@ -3,6 +3,7 @@
 
 use crate::boolean::{boolean_op, BoolOp, OverlapCheck};
 use crate::export::export_mesh_with_unit;
+use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -83,9 +84,20 @@ impl CachedPart {
     }
 }
 
+/// Lightweight scene-graph instance sharing an immutable `Arc<PolyMesh>` prototype with a TRS transform.
+#[derive(Debug, Clone)]
+pub struct SceneInstance {
+    pub name: String,
+    pub mesh: Arc<PolyMesh>,
+    pub trs: Trs,
+    pub group: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<CachedPart>>,
+    part_groups: BTreeMap<String, String>,
+    instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     op_counter: u32,
@@ -115,6 +127,8 @@ pub struct Observation {
 #[derive(Debug, Clone)]
 pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
+    part_groups: BTreeMap<String, String>,
+    instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
@@ -145,6 +159,8 @@ impl Scene {
     pub fn new() -> Self {
         Self {
             parts: BTreeMap::new(),
+            part_groups: BTreeMap::new(),
+            instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
             last_modified: None,
             snapshots: BTreeMap::new(),
@@ -406,39 +422,78 @@ impl Scene {
         crate::export::export_mesh_bytes_with_unit(mesh, ext, self.unit)
     }
 
-    /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing).
+    /// Export ALL named scene parts and lightweight instances as a hierarchical glTF 2.0 `.glb`
+    /// with automatic O(V) structural/geometric deduplication.
     pub fn export_scene_glb_bytes(&self, yup: bool) -> Result<Vec<u8>, SceneError> {
-        let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
-            .parts
-            .iter()
-            .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
-            .collect();
-        crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, self.unit).map_err(SceneError::OpFailed)
+        let opts = GlbSceneOptions { yup, ..Default::default() };
+        self.export_scene_glb_bytes_with_options(opts)
     }
 
-    /// Collect every named scene part for multi-object export.
-    fn collect_scene_meshes(&self) -> Result<Vec<(&str, &PolyMesh)>, SceneError> {
-        if self.parts.is_empty() {
+    /// Export ALL named scene parts and lightweight instances with explicit `GlbSceneOptions`
+    /// (including opt-in `EXT_mesh_gpu_instancing` via the quantized `int4` packaging policy).
+    pub fn export_scene_glb_bytes_with_options(&self, opts: GlbSceneOptions) -> Result<Vec<u8>, SceneError> {
+        let mut nodes: Vec<SceneExportNode<'_>> = Vec::with_capacity(
+            self.parts.len() + self.instances.values().map(Vec::len).sum::<usize>(),
+        );
+        for (name, entry) in &self.parts {
+            nodes.push(SceneExportNode {
+                name: name.as_str(),
+                group: self.part_groups.get(name).map(String::as_str),
+                mesh: &entry.mesh,
+                trs: Trs::IDENTITY,
+            });
+        }
+        for inst_list in self.instances.values() {
+            for inst in inst_list {
+                nodes.push(SceneExportNode {
+                    name: inst.name.as_str(),
+                    group: inst.group.as_deref(),
+                    mesh: &inst.mesh,
+                    trs: inst.trs,
+                });
+            }
+        }
+        crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Collect every named scene part and transformed lightweight instance for multi-object export.
+    fn collect_scene_meshes(&self) -> Result<Vec<(String, std::borrow::Cow<'_, PolyMesh>)>, SceneError> {
+        if self.parts.is_empty() && self.instances.is_empty() {
             return Err(SceneError::EmptyScene);
         }
-        Ok(self
-            .parts
-            .iter()
-            .map(|(name, entry)| (name.as_str(), entry.mesh.as_ref()))
-            .collect())
+        let mut out = Vec::with_capacity(self.parts.len() + self.total_instance_count());
+        for (name, entry) in &self.parts {
+            out.push((name.clone(), std::borrow::Cow::Borrowed(entry.mesh.as_ref())));
+        }
+        for inst_list in self.instances.values() {
+            for inst in inst_list {
+                let transformed = inst.trs.transform_mesh(&inst.mesh);
+                out.push((inst.name.clone(), std::borrow::Cow::Owned(transformed)));
+            }
+        }
+        Ok(out)
     }
 
-    /// Export ALL named scene parts to in-memory bytes by extension
+    /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
     /// (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
     pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
         match ext.trim_start_matches('.').to_lowercase().as_str() {
             "glb" => self.export_scene_glb_bytes(true),
             "obj" => {
-                let refs = self.collect_scene_meshes()?;
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
                 crate::export::write_scene_obj_bytes(&refs).map_err(SceneError::OpFailed)
             }
             "3mf" => {
-                let refs = self.collect_scene_meshes()?;
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
                 crate::export::write_scene_3mf_bytes_with_unit(&refs, self.unit)
                     .map_err(SceneError::OpFailed)
             }
@@ -447,7 +502,11 @@ impl Scene {
                 crate::export::write_stl_binary_bytes(&merged).map_err(SceneError::OpFailed)
             }
             "step" | "stp" => {
-                let refs = self.collect_scene_meshes()?;
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
                 crate::export::write_scene_step_bytes_with_unit(&refs, self.unit)
                     .map_err(SceneError::OpFailed)
             }
@@ -527,6 +586,8 @@ impl Scene {
     fn capture_snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
             parts: self.parts.clone(),
+            part_groups: self.part_groups.clone(),
+            instances: self.instances.clone(),
             scalars: self.scalars.clone(),
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
@@ -559,6 +620,8 @@ impl Scene {
 
     pub fn abort_transaction(&mut self, tx: SceneTransaction) {
         self.parts = tx.pre_snapshot.parts;
+        self.part_groups = tx.pre_snapshot.part_groups;
+        self.instances = tx.pre_snapshot.instances;
         self.scalars = tx.pre_snapshot.scalars;
         self.last_modified = tx.pre_snapshot.last_modified;
         self.op_counter = tx.pre_snapshot.op_counter;
@@ -600,6 +663,8 @@ impl Scene {
         })?;
         self.push_undo();
         self.parts = snap.parts;
+        self.part_groups = snap.part_groups;
+        self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
@@ -613,6 +678,8 @@ impl Scene {
     pub fn undo(&mut self) -> Result<(), SceneError> {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
+        self.part_groups = snap.part_groups;
+        self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
@@ -739,15 +806,151 @@ impl Scene {
     }
 
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
-        self.parts
-            .remove(name)
-            .map(|_| {
-                if self.last_modified.as_deref() == Some(name) {
-                    self.last_modified = self.parts.keys().next_back().cloned();
-                }
-                self.revision += 1;
+        let removed_part = self.parts.remove(name).is_some();
+        let removed_inst = self.instances.remove(name).is_some();
+        self.part_groups.remove(name);
+        if removed_part || removed_inst {
+            if self.last_modified.as_deref() == Some(name) {
+                self.last_modified = self.parts.keys().next_back().cloned();
+            }
+            self.revision += 1;
+            Ok(())
+        } else {
+            Err(SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+        }
+    }
+
+    /// Assign a hierarchical slash-separated group path (e.g. `"pavilion/drum"`) to an existing part
+    /// or instance set. Used by glTF scene export to build clean parent/child node hierarchies.
+    pub fn set_part_group(&mut self, name: &str, group: impl AsRef<str>) -> Result<(), SceneError> {
+        let clean: String = group
+            .as_ref()
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut found = false;
+        if self.parts.contains_key(name) {
+            if clean.is_empty() {
+                self.part_groups.remove(name);
+            } else {
+                self.part_groups.insert(name.to_string(), clean.clone());
+            }
+            found = true;
+        }
+        if let Some(list) = self.instances.get_mut(name) {
+            let grp_opt = if clean.is_empty() { None } else { Some(clean.clone()) };
+            for inst in list.iter_mut() {
+                inst.group = grp_opt.clone();
+            }
+            found = true;
+        }
+        if !found {
+            return Err(SceneError::UnknownPart(name.to_string(), self.part_list_str()));
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Look up the hierarchical group path assigned to a named part, if any.
+    pub fn part_group(&self, name: &str) -> Option<&str> {
+        self.part_groups.get(name).map(String::as_str)
+    }
+
+    /// Register a lightweight instanced set sharing ONE `Arc<PolyMesh>` prototype across `transforms`.
+    /// Under `strict_manifold`, validates the prototype ONCE (O(1) per instance!).
+    pub fn add_instances(
+        &mut self,
+        name: impl Into<String>,
+        mut proto: PolyMesh,
+        transforms: Vec<Trs>,
+        group: Option<String>,
+    ) -> Result<usize, SceneError> {
+        let name = name.into();
+        if transforms.is_empty() {
+            return Err(SceneError::OpFailed(format!("inst '{name}' requires at least 1 transform")));
+        }
+        if self.max_faces_per_part > 0 && proto.faces.len() > self.max_faces_per_part {
+            return Err(SceneError::OpFailed(format!(
+                "instance prototype '{name}' has {} faces, exceeding safety budget ({})",
+                proto.faces.len(),
+                self.max_faces_per_part
+            )));
+        }
+        let mut inv = MeshInvariants::compute(&proto);
+        if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+            proto.flip_winding();
+            inv = MeshInvariants::compute(&proto);
+        }
+        if self.strict_manifold {
+            if proto.faces.is_empty() {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: "empty instance prototype".into(),
+                });
+            }
+            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: format!(
+                        "non-manifold instance prototype (WT={}, CW={}, NM={}, B={}, NaN={})",
+                        inv.watertight,
+                        inv.consistent_winding,
+                        inv.non_manifold_edges,
+                        inv.boundary_edges,
+                        inv.nan_verts
+                    ),
+                });
+            }
+            if inv.has_negligible_volume() {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: format!("zero or negligible volume instance prototype (vol={:.3e})", inv.signed_volume),
+                });
+            }
+            if let OverlapCheck::Overlap =
+                crate::boolean::check_self_intersections(&proto, crate::boolean::SELF_INTERSECTION_BUDGET)
+            {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: "self-intersecting instance prototype".into(),
+                });
+            }
+        }
+        let clean_group = group.and_then(|g| {
+            let s: String = g
+                .split('/')
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            if s.is_empty() { None } else { Some(s) }
+        });
+        let arc_proto = Arc::new(proto);
+        let count = transforms.len();
+        let entries: Vec<SceneInstance> = transforms
+            .into_iter()
+            .enumerate()
+            .map(|(i, trs)| SceneInstance {
+                name: if count == 1 {
+                    name.clone()
+                } else {
+                    format!("{name}_{i}")
+                },
+                mesh: Arc::clone(&arc_proto),
+                trs,
+                group: clean_group.clone(),
             })
-            .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+            .collect();
+        self.instances.insert(name, entries);
+        self.revision += 1;
+        Ok(count)
+    }
+
+    /// Total number of lightweight scene instances currently registered across all instance sets.
+    pub fn total_instance_count(&self) -> usize {
+        self.instances.values().map(Vec::len).sum()
     }
 
     // --- High-level modeling commands ---
@@ -975,15 +1178,26 @@ impl Scene {
 
     /// Combine ALL named scene parts into a single `PolyMesh`, preserving every part's materials and colors.
     pub fn merged_scene_mesh(&self) -> Result<PolyMesh, SceneError> {
-        if self.parts.is_empty() {
+        if self.parts.is_empty() && self.instances.is_empty() {
             return Err(SceneError::EmptyScene);
         }
-        let mut iter = self.parts.values();
-        let mut out = (*iter.next().unwrap().mesh).clone();
-        for p in iter {
-            out.append_mesh(&p.mesh);
+        let mut out: Option<PolyMesh> = None;
+        for p in self.parts.values() {
+            match &mut out {
+                None => out = Some((*p.mesh).clone()),
+                Some(acc) => acc.append_mesh(&p.mesh),
+            }
         }
-        Ok(out)
+        for inst_list in self.instances.values() {
+            for inst in inst_list {
+                let transformed = inst.trs.transform_mesh(&inst.mesh);
+                match &mut out {
+                    None => out = Some(transformed),
+                    Some(acc) => acc.append_mesh(&transformed),
+                }
+            }
+        }
+        out.ok_or(SceneError::EmptyScene)
     }
 
     /// Return the requested part, or the last modified part (avoiding exporting leaked temp operands).
@@ -1104,11 +1318,42 @@ impl Scene {
             lines.push(format!("unchanged({}): {} (all WT=ok)", unchanged_names.len(), preview));
         }
 
+        if !self.instances.is_empty() {
+            let total_inst = self.total_instance_count();
+            let summary: Vec<String> = self
+                .instances
+                .iter()
+                .map(|(k, v)| {
+                    if let Some(g) = v.first().and_then(|e| e.group.as_deref()) {
+                        format!("{k} x{} [{g}]", v.len())
+                    } else {
+                        format!("{k} x{}", v.len())
+                    }
+                })
+                .collect();
+            lines.push(format!(
+                "instances: {} ({} proto{}: {})",
+                total_inst,
+                self.instances.len(),
+                if self.instances.len() == 1 { "" } else { "s" },
+                summary.join(", ")
+            ));
+        }
+
         let status = if all_manifold { "OK" } else { "ERR" };
-        lines[0] = if self.unit == Unit::default() {
-            format!("{status} [{elapsed_ms:.2}ms] parts={}", self.parts.len())
+        let inst_suffix = if self.instances.is_empty() {
+            String::new()
         } else {
-            format!("{status} [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit)
+            format!(" insts={}", self.total_instance_count())
+        };
+        lines[0] = if self.unit == Unit::default() {
+            format!("{status} [{elapsed_ms:.2}ms] parts={}{inst_suffix}", self.parts.len())
+        } else {
+            format!(
+                "{status} [{elapsed_ms:.2}ms] parts={}{inst_suffix} unit={}",
+                self.parts.len(),
+                self.unit
+            )
         };
 
         let mut diff_parts = Vec::new();
