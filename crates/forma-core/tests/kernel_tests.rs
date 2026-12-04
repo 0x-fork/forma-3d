@@ -324,13 +324,19 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
     forma_core::spatial::place_on_mesh(&mut cap_placed, s.get_part("flange").unwrap(), 0.0);
     assert!((cap_placed.aabb().min.z - 0.2).abs() < 1e-6);
 
-    // Verify GLB contains PBR materials & TEXCOORD_0
+    // Verify GLB contains PBR materials, omits unused TEXCOORD_0 when un-unwrapped, and emits TEXCOORD_0 after unwrap
     let glb_path = std::env::temp_dir().join("forma_pbr_test.glb");
     s.export(&glb_path, Some("flange")).unwrap();
     let glb_bytes = std::fs::read(&glb_path).unwrap();
     let glb_str = String::from_utf8_lossy(&glb_bytes);
     assert!(glb_str.contains("brushed_steel"), "GLB missing PBR material name");
-    assert!(glb_str.contains("TEXCOORD_0"), "GLB missing triplanar UVs");
+    assert!(!glb_str.contains("TEXCOORD_0"), "untextured GLB without UVs should omit unused TEXCOORD_0");
+
+    let mut unwrapped_flange = (**s.get_part("flange").unwrap()).clone();
+    forma_core::uv::unwrap_lscm(&mut unwrapped_flange, 45.0, 0.01).unwrap();
+    let unwrapped_glb = forma_core::export::write_glb_bytes(&unwrapped_flange, true).unwrap();
+    let unwrapped_str = String::from_utf8_lossy(&unwrapped_glb);
+    assert!(unwrapped_str.contains("TEXCOORD_0"), "unwrapped GLB missing TEXCOORD_0 UVs");
 
     // Verify pure-Rust <5ms headless PNG software renderer
     let png_path = std::env::temp_dir().join("forma_preview_test.png");
