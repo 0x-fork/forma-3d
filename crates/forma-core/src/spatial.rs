@@ -6,6 +6,7 @@
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,7 +261,242 @@ fn point_inside_tris(tris: &[FastTri], p: Vec3) -> bool {
     (sum / (4.0 * PI)).abs() > 0.5
 }
 
-fn closest_surfaces(a: &[FastTri], b: &[FastTri], bounds_b: &Aabb) -> (f64, Vec3, Vec3) {
+struct SpatialBvhNode {
+    aabb: Aabb,
+    left: u32,
+    right: u32,
+    count: u32,
+}
+
+/// Compact flat binary AABB-BVH for O(log N) closest-surface, point-distance, and overlap queries.
+struct SpatialBvh {
+    nodes: Vec<SpatialBvhNode>,
+    indices: Vec<u32>,
+}
+
+impl SpatialBvh {
+    fn build(tris: &[FastTri]) -> Self {
+        let n = tris.len();
+        if n == 0 {
+            return Self {
+                nodes: Vec::new(),
+                indices: Vec::new(),
+            };
+        }
+        let mut indices: Vec<u32> = (0..n as u32).collect();
+        let mut nodes = Vec::with_capacity(n / 2 + 2);
+        Self::build_rec(tris, &mut indices, &mut nodes, 0, n);
+        Self { nodes, indices }
+    }
+
+    fn build_rec(
+        tris: &[FastTri],
+        indices: &mut [u32],
+        nodes: &mut Vec<SpatialBvhNode>,
+        start: usize,
+        end: usize,
+    ) -> u32 {
+        let mut aabb = Aabb::empty();
+        let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &idx in &indices[start..end] {
+            let t = &tris[idx as usize];
+            aabb.min = aabb.min.min(t.aabb.min);
+            aabb.max = aabb.max.max(t.aabb.max);
+            let c = (t.aabb.min + t.aabb.max) * 0.5;
+            cmin = cmin.min(c);
+            cmax = cmax.max(c);
+        }
+        let count = end - start;
+        let node_idx = nodes.len() as u32;
+        nodes.push(SpatialBvhNode {
+            aabb,
+            left: start as u32,
+            right: 0,
+            count: count as u32,
+        });
+        if count <= 8 {
+            return node_idx;
+        }
+        let ext = cmax - cmin;
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        let mid = start + count / 2;
+        indices[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+            let ta = &tris[a as usize].aabb;
+            let tb = &tris[b as usize].aabb;
+            let (va, vb) = match axis {
+                0 => (ta.min.x + ta.max.x, tb.min.x + tb.max.x),
+                1 => (ta.min.y + ta.max.y, tb.min.y + tb.max.y),
+                _ => (ta.min.z + ta.max.z, tb.min.z + tb.max.z),
+            };
+            va.total_cmp(&vb).then_with(|| a.cmp(&b))
+        });
+        let left = Self::build_rec(tris, indices, nodes, start, mid);
+        let right = Self::build_rec(tris, indices, nodes, mid, end);
+        nodes[node_idx as usize].left = left;
+        nodes[node_idx as usize].right = right;
+        nodes[node_idx as usize].count = 0;
+        node_idx
+    }
+
+    /// Branch-and-bound closest triangle search against `ta`, updating `best` in place.
+    /// Returns `true` if exact contact (`d2 == 0.0`) is found.
+    fn closest_to_tri(&self, tris_b: &[FastTri], ta: &FastTri, best: &mut (f64, Vec3, Vec3)) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let root_d2 = aabb_dist_sq(&ta.aabb, &self.nodes[0].aabb);
+        if root_d2 >= best.0 {
+            return false;
+        }
+        let mut stack: SmallVec<[(u32, f64); 64]> = SmallVec::new();
+        stack.push((0, root_d2));
+        while let Some((ni, node_d2)) = stack.pop() {
+            if node_d2 >= best.0 {
+                continue;
+            }
+            let node = &self.nodes[ni as usize];
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                for &bi in &self.indices[s..e] {
+                    let tb = &tris_b[bi as usize];
+                    let lb = aabb_dist_sq(&ta.aabb, &tb.aabb);
+                    if lb >= best.0 {
+                        continue;
+                    }
+                    if lb == 0.0 {
+                        if let Some(p) = piercing_point(&ta.v, &tb.v).or_else(|| piercing_point(&tb.v, &ta.v)) {
+                            *best = (0.0, p, p);
+                            return true;
+                        }
+                    }
+                    let cand = tri_tri_closest(&ta.v, &tb.v);
+                    if cand.0 < best.0 {
+                        *best = cand;
+                        if best.0 == 0.0 {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                let dl = aabb_dist_sq(&ta.aabb, &self.nodes[node.left as usize].aabb);
+                let dr = aabb_dist_sq(&ta.aabb, &self.nodes[node.right as usize].aabb);
+                // Push farther child first so closer child pops first and tightens `best.0` immediately.
+                if dl <= dr {
+                    if dr < best.0 {
+                        stack.push((node.right, dr));
+                    }
+                    if dl < best.0 {
+                        stack.push((node.left, dl));
+                    }
+                } else {
+                    if dl < best.0 {
+                        stack.push((node.left, dl));
+                    }
+                    if dr < best.0 {
+                        stack.push((node.right, dr));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn query_overlap(&self, q: &Aabb, out: &mut Vec<u32>) {
+        out.clear();
+        if self.nodes.is_empty() || aabb_dist_sq(q, &self.nodes[0].aabb) > 0.0 {
+            return;
+        }
+        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if aabb_dist_sq(q, &node.aabb) > 0.0 {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                out.extend_from_slice(&self.indices[s..e]);
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+    }
+
+    /// Returns `true` if point `p` is within `<= max_d2` squared distance of any triangle in `tris`.
+    fn point_within_dist_sq(&self, tris: &[FastTri], p: Vec3, max_d2: f64) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let pbb = Aabb { min: p, max: p };
+        if aabb_dist_sq(&pbb, &self.nodes[0].aabb) > max_d2 {
+            return false;
+        }
+        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if aabb_dist_sq(&pbb, &node.aabb) > max_d2 {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                for &ti in &self.indices[s..e] {
+                    let t = &tris[ti as usize];
+                    if aabb_dist_sq(&pbb, &t.aabb) > max_d2 {
+                        continue;
+                    }
+                    let q = closest_pt_on_tri(p, t.v[0], t.v[1], t.v[2]);
+                    if (p - q).len_sq() <= max_d2 {
+                        return true;
+                    }
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+        false
+    }
+}
+
+fn closest_surfaces_with_bvh(
+    a: &[FastTri],
+    b: &[FastTri],
+    bvh_b: Option<&SpatialBvh>,
+    bounds_b: &Aabb,
+) -> (f64, Vec3, Vec3) {
+    if a.is_empty() || b.is_empty() {
+        return (f64::INFINITY, Vec3::ZERO, Vec3::ZERO);
+    }
+    if let Some(bvh) = bvh_b {
+        // Order triangles of `a` by lower-bound distance to `bounds_b` so the tightest bound is found immediately.
+        let mut order: Vec<(f64, u32)> = Vec::with_capacity(a.len());
+        for (i, ta) in a.iter().enumerate() {
+            order.push((aabb_dist_sq(&ta.aabb, bounds_b), i as u32));
+        }
+        order.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        let mut best = (f64::INFINITY, Vec3::ZERO, Vec3::ZERO);
+        for &(lb, ai) in &order {
+            if lb >= best.0 {
+                break;
+            }
+            if bvh.closest_to_tri(b, &a[ai as usize], &mut best) {
+                return best;
+            }
+        }
+        return best;
+    }
     let mut best = (f64::INFINITY, Vec3::ZERO, Vec3::ZERO);
     for ta in a {
         if aabb_dist_sq(&ta.aabb, bounds_b) >= best.0 {
@@ -286,6 +522,15 @@ fn closest_surfaces(a: &[FastTri], b: &[FastTri], bounds_b: &Aabb) -> (f64, Vec3
         }
     }
     best
+}
+
+fn closest_surfaces(a: &[FastTri], b: &[FastTri], bounds_b: &Aabb) -> (f64, Vec3, Vec3) {
+    if b.len() > 24 && a.len() > 8 {
+        let bvh_b = SpatialBvh::build(b);
+        closest_surfaces_with_bvh(a, b, Some(&bvh_b), bounds_b)
+    } else {
+        closest_surfaces_with_bvh(a, b, None, bounds_b)
+    }
 }
 
 /// With disjoint surfaces, containment is constant on each connected component.
@@ -335,6 +580,199 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
         closest_a: pa.to_array(),
         closest_b: pb.to_array(),
         aabb_gap: gap,
+    }
+}
+
+/// Pairwise assembly contact classification for Layer A deterministic critique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContactKind {
+    Intersecting,
+    FlushContact,
+    NearGap,
+    Disjoint,
+}
+
+impl ContactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Intersecting => "INTERSECTING",
+            Self::FlushContact => "CONTACT",
+            Self::NearGap => "NEAR_GAP",
+            Self::Disjoint => "DISJOINT",
+        }
+    }
+}
+
+/// Pairwise contact entry between two named parts in a scene.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartContact {
+    pub a: String,
+    pub b: String,
+    pub kind: ContactKind,
+    pub min_distance: f64,
+}
+
+/// Returns an inward-side witness point along an edge of `edges` if that edge strictly pierces
+/// the interior of `face` (rejecting coplanar or boundary-edge grazes such as a flush pin in a bore).
+fn strict_piercing_witness(edges: &[Vec3; 3], face: &[Vec3; 3], eps: f64, nudge: f64) -> Option<Vec3> {
+    let normal = (face[1] - face[0]).cross(face[2] - face[0]);
+    let nlen = normal.len();
+    if nlen < 1e-14 {
+        return None;
+    }
+    let n_hat = normal * (1.0 / nlen);
+    let heights = edges.map(|p| (p - face[0]).dot(n_hat));
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let (a, b) = (heights[i], heights[j]);
+        if a.min(b) > -eps || a.max(b) < eps {
+            continue;
+        }
+        let p = edges[i].lerp(edges[j], a / (a - b));
+        let strictly_inside = (0..3).all(|k| {
+            let e = face[(k + 1) % 3] - face[k];
+            let elen = e.len();
+            elen > 1e-14 && e.cross(p - face[k]).dot(n_hat) > eps * elen
+        });
+        if strictly_inside {
+            // Step from `p` along the piercing segment into the inward (-n_hat) half-space of `face`.
+            let inward_end = if a < 0.0 { edges[i] } else { edges[j] };
+            let dir = inward_end - p;
+            let dlen = dir.len();
+            if dlen > 1e-12 {
+                let step = nudge.min(0.5 * dlen);
+                return Some(p + dir * (step / dlen));
+            }
+        }
+    }
+    None
+}
+
+fn has_deep_penetration(
+    tris_a: &[FastTri],
+    tris_b: &[FastTri],
+    bvh_a: &SpatialBvh,
+    bvh_b: &SpatialBvh,
+    bba: &Aabb,
+    bbb: &Aabb,
+    scale: f64,
+) -> bool {
+    let eps = (1e-4 * scale).max(1e-9);
+    let nudge = (2e-4 * scale).max(1e-7);
+    let min_clear_sq = (eps * 0.25) * (eps * 0.25);
+    let is_strictly_inside = |p: Vec3, dst: &[FastTri], dst_bvh: &SpatialBvh, dst_bb: &Aabb| -> bool {
+        if !dst_bb.overlaps(&Aabb { min: p, max: p }, 0.0) || !point_inside_tris(dst, p) {
+            return false;
+        }
+        !dst_bvh.point_within_dist_sq(dst, p, min_clear_sq)
+    };
+
+    // 1. BVH-accelerated overlap: only test triangle pairs whose AABBs actually touch.
+    let mut cands: Vec<u32> = Vec::with_capacity(32);
+    for ta in tris_a {
+        if aabb_dist_sq(&ta.aabb, bbb) > 0.0 {
+            continue;
+        }
+        bvh_b.query_overlap(&ta.aabb, &mut cands);
+        for &bi in &cands {
+            let tb = &tris_b[bi as usize];
+            if aabb_dist_sq(&ta.aabb, &tb.aabb) > 0.0 {
+                continue;
+            }
+            if let Some(q) = strict_piercing_witness(&ta.v, &tb.v, eps, nudge) {
+                if is_strictly_inside(q, tris_b, bvh_b, bbb) {
+                    return true;
+                }
+            }
+            if let Some(q) = strict_piercing_witness(&tb.v, &ta.v, eps, nudge) {
+                if is_strictly_inside(q, tris_a, bvh_a, bba) {
+                    return true;
+                }
+            }
+        }
+    }
+    // 2. Check whether any inward-nudged face centroid of A is strictly inside B (catches full containment).
+    let check_centroids = |src: &[FastTri], dst: &[FastTri], dst_bvh: &SpatialBvh, dst_bb: &Aabb| -> bool {
+        for t in src {
+            if aabb_dist_sq(&t.aabb, dst_bb) > 0.0 {
+                continue;
+            }
+            let c = (t.v[0] + t.v[1] + t.v[2]) * (1.0 / 3.0);
+            let n = (t.v[1] - t.v[0]).cross(t.v[2] - t.v[0]);
+            let nl = n.len();
+            if nl < 1e-14 {
+                continue;
+            }
+            let p_in = c - n * (nudge / nl);
+            if is_strictly_inside(p_in, dst, dst_bvh, dst_bb) {
+                return true;
+            }
+        }
+        false
+    };
+    check_centroids(tris_a, tris_b, bvh_b, bbb) || check_centroids(tris_b, tris_a, bvh_a, bba)
+}
+
+/// Classify pairwise contact between `a` and `b` using scale-invariant grazing ratio
+/// (`0 < min_dist < grazing_ratio * pair_diag`) and deep-penetration vs flush-contact disambiguation.
+pub fn classify_contact(a: &PolyMesh, b: &PolyMesh, grazing_ratio: f64) -> (ContactKind, f64) {
+    let bba = a.aabb();
+    let bbb = b.aabb();
+    if !bba.is_valid() || !bbb.is_valid() {
+        return (ContactKind::Disjoint, f64::INFINITY);
+    }
+    let mut union_bb = bba;
+    union_bb.include(bbb.min);
+    union_bb.include(bbb.max);
+    let scale = union_bb.size().len().max(1e-9);
+    let grazing_max = grazing_ratio * scale;
+
+    // Fast AABB lower bound reject
+    let bb_d2 = aabb_dist_sq(&bba, &bbb);
+    if bb_d2 > grazing_max * grazing_max {
+        return (ContactKind::Disjoint, bb_d2.sqrt());
+    }
+
+    // Build triangles and BVH once and reuse across clearance + deep-penetration checks
+    let tris_a = mesh_tris(a);
+    let tris_b = mesh_tris(b);
+    let bvh_b = if tris_b.len() > 24 && tris_a.len() > 8 {
+        Some(SpatialBvh::build(&tris_b))
+    } else {
+        None
+    };
+    let (d2, _, _) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
+    let cscale = bba.size().len().max(bbb.size().len()).max(1e-12);
+    let contact_eps = (1e-5 * cscale).min(1e-5);
+    let intersecting = d2 < contact_eps * contact_eps
+        || (d2.is_finite()
+            && bba.overlaps(&bbb, 0.0)
+            && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba)));
+
+    if !intersecting {
+        let min_dist = d2.sqrt();
+        if min_dist > 0.0 && min_dist < grazing_max {
+            return (ContactKind::NearGap, min_dist);
+        }
+        return (ContactKind::Disjoint, min_dist);
+    }
+
+    // Disambiguate flush mating contact vs volumetric interpenetration:
+    // if AABBs overlap by <= 1e-4*scale along any axis, the parts only touch along a plane.
+    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
+    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
+    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
+    let flush_eps = 1e-4 * scale;
+    if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
+        return (ContactKind::FlushContact, 0.0);
+    }
+
+    let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
+    let bvh_a = SpatialBvh::build(&tris_a);
+    if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
+        (ContactKind::Intersecting, 0.0)
+    } else {
+        (ContactKind::FlushContact, 0.0)
     }
 }
 

@@ -6,7 +6,7 @@ Forma is a ~1.7 MB native (~0.8 MB WASM) pure-Rust headless 3D polyhedral modeli
 
 ## 1. Connect via MCP (`forma-mcp`) — Recommended
 
-`forma-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** totaling **721 `o200k` tokens** (including the full `Forma-Pipe` syntax spec).
+`forma-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** totaling **900 `o200k` tokens** (including the full 485-token `Forma-Pipe` syntax spec), with full Native ↔ WASM (`forma-3d-mcp`) parity and optional `--log <path>` / `FORMA_MCP_LOG` JSONL session journaling.
 
 Build the binary once:
 ```bash
@@ -30,10 +30,10 @@ Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) �
 ### Exposed Tools
 | Tool | Purpose |
 |---|---|
-| `eval` | Execute transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result); scalar variables persist across `eval` calls; returns a ~100-token spatial diff (`WT`, `NM`, `g` genus, `vol`, `bbox`, `size`, tags). |
-| `inspect` | Inspect current scene invariants and bounding boxes without mutating state (or pass `topic` for progressive specs: `deform`, `curves`, `uv`, `remesh`, `scene`). |
+| `eval` | Execute transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result); scalar variables persist across `eval` calls; delta-first `observe()` collapses unchanged healthy parts on >2-part incremental edits and emits `sync:` only when prior renders/exports go stale. Pass `out: ["preview.png", "part.glb", ...]` (with optional `scene`, `size`, `view`) to build, render, and export in **1 turn**. |
+| `inspect` | Inspect scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic Layer A craftsmanship lint + pairwise assembly contact graph (`lint: true`), or load a progressive spec (`topic`: `deform`, `curves`, `uv`, `remesh`, `scene`). |
 | `tx` | O(1) copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset` (rolls back both geometry and scalar variables). |
-| `export` | Export to `.glb` (glTF 2.0 Y-up, PBR + UVs), faceted `.step` (planar faces), `.3mf`, `.stl`, `.obj`, `.svg` blueprint, `.blend` (via Blender bridge), or render a zero-GPU 4-view studio `.png` preview (`~20–75 KB`). Pass `scene: true` to export/render all named parts together (`.glb`, `.blend`, `.png`, `.svg`). |
+| `export` | Export to `.glb` (glTF 2.0 Y-up, PBR + UVs), faceted `.step` (planar faces), `.3mf`, `.stl`, `.obj`, `.svg` blueprint, `.blend` (via Blender bridge), or render a zero-GPU studio `.png` preview (`~20–75 KB` in ~2.8 ms). Supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad\|front\|back\|right\|left\|top\|iso"`. |
 
 ---
 
@@ -45,14 +45,17 @@ If your agent already has a shell tool, you don't even need MCP—pipe scripts d
 # 1. Read the compact zero-shot language spec (~485 o200k tokens)
 forma spec
 
-# 2. Build, verify watertightness, export CAD/mesh, and render a 4-view preview in ~15 ms
-forma eval --strict --out part.glb --render preview.png --draw blueprint.svg <<'EOF'
+# 2. Build, verify watertightness + zero-overhead critique, export CAD/mesh, and render a 4-view preview in ~15 ms
+forma eval --strict --critique --out part.glb --render preview.png --draw blueprint.svg <<'EOF'
 flange = box(4, 2, 0.4)
   | mat("steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
   | cut(cyl(0.5, 1))
   | cut(cyl(0.25, 1), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
 section(flange, 0.0)
 EOF
+
+# 3. Standalone deterministic geometric lint + pairwise assembly contact graph
+forma lint --json script.forma
 ```
 
 Example compact diagnostic returned to the agent (~85 tokens):
@@ -68,10 +71,10 @@ query: section(part, z=0.000): loops=6 area=6.4393 perim=21.4096 xy=[-2.000,-1.0
 
 ## 3. Token-Efficient Agent Loop
 
-1. **Batch Into 1–2 `eval` Calls**: Write the complete part or assembly parametrically instead of issuing one tool call per primitive. Use persistent scalars, `def name(p1, p2=default) = expr` macros, `[expr for i in range(n)]` list comprehensions, `gear(teeth, module=, h=, pressure_angle=20, bore=0)`, and `tan`/`atan`/`atan2`. Prefix temporary cutters/helpers with `_` (`_tmp = ...`) so they stay local and do not pollute `scene.parts` or `scene: true` exports; use `del("name")` to remove stale parts.
-2. **Verify Invariants From the Spatial Diff**: Check `WT=ok NM=0 B=0`, bounding box `size=[x,y,z]`, volume `vol`, and Euler genus `g` (e.g., `g=1` confirms a mug handle or bore is open; `g=5` confirms 5 through-holes). Add `clearance(part_a, part_b)` or `section(part, z)` in the same `eval` when assembling parts.
-3. **Skip Routine Checkpoints**: `eval(strict=true)` automatically rolls back on any error or non-manifold result. Only call `tx(action="checkpoint", tag="v1")` before genuinely exploratory edits you might revert even if they succeed.
-4. **Preview Multi-Part Assemblies Once**: Render a 4-view (`Front / Right / Top / Iso`) studio preview once at the end (or when debugging complex spatial fit) via `export(path="preview.png", scene=true)` (or CLI `--scene --render preview.png`) in ~4 ms with zero GPU. `scene: true` renders all named scene parts together with their materials — do not boolean-merge a dummy assembly just to preview.
+1. **Batch Into 1 Turn With Fused `eval(out=[...])`**: Write the complete part or assembly parametrically and pass `out: ["preview.png", "assembly.glb", "blueprint.svg"]` (with `scene: true`, `view: "iso"|"quad"`) directly to `eval` to build, render, and export in a single tool call (`6.0 -> 1.0` median turns). Use persistent scalars, `def name(p1, p2=default) = expr` macros, `[expr for i in range(n)]` list comprehensions, `gear(...)`, and `tan`/`atan`/`atan2`. Prefix temporary helpers with `_` (`_tmp = ...`); use `del("name")` to remove stale parts.
+2. **Verify Invariants, Contacts & Critique**: Check `WT=ok NM=0 B=0`, `size=[x,y,z]`, `vol`, and Euler genus `g` in the delta-first diff (on >2-part edits, unchanged healthy parts collapse to one line). Use `inspect({ part: "name" })` to drill into one part (-82% tokens) or `inspect({ lint: true })` / CLI `--critique` to detect floating shells, paper-thin walls, grazing gaps, and volumetric part interpenetration (0 extra tokens on clean builds).
+3. **Skip Routine Checkpoints & Watch `sync:` Staleness**: `eval(strict=true)` auto-rolls back on any error or non-manifold result. Only call `tx(action="checkpoint", tag="v1")` before genuinely exploratory edits. If `sync: rev=rN render=rM(stale) export=rM(stale)` appears after an edit, re-export before finishing.
+4. **Preview Multi-Part Assemblies Cleanly**: Render a `quad` (`Front / Right / Top / Iso`) or single (`iso`/`front`/`top`) studio preview via `eval(out=["preview.png"], scene=true, view="iso")` or `export(paths=["preview.png", "scene.glb"], scene=true)` in ~2.8 ms with zero GPU. `scene: true` renders all named scene parts together with their materials — do not boolean-merge a dummy assembly just to preview.
 
 ---
 

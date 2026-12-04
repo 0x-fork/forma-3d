@@ -349,3 +349,40 @@ fn reserved_constant_assignment_rejected_and_bare_selector_last_assignment_diagn
     .unwrap();
     assert!(obs_ok.ok);
 }
+
+#[test]
+fn issue_80_subsurfed_loft_add_cone_left_and_right_valid_solids() {
+    use forma_core::boolean::has_self_intersections;
+
+    let case_a = r#"
+def egg(cz, rz, ry, n=14) = [(-cz - rz * cos(2 * pi * i / n), ry * sin(2 * pi * i / n)) for i in range(n)]
+_s = loft([(-0.64, egg(0.58, 0.08, 0.07)), (-0.57, egg(0.57, 0.20, 0.17)), (-0.40, egg(0.57, 0.26, 0.23)), (-0.15, egg(0.58, 0.28, 0.26))], segs=14) | rot(0, 90, 0) | subsurf(1)
+left = _s | add(cone(0.05, 0.11, 0.44, segs=10, z0=0.08, at=(-0.43, -0.15, 0)))
+right = _s | add(cone(0.05, 0.11, 0.44, segs=10, z0=0.08, at=(-0.43, 0.15, 0)))
+"#;
+    let case_b = r#"
+def egg(cz, rz, ry, n=14) = [(-cz - rz * cos(2 * pi * i / n), ry * sin(2 * pi * i / n)) for i in range(n)]
+_s = loft([(-0.15, egg(0.55, 0.29, 0.26)), (0.08, egg(0.58, 0.32, 0.27)), (0.24, egg(0.60, 0.33, 0.26)), (0.38, egg(0.59, 0.29, 0.23)), (0.48, egg(0.56, 0.20, 0.17))], segs=14) | rot(0, 90, 0) | subsurf(1)
+left = _s | add(cone(0.045, 0.085, 0.40, segs=12, z0=0.08, at=(0.27, -0.13, 0)))
+right = _s | add(cone(0.045, 0.085, 0.40, segs=12, z0=0.08, at=(0.27, 0.13, 0)))
+"#;
+
+    for (label, script) in [("case_a_hole", case_a), ("case_b_flip", case_b)] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, script)
+            .unwrap_or_else(|e| panic!("issue #80 {label} failed in strict mode: {e}"));
+        let left = s.get_part("left").expect("left part");
+        let right = s.get_part("right").expect("right part");
+        let inv_l = MeshInvariants::compute(left);
+        let inv_r = MeshInvariants::compute(right);
+        assert!(inv_l.is_valid_solid() && inv_l.genus == 0 && !has_self_intersections(left), "{label} left: {inv_l:?}");
+        assert!(inv_r.is_valid_solid() && inv_r.genus == 0 && !has_self_intersections(right), "{label} right: {inv_r:?}");
+        assert!(
+            (inv_l.volume - inv_r.volume).abs() < 1e-4,
+            "{label} mirror volumes diverged: left={} right={}",
+            inv_l.volume,
+            inv_r.volume
+        );
+    }
+}

@@ -334,3 +334,60 @@ fn export_blueprint_svg_scene_spans_all_parts() {
     assert!(disk_svg.contains("SIZE: 8.000 x 2.000 x 2.000 m"), "expected combined bbox in disk SVG");
     assert_eq!(disk_svg.len(), svg.len());
 }
+
+#[test]
+fn scene_revision_staleness_and_view_bytes_helpers() {
+    let mut scene = Scene::new();
+    assert_eq!(scene.revision(), 0);
+    assert!(!scene.is_stale_since_render());
+    assert!(!scene.is_stale_since_export());
+    assert_eq!(scene.sync_status(true), None);
+
+    scene.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+    let rev1 = scene.revision();
+    assert!(rev1 > 0);
+    scene.mark_rendered();
+    scene.mark_exported();
+    assert!(!scene.is_stale_since_render());
+    assert!(!scene.is_stale_since_export());
+    assert_eq!(scene.sync_status(true), None);
+
+    // Aborted transaction restores revision so staleness stays false
+    let tx = scene.begin_transaction();
+    scene.add_box("b", 1.0, 1.0, 1.0, Vec3::new(3.0, 0.0, 0.0)).unwrap();
+    assert!(scene.is_stale_since_render());
+    scene.abort_transaction(tx);
+    assert_eq!(scene.revision(), rev1);
+    assert!(!scene.is_stale_since_render());
+    assert!(!scene.is_stale_since_export());
+
+    // Checkpoint + edit + rollback keeps revision monotonic (stale relative to earlier render)
+    scene.checkpoint("v1");
+    scene.add_box("b", 1.0, 1.0, 1.0, Vec3::new(3.0, 0.0, 0.0)).unwrap();
+    let rev2 = scene.revision();
+    assert!(rev2 > rev1);
+    assert!(scene.is_stale_since_render());
+    assert!(scene.is_stale_since_export());
+    scene.mark_rendered();
+    assert!(!scene.is_stale_since_render());
+    scene.rollback("v1").unwrap();
+    assert!(scene.revision() > rev2);
+    assert!(scene.is_stale_since_render());
+
+    // Single-part drill-down and named view-bytes rendering
+    let part_report = scene.observe_part("a").unwrap();
+    assert!(part_report.contains("- a:"), "{part_report}");
+    assert!(part_report.contains("sync: rev=r"), "{part_report}");
+    assert!(matches!(scene.observe_part("nope"), Err(SceneError::UnknownPart(..))));
+
+    for view in ["quad", "front", "back", "right", "left", "top", "iso"] {
+        let single_png = scene.render_preview_view_bytes(Some("a"), 128, view).unwrap();
+        let (w, h, _) = decode_png_rgb(&single_png);
+        assert_eq!((w, h), (128, 128));
+
+        let scene_png = scene.render_preview_scene_view_bytes(128, view).unwrap();
+        let (sw, sh, _) = decode_png_rgb(&scene_png);
+        assert_eq!((sw, sh), (128, 128));
+    }
+    assert!(scene.render_preview_view_bytes(Some("a"), 128, "invalid_view").is_err());
+}

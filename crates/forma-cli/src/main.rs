@@ -7,7 +7,7 @@
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
 
-use forma_core::{Scene, Unit};
+use forma_core::{LintOptions, Scene, Unit};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -20,7 +20,8 @@ fn print_help() {
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
+           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--critique] [--raw-box] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
+           forma lint [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--raw-box] [--json] [file|-]\n\
            forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
@@ -115,18 +116,21 @@ fn main() {
             }
             return;
         }
-        "eval" | "render" | "draw" => {}
+        "eval" | "lint" | "render" | "draw" => {}
         other => {
             eprintln!("ERR: unknown subcommand '{other}'. Run `forma --help`.");
             process::exit(2);
         }
     }
 
+    let is_lint_cmd = args[0] == "lint";
     let is_render_cmd = args[0] == "render";
     let is_draw_cmd = args[0] == "draw";
     let mut dialect = Dialect::Pipe;
     let mut unit: Option<Unit> = None;
     let mut strict = true;
+    let mut critique = is_lint_cmd;
+    let mut include_raw_box = false;
     let mut as_json = false;
     let mut export_scene = false;
     let mut out_path: Option<PathBuf> = None;
@@ -216,6 +220,14 @@ fn main() {
             }
             "--no-strict" => {
                 strict = false;
+                i += 1;
+            }
+            "--critique" => {
+                critique = true;
+                i += 1;
+            }
+            "--raw-box" => {
+                include_raw_box = true;
                 i += 1;
             }
             "--json" => {
@@ -309,10 +321,37 @@ fn main() {
                     process::exit(1);
                 }
             }
-            if as_json {
-                println!("{}", serde_json::to_string(&obs).unwrap());
+            let lint_report = if critique {
+                let mut opts = LintOptions::default();
+                opts.include_raw_box = include_raw_box;
+                Some(scene.lint(opts))
+            } else {
+                None
+            };
+            if is_lint_cmd {
+                let rep = lint_report.unwrap();
+                if as_json {
+                    println!("{}", serde_json::to_string(&rep).unwrap());
+                } else {
+                    println!("{}", rep.full_text());
+                }
+            } else if as_json {
+                if let Some(rep) = lint_report {
+                    let mut val = serde_json::to_value(&obs).unwrap();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("lint".into(), serde_json::to_value(&rep).unwrap());
+                    }
+                    println!("{}", val);
+                } else {
+                    println!("{}", serde_json::to_string(&obs).unwrap());
+                }
             } else {
                 println!("{}", obs.text);
+                if let Some(rep) = lint_report {
+                    if let Some(crit) = rep.critique_text() {
+                        println!("{crit}");
+                    }
+                }
             }
             if strict && !obs.ok {
                 process::exit(3);
