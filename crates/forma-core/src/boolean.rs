@@ -2604,9 +2604,148 @@ fn silent_noop_reason(a: &PolyMesh, b: &PolyMesh, op: BoolOp, res: &PolyMesh) ->
     } else {
         ("add", "added nothing although the tool extends outside the part")
     };
+    let pair_hint = diagnose_boolean_pair(a, b, op)
+        .map(|h| format!("; {h}"))
+        .unwrap_or_default();
     Some(format!(
-        "{name}: {what} (part/tool size ratio {ratio:.1e} is beyond what the boolean tolerance resolves; rescale or split the operation)"
+        "{name}: {what} (part/tool size ratio {ratio:.1e} is beyond what the boolean tolerance resolves; rescale or split the operation){pair_hint}"
     ))
+}
+
+/// Detect coplanar/grazing axis-aligned bounding planes between two boolean operands and return a concrete edit hint.
+pub fn diagnose_boolean_pair(a: &PolyMesh, b: &PolyMesh, op: BoolOp) -> Option<String> {
+    let (bb_a, bb_b) = (a.aabb(), b.aabb());
+    if !bb_a.is_valid() || !bb_b.is_valid() {
+        return None;
+    }
+    let ext = bb_a.max.max(bb_b.max) - bb_a.min.min(bb_b.min);
+    let scale = ext.x.max(ext.y).max(ext.z).max(1e-9);
+    let tol = 1e-4 * scale;
+    let delta = (0.02 * scale).clamp(1e-3, 1.0);
+    let axes = ['x', 'y', 'z'];
+    let a_min = [bb_a.min.x, bb_a.min.y, bb_a.min.z];
+    let a_max = [bb_a.max.x, bb_a.max.y, bb_a.max.z];
+    let b_min = [bb_b.min.x, bb_b.min.y, bb_b.min.z];
+    let b_max = [bb_b.max.x, bb_b.max.y, bb_b.max.z];
+    let mut hits: Vec<String> = Vec::new();
+    for k in 0..3 {
+        let ax = axes[k];
+        if (a_min[k] - b_min[k]).abs() <= tol {
+            hits.push(format!("{ax}={:.3} (min)", a_min[k]));
+        }
+        if (a_max[k] - b_max[k]).abs() <= tol {
+            hits.push(format!("{ax}={:.3} (max)", a_max[k]));
+        }
+        if (a_max[k] - b_min[k]).abs() <= tol {
+            hits.push(format!("{ax}={:.3} (tangent)", a_max[k]));
+        }
+        if (a_min[k] - b_max[k]).abs() <= tol {
+            hits.push(format!("{ax}={:.3} (tangent)", a_min[k]));
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    let action = match op {
+        BoolOp::Difference => format!("extend cutter past coplanar face by +{delta:.3}"),
+        BoolOp::Union => format!("increase overlap past tangent/coplanar face by +{delta:.3}"),
+        BoolOp::Intersect => format!("widen overlap past coplanar face by +{delta:.3}"),
+    };
+    Some(format!("coplanar/grazing face at {}; {action}", hits.join(", ")))
+}
+
+/// Pinpoint offending boundary, non-manifold, or flipped-winding edges on a failed mesh with a centroid and fix hint.
+/// Only called on error paths (zero overhead on valid builds).
+pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return None;
+    }
+    let mut half_edges: Vec<(u32, u32, i8)> = Vec::with_capacity(mesh.faces.len() * 3);
+    for f in &mesh.faces {
+        let n = f.verts.len();
+        for i in 0..n {
+            let u = f.verts[i];
+            let v = f.verts[(i + 1) % n];
+            if u == v || u >= mesh.verts.len() || v >= mesh.verts.len() {
+                continue;
+            }
+            if u < v {
+                half_edges.push((u as u32, v as u32, 1));
+            } else {
+                half_edges.push((v as u32, u as u32, -1));
+            }
+        }
+    }
+    if half_edges.is_empty() {
+        return None;
+    }
+    half_edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+
+    let mut sum = Vec3::ZERO;
+    let mut bad_bb = Aabb::empty();
+    let mut bad_count = 0usize;
+    let mut i = 0;
+    let m = half_edges.len();
+    while i < m {
+        let (u, v, _) = half_edges[i];
+        let mut j = i + 1;
+        let mut dir_sum: i32 = half_edges[i].2 as i32;
+        while j < m && half_edges[j].0 == u && half_edges[j].1 == v {
+            dir_sum += half_edges[j].2 as i32;
+            j += 1;
+        }
+        let count = j - i;
+        if count != 2 || dir_sum != 0 {
+            let pu = mesh.verts[u as usize];
+            let pv = mesh.verts[v as usize];
+            if pu.is_finite() && pv.is_finite() {
+                sum = sum + (pu + pv) * 0.5;
+                bad_bb.include(pu);
+                bad_bb.include(pv);
+                bad_count += 1;
+            }
+        }
+        i = j;
+    }
+    if bad_count == 0 || !bad_bb.is_valid() {
+        return None;
+    }
+    let centroid = sum * (1.0 / bad_count as f64);
+    let span = bad_bb.size();
+    let mesh_ext = mesh.aabb().size();
+    let scale = mesh_ext.x.max(mesh_ext.y).max(mesh_ext.z).max(1e-9);
+    let plane_tol = 1e-4 * scale;
+    let delta = (0.02 * scale).clamp(1e-3, 1.0);
+
+    let plane_hint = if span.z <= plane_tol && (span.x > plane_tol || span.y > plane_tol) {
+        Some(format!(
+            "coplanar at z={:.3}; extend cutter/overlap past z={:.3} by +{delta:.3}",
+            centroid.z, centroid.z
+        ))
+    } else if span.x <= plane_tol && (span.y > plane_tol || span.z > plane_tol) {
+        Some(format!(
+            "coplanar at x={:.3}; extend cutter/overlap past x={:.3} by +{delta:.3}",
+            centroid.x, centroid.x
+        ))
+    } else if span.y <= plane_tol && (span.x > plane_tol || span.z > plane_tol) {
+        Some(format!(
+            "coplanar at y={:.3}; extend cutter/overlap past y={:.3} by +{delta:.3}",
+            centroid.y, centroid.y
+        ))
+    } else {
+        None
+    };
+
+    match plane_hint {
+        Some(ph) => Some(format!(
+            "at ({:.3}, {:.3}, {:.3}) [{bad_count} bad edges, {ph}]",
+            centroid.x, centroid.y, centroid.z
+        )),
+        None => Some(format!(
+            "at ({:.3}, {:.3}, {:.3}) [{bad_count} bad edges, span=[{:.3},{:.3},{:.3}]]; extend cutter/overlap by +{delta:.3} or nudge seam slightly",
+            centroid.x, centroid.y, centroid.z, span.x, span.y, span.z
+        )),
+    }
 }
 
 /// Looks for a surface sample of `probe` (vertices and face centroids) that is decisively inside
@@ -3512,40 +3651,46 @@ pub const SELF_INTERSECTION_BUDGET: u64 = 40_000_000;
 /// `has_self_intersections` with a work budget (candidate triangle pairs visited). Returns
 /// `Unverified` when the budget runs out before the mesh could be cleared.
 pub fn check_self_intersections(mesh: &PolyMesh, budget: u64) -> OverlapCheck {
+    check_self_intersections_with_witness(mesh, budget).0
+}
+
+/// Same as [`check_self_intersections`], also returning the world-space midpoint of the first
+/// self-intersecting triangle pair when `OverlapCheck::Overlap` is found.
+pub fn check_self_intersections_with_witness(mesh: &PolyMesh, budget: u64) -> (OverlapCheck, Option<Vec3>) {
     // World axes first; thin diagonal geometry that defeats axis-aligned boxes gets fast
     // probes in the dominant edge frame and deterministic fallback frames before spending the
     // full budget.
     let probe = budget.min(OVERLAP_WORLD_BUDGET);
     let first = self_intersection_pass(mesh, None, probe);
-    if first != OverlapCheck::Unverified || budget <= OVERLAP_WORLD_BUDGET {
+    if first.0 != OverlapCheck::Unverified || budget <= OVERLAP_WORLD_BUDGET {
         return first;
     }
     let dom = dominant_edge_frame(mesh);
     let second = self_intersection_pass(mesh, Some(dom), probe);
-    if second != OverlapCheck::Unverified {
+    if second.0 != OverlapCheck::Unverified {
         return second;
     }
     for fb in fallback_overlap_frames() {
         let r = self_intersection_pass(mesh, Some(fb), probe);
-        if r != OverlapCheck::Unverified {
+        if r.0 != OverlapCheck::Unverified {
             return r;
         }
     }
     self_intersection_pass(mesh, Some(dom), budget)
 }
 
-fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> OverlapCheck {
+fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<Vec3>) {
     let mut work: u64 = 0;
     if mesh.faces.len() < 2 {
-        return OverlapCheck::Clear;
+        return (OverlapCheck::Clear, None);
     }
     let bb = mesh.aabb();
     if !bb.is_valid() {
-        return OverlapCheck::Clear;
+        return (OverlapCheck::Clear, None);
     }
     let extent = bb.size().x.max(bb.size().y).max(bb.size().z);
     if !extent.is_finite() || extent <= 0.0 {
-        return OverlapCheck::Clear;
+        return (OverlapCheck::Clear, None);
     }
     let center = (bb.min + bb.max) * 0.5;
     let shift = if center.x.abs().max(center.y.abs()).max(center.z.abs()) > 2.0 * extent {
@@ -3579,7 +3724,7 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
     }
     let nt = tris.len();
     if nt < 2 {
-        return OverlapCheck::Clear;
+        return (OverlapCheck::Clear, None);
     }
     let bvh = TriBvh::build(&tris);
     let mut hits: Vec<u32> = Vec::with_capacity(32);
@@ -3590,7 +3735,7 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
         bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
         work = work.saturating_add(hits.len() as u64 + 1);
         if work > budget {
-            return OverlapCheck::Unverified;
+            return (OverlapCheck::Unverified, None);
         }
         for &j_u32 in &hits {
             let j = j_u32 as usize;
@@ -3620,11 +3765,18 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
                 continue;
             }
             if tris_overlap_3d(ti, tj, 1.0) {
-                return OverlapCheck::Overlap;
+                let witness = (mesh.verts[vi[0]]
+                    + mesh.verts[vi[1]]
+                    + mesh.verts[vi[2]]
+                    + mesh.verts[vj[0]]
+                    + mesh.verts[vj[1]]
+                    + mesh.verts[vj[2]])
+                    * (1.0 / 6.0);
+                return (OverlapCheck::Overlap, Some(witness));
             }
         }
     }
-    OverlapCheck::Clear
+    (OverlapCheck::Clear, None)
 }
 
 #[cfg(test)]
@@ -3642,5 +3794,47 @@ mod tests {
         assert!(!point_in_tri_3d(Vec3::new(-1e-3, -0.5e-7, 0.0), &t));
         // Within 1e-7 of an edge: in.
         assert!(point_in_tri_3d(Vec3::new(0.5, -0.5e-7, 0.0), &t) && point_in_tri_3d(Vec3::new(-0.5e-7, 0.0, 0.0), &t));
+    }
+
+    #[test]
+    fn actionable_bad_edge_pair_and_self_intersection_diagnostics() {
+        // 1. Open box missing top face at z = +0.5 -> pinpoints centroid & coplanar plane
+        let mut open_box = crate::primitives::make_box(2.0, 2.0, 1.0, 1);
+        open_box.faces.retain(|f| !f.tags.iter().any(|t| t == "top"));
+        let bad_diag = diagnose_bad_edges(&open_box).expect("open box must report bad edges");
+        assert!(bad_diag.contains("at (0.000, 0.000, 0.500)"), "{bad_diag}");
+        assert!(bad_diag.contains("coplanar at z=0.500"), "{bad_diag}");
+        assert!(bad_diag.contains("extend cutter/overlap past z=0.500"), "{bad_diag}");
+
+        // Scene::set_part surfaces the diagnostic in InvariantViolation
+        let mut scene = crate::scene::Scene::new();
+        scene.strict_manifold = true;
+        let err = scene.set_part("open", open_box).unwrap_err().to_string();
+        assert!(err.contains("invariant violation on 'open'"), "{err}");
+        assert!(err.contains("coplanar at z=0.500"), "{err}");
+
+        // 2. Coplanar boolean pair detection
+        let plate = crate::primitives::make_box(4.0, 2.0, 0.4, 1);
+        let cutter = crate::primitives::make_cylinder(0.5, 0.4, 24, 2);
+        let pair_diag = diagnose_boolean_pair(&plate, &cutter, BoolOp::Difference)
+            .expect("coplanar caps must be diagnosed");
+        assert!(pair_diag.contains("z=-0.200 (min)") && pair_diag.contains("z=0.200 (max)"), "{pair_diag}");
+        assert!(pair_diag.contains("extend cutter past coplanar face"), "{pair_diag}");
+
+        // 3. Self-intersecting mesh witness coordinates in Scene::set_part (folded 3-ring loft passes through bottom)
+        let sq = vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut pinched = crate::primitives::make_loft(&[(0.0, sq.clone()), (1.0, sq.clone()), (2.0, sq)], 4, 2)
+            .expect("loft builds 3-ring box");
+        for v in &mut pinched.verts {
+            if v.z > 1.5 {
+                v.z = -0.5;
+            }
+        }
+        let (ov, witness) = check_self_intersections_with_witness(&pinched, SELF_INTERSECTION_BUDGET);
+        assert_eq!(ov, OverlapCheck::Overlap);
+        let pt = witness.expect("expected self-intersection witness point");
+        assert!(pt.is_finite() && pt.len() < 2.0, "unexpected witness {pt:?}");
+        let err2 = scene.set_part("pinched", pinched).unwrap_err().to_string();
+        assert!(err2.contains("self-intersecting surface") && err2.contains("near ("), "{err2}");
     }
 }

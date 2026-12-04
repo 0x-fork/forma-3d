@@ -158,6 +158,34 @@ pub extern "C" fn forma_session_free(id: u32) {
     });
 }
 
+/// Attach an in-memory binary asset (`.glb`, `.obj`, `.stl`) so `load("name")` works inside WASM.
+#[no_mangle]
+pub extern "C" fn forma_session_insert_asset(
+    id: u32,
+    name_ptr: *const u8,
+    name_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> u32 {
+    let name = match unsafe { read_utf8(name_ptr, name_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let bytes = if data_len == 0 || data_ptr.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }.to_vec()
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.insert_asset(name, bytes);
+        s.set_ok_str("OK")
+    })
+}
+
 /// Evaluate script in session; sets result buffer to JSON Observation (or error string).
 /// dialect: 0 = pipe, 1 = compact.
 #[no_mangle]
@@ -242,6 +270,8 @@ pub extern "C" fn forma_session_sync_status(id: u32) -> u32 {
             "rev": scene.revision(),
             "stale_render": scene.is_stale_since_render(),
             "stale_export": scene.is_stale_since_export(),
+            "parts": scene.part_names().len(),
+            "last_part": scene.last_part_name(),
             "text": scene.sync_status(false).unwrap_or_default(),
         })
         .to_string();
@@ -265,6 +295,7 @@ pub extern "C" fn forma_session_lint(id: u32, include_raw_box: u32) -> u32 {
             "findings": rep.findings,
             "contacts": rep.contacts,
             "text": rep.full_text(),
+            "critique": rep.critique_text(),
         })
         .to_string();
         s.set_ok_str(payload)
