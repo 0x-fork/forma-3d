@@ -126,6 +126,32 @@ fn glb_is_scaled_to_metres_because_gltf_is_defined_in_metres() {
 }
 
 #[test]
+fn glb_import_converts_metres_back_to_the_scene_unit() {
+    // A .glb written in a mm/inch scene must load back at its authored size.
+    for unit in [Unit::Millimeter, Unit::Inch, Unit::Meter] {
+        let mut s = Scene::new();
+        s.unit = unit;
+        let glb = s.export_mesh_bytes(&slab(), "glb").unwrap();
+        s.insert_asset("slab.glb", glb);
+        let size = s.load_asset_mesh("slab.glb").unwrap().aabb().size();
+        assert!(
+            (size.x - 100.0).abs() < 1e-4 && (size.y - 50.0).abs() < 1e-4 && (size.z - 20.0).abs() < 1e-4,
+            "{unit:?}: {size:?}"
+        );
+    }
+
+    // STL/OBJ carry no unit, so they load back unchanged in any scene unit.
+    let mut s = Scene::new();
+    s.unit = Unit::Millimeter;
+    for ext in ["stl", "obj"] {
+        let key = format!("slab.{ext}");
+        s.insert_asset(key.clone(), export_mesh_bytes(&slab(), ext).unwrap());
+        let size = s.load_asset_mesh(&key).unwrap().aabb().size();
+        assert!((size.x - 100.0).abs() < 1e-4, "{ext}: {size:?}");
+    }
+}
+
+#[test]
 fn stl_and_obj_have_no_unit_field_and_keep_model_units() {
     let mm_stl = export_mesh_bytes_with_unit(&slab(), "stl", Unit::Millimeter).unwrap();
     assert_eq!(mm_stl, export_mesh_bytes(&slab(), "stl").unwrap());

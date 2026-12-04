@@ -399,3 +399,52 @@ fn revolve_rejects_negative_and_non_finite_radii() {
     assert!(make_revolve(&[(0.0, 0.0), (1.0, f64::INFINITY), (0.5, 1.0)], 32, 1).is_err());
     assert!(make_revolve(&[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)], 32, 1).is_ok());
 }
+
+#[test]
+fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    use forma_core::ops::shell_solid;
+    use forma_core::primitives::{make_box, make_sphere};
+    use forma_core::remesh::{bisect_mesh, remesh_voxel};
+
+    let b = make_box(2.0, 2.0, 2.0, 1);
+    let sp = make_sphere(1.25, 24, 16, 2);
+    let combined = boolean_op(&b, &sp, BoolOp::Union, Some("sp"), 3).unwrap();
+    let rem = remesh_voxel(&combined, 0.14, 4).unwrap();
+
+    // Previously failed strict manifold checks with NM=5..9 at offset=0.4 and NM=1/B=3 at offset=0.35.
+    for (offset, clear_inner) in [(0.4, false), (0.35, false), (0.4, true), (0.0, false), (-0.4, true)] {
+        let cut = bisect_mesh(&rem, Vec3::Z, offset, clear_inner, 5).unwrap();
+        let inv = MeshInvariants::compute(&cut);
+        assert!(
+            inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+            "remesh(0.14)|bisect(z={offset}, clear={clear_inner}) invalid: WT={} CW={} NM={} B={}",
+            inv.watertight,
+            inv.consistent_winding,
+            inv.non_manifold_edges,
+            inv.boundary_edges
+        );
+        assert!(inv.volume > 0.5, "unexpected tiny volume {}", inv.volume);
+    }
+
+    // Hollow shell bisect (multi-hole planar cap) and dual orthogonal bisect (quarter cutaway)
+    let hollow = shell_solid(&make_sphere(1.4, 24, 16, 1), 0.18, false, 2).unwrap();
+    let half_dome = bisect_mesh(&hollow, Vec3::Z, 0.0, false, 3).unwrap();
+    let hd_inv = MeshInvariants::compute(&half_dome);
+    assert!(
+        hd_inv.watertight && hd_inv.non_manifold_edges == 0 && hd_inv.boundary_edges == 0,
+        "hollow dome bisect invalid: {hd_inv:?}"
+    );
+    let quarter = bisect_mesh(&half_dome, Vec3::X, 0.0, false, 4).unwrap();
+    let q_inv = MeshInvariants::compute(&quarter);
+    assert!(
+        q_inv.watertight && q_inv.non_manifold_edges == 0 && q_inv.boundary_edges == 0,
+        "quarter dome bisect invalid: {q_inv:?}"
+    );
+    assert!(
+        (q_inv.volume - 0.5 * hd_inv.volume).abs() / hd_inv.volume < 0.02,
+        "quarter volume {} should be ~half of dome volume {}",
+        q_inv.volume,
+        hd_inv.volume
+    );
+}
