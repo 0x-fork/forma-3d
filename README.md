@@ -50,7 +50,13 @@ EOF
 git clone https://github.com/wrong-nebula/forma.git
 cd forma
 cargo build --release
-./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg script.forma
+./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
+flange = box(4, 2, 0.4)
+  | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
+  | cut(cyl(0.5, 1))
+  | cut(cyl(0.25, 1), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
+section(flange, 0.0)
+EOF
 ```
 
 <p align="center">
