@@ -297,6 +297,60 @@ fn remove_part_keeps_last_modified_on_remaining_part_and_step_triangulates_nonpl
 }
 
 #[test]
+fn reserved_constant_assignment_rejected_and_bare_selector_last_assignment_diagnosed() {
+    // 1. Assigning to `pi` / `PI` / `true` / `false` must fail cleanly instead of creating an unreferenceable part
+    for name in ["pi", "PI", "true", "false"] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let err = eval_script(&mut s, Dialect::Pipe, &format!("{name} = box(2,2,1)")).unwrap_err();
+        assert!(
+            err.contains("cannot assign to built-in constant"),
+            "expected built-in constant error for '{name}', got: {err}"
+        );
+    }
+
+    // 2. Final assignment `result = all` under strict mode fails loudly instead of exporting `knob`
+    let mut s_strict = Scene::new();
+    s_strict.strict_manifold = true;
+    let err = eval_script(
+        &mut s_strict,
+        Dialect::Pipe,
+        "body = box(2,2,1)\nknob = sphere(0.3) | move(0,0,1)\nresult = all",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("selector keyword 'all'") && err.contains("knob"),
+        "expected selector assignment error, got: {err}"
+    );
+
+    // 3. Under non-strict mode, final bare selector assignment warns clearly
+    let mut s_lax = Scene::new();
+    s_lax.strict_manifold = false;
+    let obs = eval_script(
+        &mut s_lax,
+        Dialect::Pipe,
+        "body = box(2,2,1)\nknob = sphere(0.3) | move(0,0,1)\nresult = all",
+    )
+    .unwrap();
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("selector keyword 'all'")),
+        "expected selector warning, got: {:?}",
+        obs.warnings
+    );
+
+    // 4. Intermediate bare selector variable followed by real mesh assignment still works cleanly
+    let mut s_ok = Scene::new();
+    s_ok.strict_manifold = true;
+    let obs_ok = eval_script(
+        &mut s_ok,
+        Dialect::Pipe,
+        "sel = vertical\np = box(2,2,1) | bevel(sel, 0.2)",
+    )
+    .unwrap();
+    assert!(obs_ok.ok);
+}
+
+#[test]
 fn issue_80_subsurfed_loft_add_cone_left_and_right_valid_solids() {
     use forma_core::boolean::has_self_intersections;
 
