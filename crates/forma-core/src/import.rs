@@ -483,12 +483,14 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                         .and_then(|p| p.get("baseColorFactor"))
                         .and_then(|v| v.as_array())
                         .filter(|a| a.len() >= 3)
-                        .map(|a| [
-                            a[0].as_f64().unwrap_or(0.7) as f32,
-                            a[1].as_f64().unwrap_or(0.7) as f32,
-                            a[2].as_f64().unwrap_or(0.7) as f32,
-                            a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
-                        ])
+                        .map(|a| {
+                            crate::export::linear_rgba_to_srgb([
+                                a[0].as_f64().unwrap_or(0.7) as f32,
+                                a[1].as_f64().unwrap_or(0.7) as f32,
+                                a[2].as_f64().unwrap_or(0.7) as f32,
+                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ])
+                        })
                         .unwrap_or([0.72, 0.75, 0.80, 1.0]);
                     let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.1) as f32;
                     let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;

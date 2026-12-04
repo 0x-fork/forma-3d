@@ -57,6 +57,12 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
     }
 }
 
+/// Returns true when an `eval_script` error string originated from a strict manifold/invariant
+/// violation (`SceneError::InvariantViolation`), so CLIs can exit with the documented code `3`.
+pub fn is_invariant_violation_err(err: &str) -> bool {
+    err.contains("invariant violation on '")
+}
+
 /// Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp / XGrammar / vLLM).
 pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf");
 

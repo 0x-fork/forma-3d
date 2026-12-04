@@ -430,13 +430,45 @@ fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     format!("{suggestion}; accepted: {}", known.join(", "))
 }
 
+fn is_reserved_constant(name: &str) -> bool {
+    matches!(name, "true" | "True" | "false" | "False" | "pi" | "PI")
+}
+
+fn is_bare_selector_kw(id: &str) -> bool {
+    matches!(
+        id,
+        "vertical"
+            | "horizontal"
+            | "top_rim"
+            | "bottom_rim"
+            | "outer_rim"
+            | "rim"
+            | "sharp"
+            | "boundary"
+            | "all"
+            | "top"
+            | "bottom"
+            | "front"
+            | "back"
+            | "left"
+            | "right"
+            | "sides"
+            | "side"
+            | "x"
+            | "y"
+            | "z"
+            | "min"
+            | "center"
+            | "mid"
+            | "max"
+    )
+}
+
 fn is_builtin_name(name: &str) -> bool {
     CALL_NAMES.contains(&name)
         || PIPE_OP_NAMES.contains(&name)
-        || matches!(
-            name,
-            "def" | "for" | "in" | "range" | "true" | "True" | "false" | "False" | "pi" | "PI"
-        )
+        || matches!(name, "def" | "for" | "in" | "range")
+        || is_reserved_constant(name)
 }
 
 fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
@@ -520,6 +552,7 @@ struct Parser<'a> {
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
     macros: HashMap<String, MacroDef>,
+    last_stmt_bare_selector: Option<(usize, String, String)>,
 }
 
 impl<'a> Parser<'a> {
@@ -573,11 +606,23 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
+        if let Some((line, name, sel)) = self.last_stmt_bare_selector.take() {
+            let fallback = self.scene.last_part_name().unwrap_or("none").to_string();
+            if self.scene.strict_manifold {
+                return Err(format!(
+                    "line {line}: '{name} = {sel}' evaluates to selector keyword '{sel}', not a part (no part '{name}' was created; export would fall back to '{fallback}')"
+                ));
+            }
+            self.scene.push_warning(format!(
+                "line {line}: '{name} = {sel}' evaluates to selector keyword '{sel}', not a part; exporting '{fallback}'"
+            ));
+        }
         Ok(())
     }
 
     fn parse_stmt(&mut self) -> Result<(), String> {
         let stmt_line = self.line();
+        self.last_stmt_bare_selector = None;
         // Check `def name(p1, p2=default) = expr`
         if matches!(self.peek(), Tok::Ident(s) if s == "def")
             && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
@@ -587,9 +632,26 @@ impl<'a> Parser<'a> {
         // Check `ID = expr`
         if let Tok::Ident(name) = self.peek().clone() {
             if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
+                if is_reserved_constant(&name) {
+                    return Err(format!(
+                        "line {stmt_line}: cannot assign to built-in constant '{name}'"
+                    ));
+                }
                 self.bump(); // ident
                 self.bump(); // '='
+                let rhs_start = self.pos;
                 let val = self.parse_pipe()?;
+                let rhs_end = self.pos;
+                if rhs_end == rhs_start + 1 {
+                    if let Tok::Ident(ref rhs_id) = self.toks[rhs_start].0 {
+                        if is_bare_selector_kw(rhs_id)
+                            && matches!(&val, Val::Str(s) if s == rhs_id)
+                        {
+                            self.last_stmt_bare_selector =
+                                Some((stmt_line, name.clone(), rhs_id.clone()));
+                        }
+                    }
+                }
                 let stored_val = match val {
                     Val::Mesh(m) => {
                         if !name.starts_with('_') {
@@ -879,33 +941,7 @@ impl<'a> Parser<'a> {
                             Ok(v.clone())
                         } else if let Ok(m) = self.scene.get_part(&id) {
                             Ok(Val::Mesh((**m).clone()))
-                        } else if matches!(
-                            id.as_str(),
-                            "vertical"
-                                | "horizontal"
-                                | "top_rim"
-                                | "bottom_rim"
-                                | "outer_rim"
-                                | "rim"
-                                | "sharp"
-                                | "boundary"
-                                | "all"
-                                | "top"
-                                | "bottom"
-                                | "front"
-                                | "back"
-                                | "left"
-                                | "right"
-                                | "sides"
-                                | "side"
-                                | "x"
-                                | "y"
-                                | "z"
-                                | "min"
-                                | "center"
-                                | "mid"
-                                | "max"
-                        ) {
+                        } else if is_bare_selector_kw(id.as_str()) {
                             Ok(Val::Str(id))
                         } else {
                             let mut candidates: Vec<String> = self.vars.keys().cloned().collect();
@@ -1811,6 +1847,7 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(1.0);
                 let lv = whole_count(lv, &ctx)?;
+                warn_if_clamped(self.scene, "subsurf", "levels", lv, 0, 4);
                 let crease_deg = if let Some(cv) = kw.get("crease").or_else(|| pos.get(1)) {
                     match cv {
                         Val::Bool(true) => Some(55.0),
@@ -2055,6 +2092,7 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         scene,
         vars,
         macros: HashMap::new(),
+        last_stmt_bare_selector: None,
     };
     p.run()
 }

@@ -266,3 +266,111 @@ fn test_sweep_and_prune_many_disjoint_shells_fast_and_accurate() {
         "valid negative-volume inner cavity must not trigger overlap"
     );
 }
+
+#[test]
+fn test_glb_omits_unused_texcoord0_and_welds_smooth_vertices_without_45deg_splits() {
+    use forma_core::primitives::{make_sphere, make_thread};
+    use std::collections::HashSet;
+
+    fn count_unique_pos_normal_pairs(mesh: &PolyMesh) -> usize {
+        let cn = mesh.compute_corner_normals();
+        let mut uniq: HashSet<([i64; 3], [i64; 3])> = HashSet::new();
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let raw_n = mesh.face_normal(fi);
+            for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+                let va = mesh.verts[f.verts[ca]];
+                let vb = mesh.verts[f.verts[cb]];
+                let vc = mesh.verts[f.verts[cc]];
+                let tri_n = (vb - va).cross(vc - va).normalized();
+                let fb = if tri_n.len_sq() > 1e-18 { tri_n } else { raw_n };
+                for ci in [ca, cb, cc] {
+                    let v = mesh.verts[f.verts[ci]];
+                    let p = [v.x as f32, v.z as f32, (-v.y) as f32];
+                    let raw = cn[fi][ci];
+                    let n_raw = [raw.x as f32, raw.z as f32, (-raw.y) as f32];
+                    let n = if n_raw.iter().all(|x| x.is_finite()) {
+                        let l = ((n_raw[0] as f64).powi(2)
+                            + (n_raw[1] as f64).powi(2)
+                            + (n_raw[2] as f64).powi(2))
+                        .sqrt();
+                        if l > 1e-6 {
+                            [(n_raw[0] as f64 / l) as f32, (n_raw[1] as f64 / l) as f32, (n_raw[2] as f64 / l) as f32]
+                        } else {
+                            [fb.x as f32, fb.z as f32, (-fb.y) as f32]
+                        }
+                    } else {
+                        [fb.x as f32, fb.z as f32, (-fb.y) as f32]
+                    };
+                    uniq.insert((
+                        [
+                            (p[0] as f64 * 1e6).round() as i64,
+                            (p[1] as f64 * 1e6).round() as i64,
+                            (p[2] as f64 * 1e6).round() as i64,
+                        ],
+                        [
+                            (n[0] as f64 * 1e4).round() as i64,
+                            (n[1] as f64 * 1e4).round() as i64,
+                            (n[2] as f64 * 1e4).round() as i64,
+                        ],
+                    ));
+                }
+            }
+        }
+        uniq.len()
+    }
+
+    // 1. Smooth sphere & smooth thread (crosses 45° normal octant boundaries repeatedly)
+    let mut sphere = make_sphere(1.0, 32, 16, 1);
+    sphere.smooth_angle_deg = Some(60.0);
+    sphere.weighted_normals = true;
+
+    let mut thread = make_thread(0.12, 0.25, 0.15, 6.0, 32, 2).unwrap();
+    thread.smooth_angle_deg = Some(180.0);
+    thread.weighted_normals = true;
+
+    for (label, mesh) in [("sphere", &sphere), ("thread", &thread)] {
+        let expected_verts = count_unique_pos_normal_pairs(mesh);
+        let glb = write_glb_bytes(mesh, true).expect("glb export");
+        let (json, _bin) = parse_glb(&glb);
+        let prim = &json["meshes"][0]["primitives"][0];
+        let attrs = prim["attributes"].as_object().unwrap();
+        assert!(attrs.get("TEXCOORD_0").is_none(), "{label}: untextured GLB must omit TEXCOORD_0");
+        assert!(attrs.contains_key("POSITION") && attrs.contains_key("NORMAL"));
+        let pos_cnt = json["accessors"][attrs["POSITION"].as_u64().unwrap() as usize]["count"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(
+            pos_cnt, expected_verts,
+            "{label}: UV-less GLB should weld strictly on (POSITION, NORMAL) ({pos_cnt} != {expected_verts})"
+        );
+        let rt = read_glb_bytes(&glb).expect("round-trip untextured glb");
+        assert_eq!(rt.faces.len(), mesh.triangulated().faces.len());
+    }
+
+    // 2. Scene GLB export also omits TEXCOORD_0 when untextured and preserves it when unwrapped
+    let arc_sphere = Arc::new(sphere.clone());
+    let mut unwrapped_box = make_box(1.0, 1.0, 1.0, 3);
+    unwrap_lscm(&mut unwrapped_box, 45.0, 0.01).expect("unwrap box");
+    let arc_box = Arc::new(unwrapped_box);
+
+    let sglb = write_scene_glb_bytes(
+        &[("smooth_sphere", &arc_sphere, [0.0, 0.0, 0.0]), ("uv_box", &arc_box, [3.0, 0.0, 0.0])],
+        true,
+    )
+    .expect("scene glb");
+    let (sjson, _) = parse_glb(&sglb);
+    let sphere_prim = &sjson["meshes"][0]["primitives"][0]["attributes"];
+    let box_prim = &sjson["meshes"][1]["primitives"][0]["attributes"];
+    assert!(sphere_prim.get("TEXCOORD_0").is_none(), "untextured scene mesh must omit TEXCOORD_0");
+    assert!(box_prim.get("TEXCOORD_0").is_some(), "unwrapped scene mesh must keep TEXCOORD_0");
+
+    // 3. Mixed partial-UV primitive group still emits a valid TEXCOORD_0 accessor matching POSITION count
+    let mut mixed = make_box(1.0, 1.0, 1.0, 4);
+    mixed.faces[0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mglb = write_glb_bytes(&mixed, true).expect("mixed uv glb");
+    let (mjson, _) = parse_glb(&mglb);
+    let mattrs = &mjson["meshes"][0]["primitives"][0]["attributes"];
+    let mpos = mjson["accessors"][mattrs["POSITION"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
+    let muv = mjson["accessors"][mattrs["TEXCOORD_0"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
+    assert_eq!(mpos, muv, "mixed-UV primitive TEXCOORD_0 count must match POSITION count");
+}

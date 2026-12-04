@@ -201,6 +201,122 @@ fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
     tris
 }
 
+/// Ray-casting point-in-polygon test in 2D (even-odd rule).
+pub(crate) fn pt_in_poly_2d(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
+    let n = poly.len();
+    let mut inside = false;
+    let mut j = n.saturating_sub(1);
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let cond = (yi > p.1) != (yj > p.1);
+        if cond {
+            let x_int = (xj - xi) * (p.1 - yi) / (yj - yi) + xi;
+            if p.0 < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Triangulate a CCW 2D outer polygon with zero or more CW inner holes, returning
+/// triangle index triples using the caller's mesh vertex indices.
+pub(crate) fn triangulate_polygon_with_holes_2d(
+    outer_pts: &[(f64, f64)],
+    outer_idx: &[usize],
+    holes: &[(Vec<(f64, f64)>, Vec<usize>)],
+) -> Vec<[usize; 3]> {
+    if outer_pts.len() < 3 || outer_pts.len() != outer_idx.len() {
+        return Vec::new();
+    }
+    let mut stitched_pts: Vec<(f64, f64)> = outer_pts.to_vec();
+    let mut stitched_idx: Vec<usize> = outer_idx.to_vec();
+
+    // Sort holes descending by rightmost X so earlier bridges never obstruct later holes.
+    let mut hole_order: Vec<(usize, usize, f64)> = holes
+        .iter()
+        .enumerate()
+        .filter(|(_, (pts, idx))| pts.len() >= 3 && pts.len() == idx.len())
+        .map(|(hi, (pts, _))| {
+            let (best_j, best_x) = pts
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+                .map(|(j, p)| (j, p.0))
+                .unwrap();
+            (hi, best_j, best_x)
+        })
+        .collect();
+    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+    for (hi, h_start, _) in hole_order {
+        let (h_pts, h_idx) = &holes[hi];
+        let hp = h_pts[h_start];
+        let mut best_oi = 0usize;
+        let mut best_score = f64::INFINITY;
+        let sn = stitched_pts.len();
+        let hn = h_pts.len();
+        for oi in 0..sn {
+            let op = stitched_pts[oi];
+            let dx = op.0 - hp.0;
+            let dy = op.1 - hp.1;
+            let dist2 = dx * dx + dy * dy;
+            let mut blocked = false;
+            for ei in 0..sn {
+                let en = (ei + 1) % sn;
+                if ei == oi || en == oi {
+                    continue;
+                }
+                if segs_properly_intersect(hp, op, stitched_pts[ei], stitched_pts[en]) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                for ei in 0..hn {
+                    let en = (ei + 1) % hn;
+                    if ei == h_start || en == h_start {
+                        continue;
+                    }
+                    if segs_properly_intersect(hp, op, h_pts[ei], h_pts[en]) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if !blocked {
+                let penalty = if dx < -1e-9 { 10.0 } else { 1.0 };
+                let score = dist2 * penalty;
+                if score < best_score {
+                    best_score = score;
+                    best_oi = oi;
+                }
+            }
+        }
+        let mut new_pts = Vec::with_capacity(sn + hn + 2);
+        let mut new_idx = Vec::with_capacity(sn + hn + 2);
+        for i in 0..=best_oi {
+            new_pts.push(stitched_pts[i]);
+            new_idx.push(stitched_idx[i]);
+        }
+        for k in 0..=hn {
+            let idx = (h_start + k) % hn;
+            new_pts.push(h_pts[idx]);
+            new_idx.push(h_idx[idx]);
+        }
+        for i in best_oi..sn {
+            new_pts.push(stitched_pts[i]);
+            new_idx.push(stitched_idx[i]);
+        }
+        stitched_pts = new_pts;
+        stitched_idx = new_idx;
+    }
+
+    ear_clip_2d(&stitched_pts, &stitched_idx)
+}
+
 /// Extrude a 2D polygon with arbitrary inner holes along Z in `[z0, z1]` into a 100% watertight solid!
 /// Uses mutual-visibility hole bridging (sorted by rightmost hole vertex) + ear-clipping triangulation.
 pub fn make_extrude_2d_with_holes(
@@ -401,59 +517,15 @@ pub fn make_sweep_advanced(
         prof.reverse();
     }
     let n = path.len();
-    let mut tangents = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = if closed {
-            path[(i + 1) % n] - path[(i + n - 1) % n]
-        } else if i == 0 {
-            path[1] - path[0]
-        } else if i == n - 1 {
-            path[n - 1] - path[n - 2]
-        } else {
-            path[i + 1] - path[i - 1]
-        };
-        let tn = t.normalized();
-        if tn.len_sq() < 1e-12 {
-            return Err("sweep path contains duplicate adjacent points".into());
-        }
-        tangents.push(tn);
-    }
-
-    let mut normal = if tangents[0].z.abs() < 0.9 {
-        tangents[0].cross(Vec3::Z).normalized()
-    } else {
-        tangents[0].cross(Vec3::X).normalized()
-    };
-    let mut binormal = tangents[0].cross(normal).normalized();
-
     let mut m = PolyMesh::new();
-    let mut rings = Vec::with_capacity(n);
     let twist_rad = twist_deg.to_radians();
     let sc_end = scale_end.clamp(0.05, 10.0);
-
-    for i in 0..n {
-        if i > 0 {
-            let ax = tangents[i - 1].cross(tangents[i]);
-            let sa = ax.len();
-            if sa > 1e-9 {
-                let k = ax / sa;
-                let ang = sa.atan2(tangents[i - 1].dot(tangents[i]).clamp(-1.0, 1.0));
-                let (s, cs) = ang.sin_cos();
-                normal = (normal * cs + k.cross(normal) * s + k * (k.dot(normal) * (1.0 - cs))).normalized();
-                binormal = tangents[i].cross(normal).normalized();
-            }
-        }
+    let rings = crate::primitives::add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|i| {
         let u = (i as f64) / ((n - 1).max(1) as f64);
         let sc = 1.0 + (sc_end - 1.0) * u;
         let (st, ct) = (twist_rad * u).sin_cos();
-        let mut ring = Vec::with_capacity(prof.len());
-        for &(px, py) in &prof {
-            let rx = (px * ct - py * st) * sc;
-            let ry = (px * st + py * ct) * sc;
-            ring.push(m.add_vert(path[i] + normal * rx + binormal * ry));
-        }
-        rings.push(ring);
-    }
+        prof.iter().map(|&(px, py)| ((px * ct - py * st) * sc, (px * st + py * ct) * sc)).collect()
+    })?;
 
     let seg_count = if closed { n } else { n - 1 };
     let np = prof.len();
