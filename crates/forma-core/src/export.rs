@@ -459,19 +459,77 @@ pub fn write_scene_glb_bytes(
 }
 
 /// Multi-node glTF export with positions and node translations scaled from `unit` to metres.
+/// Automatically runs O(V) structural/geometric deduplication (`deduplicate_scene_nodes`) so
+/// translated, rotated, or scaled copies share a single glTF mesh buffer.
 pub fn write_scene_glb_bytes_with_unit(
     nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
     yup: bool,
     unit: Unit,
 ) -> Result<Vec<u8>, String> {
-    use std::collections::HashMap;
+    use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
+    let wrapped: Vec<SceneExportNode<'_>> = nodes
+        .iter()
+        .map(|&(name, mesh, trans)| SceneExportNode {
+            name,
+            group: None,
+            mesh,
+            trs: Trs::from_translation(Vec3::new(trans[0], trans[1], trans[2])),
+        })
+        .collect();
+    let opts = GlbSceneOptions { yup, ..Default::default() };
+    write_scene_glb_bytes_with_options(&wrapped, unit, opts)
+}
+
+/// Hierarchical multi-node glTF 2.0 export with O(V) structural/geometric deduplication,
+/// nested slash-path group nodes, and quantized `int4` packaging policy (`DataInstance`,
+/// `EXT_mesh_gpu_instancing`, or spatial-cell GPU instancing).
+pub fn write_scene_glb_bytes_with_options(
+    nodes: &[crate::instancing::SceneExportNode<'_>],
+    unit: Unit,
+    opts: crate::instancing::GlbSceneOptions,
+) -> Result<Vec<u8>, String> {
+    use crate::instancing::{
+        choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
+        ClusterPackFeatures, DedupInstance, ScenePackStrategy,
+    };
+    use std::collections::{BTreeMap, HashMap};
+
     let k = unit.meters_per_unit();
     if nodes.is_empty() {
         return Err("cannot export empty scene to GLB".into());
     }
-    let conv = |p: Vec3| -> [f32; 3] {
-        if yup { [p.x as f32, p.z as f32, (-p.y) as f32] } else { p.to_f32_array() }
-    };
+
+    let (prototypes, instances): (Vec<&std::sync::Arc<PolyMesh>>, Vec<DedupInstance<'_>>) =
+        if opts.deduplicate {
+            let dedup = deduplicate_scene_nodes(nodes);
+            (dedup.prototypes, dedup.instances)
+        } else {
+            let mut protos: Vec<&std::sync::Arc<PolyMesh>> = Vec::new();
+            let mut ptr_map: HashMap<usize, usize> = HashMap::new();
+            let mut insts: Vec<DedupInstance<'_>> = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                if n.mesh.faces.is_empty() || n.mesh.verts.is_empty() {
+                    continue;
+                }
+                let ptr = std::sync::Arc::as_ptr(n.mesh) as usize;
+                let proto_idx = *ptr_map.entry(ptr).or_insert_with(|| {
+                    let id = protos.len();
+                    protos.push(n.mesh);
+                    id
+                });
+                insts.push(DedupInstance {
+                    name: n.name,
+                    group: n.group,
+                    proto_idx,
+                    trs: n.trs,
+                });
+            }
+            (protos, insts)
+        };
+
+    if prototypes.is_empty() || instances.is_empty() {
+        return Err("scene had no non-empty meshes to export".into());
+    }
 
     let mut bin: Vec<u8> = Vec::new();
     let mut bviews: Vec<serde_json::Value> = Vec::new();
@@ -479,113 +537,382 @@ pub fn write_scene_glb_bytes_with_unit(
     let mut gltf_materials: Vec<serde_json::Value> = Vec::new();
     let mut mat_dedup: HashMap<String, usize> = HashMap::new();
     let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
-    let mut mesh_ptr_map: HashMap<usize, usize> = HashMap::new();
-    let mut gltf_nodes: Vec<serde_json::Value> = Vec::new();
+    let mut proto_to_gltf_mesh: Vec<Option<usize>> = vec![None; prototypes.len()];
 
-    for &(node_name, arc_mesh, trans) in nodes {
-        let ptr = std::sync::Arc::as_ptr(arc_mesh) as usize;
-        let mesh_idx = if let Some(&existing) = mesh_ptr_map.get(&ptr) {
-            existing
-        } else {
-            let mesh = arc_mesh.as_ref();
-            let has_mats = !mesh.materials.is_empty();
-            let packed = pack_glb_primitives(mesh, yup, k);
-            if packed.is_empty() {
-                continue;
-            }
-
-            let mut prims: Vec<serde_json::Value> = Vec::with_capacity(packed.len());
-            for p in &packed {
-                while (bin.len() & 3) != 0 { bin.push(0); }
-                let pos_off = bin.len();
-                for v in &p.positions { for c in v { bin.extend_from_slice(&c.to_le_bytes()); } }
-                let pos_bv = bviews.len();
-                bviews.push(serde_json::json!({"buffer":0,"byteOffset":pos_off,"byteLength":p.positions.len()*12,"target":34962}));
-                let pos_acc = accessors.len();
-                accessors.push(serde_json::json!({"bufferView":pos_bv,"componentType":5126,"count":p.positions.len(),"type":"VEC3","min":p.bmin,"max":p.bmax}));
-
-                let nrm_off = bin.len();
-                for n in &p.normals { for c in n { bin.extend_from_slice(&c.to_le_bytes()); } }
-                let nrm_bv = bviews.len();
-                bviews.push(serde_json::json!({"buffer":0,"byteOffset":nrm_off,"byteLength":p.normals.len()*12,"target":34962}));
-                let nrm_acc = accessors.len();
-                accessors.push(serde_json::json!({"bufferView":nrm_bv,"componentType":5126,"count":p.normals.len(),"type":"VEC3"}));
-
-                let mut attrs = serde_json::json!({"POSITION": pos_acc, "NORMAL": nrm_acc});
-                if !p.uvs.is_empty() {
-                    let uv_off = bin.len();
-                    for uv in &p.uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
-                    let uv_bv = bviews.len();
-                    bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":p.uvs.len()*8,"target":34962}));
-                    let uv_acc = accessors.len();
-                    accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":p.uvs.len(),"type":"VEC2"}));
-                    attrs["TEXCOORD_0"] = serde_json::json!(uv_acc);
-                }
-
-                let ioff = bin.len();
-                let use_u16 = p.positions.len() < u16::MAX as usize;
-                let (ictype, iblen) = if use_u16 {
-                    for &ix in &p.indices { bin.extend_from_slice(&(ix as u16).to_le_bytes()); }
-                    (5123u32, p.indices.len() * 2)
-                } else {
-                    for &ix in &p.indices { bin.extend_from_slice(&ix.to_le_bytes()); }
-                    (5125u32, p.indices.len() * 4)
-                };
-                while (bin.len() & 3) != 0 { bin.push(0); }
-                let ibv = bviews.len();
-                bviews.push(serde_json::json!({"buffer":0,"byteOffset":ioff,"byteLength":iblen,"target":34963}));
-                let iacc = accessors.len();
-                accessors.push(serde_json::json!({"bufferView":ibv,"componentType":ictype,"count":p.indices.len(),"type":"SCALAR"}));
-
-                let mut prim = serde_json::json!({
-                    "attributes": attrs,
-                    "indices": iacc,
-                    "mode": 4
-                });
-                if has_mats {
-                    let mat = &mesh.materials[p.gid];
-                    let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
-                    let mslot = *mat_dedup.entry(key).or_insert_with(|| {
-                        let idx = gltf_materials.len();
-                        let lin = srgb_rgba_to_linear(mat.color);
-                        gltf_materials.push(serde_json::json!({
-                            "name": mat.name,
-                            "pbrMetallicRoughness": {
-                                "baseColorFactor": lin,
-                                "metallicFactor": mat.metallic,
-                                "roughnessFactor": mat.roughness
-                            }
-                        }));
-                        idx
-                    });
-                    prim["material"] = serde_json::json!(mslot);
-                }
-                prims.push(prim);
-            }
-            let mid = gltf_meshes.len();
-            gltf_meshes.push(serde_json::json!({"name": node_name, "primitives": prims}));
-            mesh_ptr_map.insert(ptr, mid);
-            mid
-        };
-
-        let mut node_obj = serde_json::json!({"name": node_name, "mesh": mesh_idx});
-        if trans[0].abs() > 1e-9 || trans[1].abs() > 1e-9 || trans[2].abs() > 1e-9 {
-            let tv = conv(Vec3::new(trans[0] * k, trans[1] * k, trans[2] * k));
-            node_obj["translation"] = serde_json::json!(tv);
-        }
-        gltf_nodes.push(node_obj);
+    let mut proto_clusters: Vec<Vec<usize>> = vec![Vec::new(); prototypes.len()];
+    for (ii, inst) in instances.iter().enumerate() {
+        proto_clusters[inst.proto_idx].push(ii);
     }
 
-    if gltf_nodes.is_empty() {
+    for (pi, arc_mesh) in prototypes.iter().enumerate() {
+        let mesh = arc_mesh.as_ref();
+        let has_mats = !mesh.materials.is_empty();
+        let packed = pack_glb_primitives(mesh, opts.yup, k);
+        if packed.is_empty() {
+            continue;
+        }
+
+        let mut prims: Vec<serde_json::Value> = Vec::with_capacity(packed.len());
+        for p in &packed {
+            while (bin.len() & 3) != 0 { bin.push(0); }
+            let pos_off = bin.len();
+            for v in &p.positions { for c in v { bin.extend_from_slice(&c.to_le_bytes()); } }
+            let pos_bv = bviews.len();
+            bviews.push(serde_json::json!({"buffer":0,"byteOffset":pos_off,"byteLength":p.positions.len()*12,"target":34962}));
+            let pos_acc = accessors.len();
+            accessors.push(serde_json::json!({"bufferView":pos_bv,"componentType":5126,"count":p.positions.len(),"type":"VEC3","min":p.bmin,"max":p.bmax}));
+
+            let nrm_off = bin.len();
+            for n in &p.normals { for c in n { bin.extend_from_slice(&c.to_le_bytes()); } }
+            let nrm_bv = bviews.len();
+            bviews.push(serde_json::json!({"buffer":0,"byteOffset":nrm_off,"byteLength":p.normals.len()*12,"target":34962}));
+            let nrm_acc = accessors.len();
+            accessors.push(serde_json::json!({"bufferView":nrm_bv,"componentType":5126,"count":p.normals.len(),"type":"VEC3"}));
+
+            let mut attrs = serde_json::json!({"POSITION": pos_acc, "NORMAL": nrm_acc});
+            if !p.uvs.is_empty() {
+                let uv_off = bin.len();
+                for uv in &p.uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
+                let uv_bv = bviews.len();
+                bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":p.uvs.len()*8,"target":34962}));
+                let uv_acc = accessors.len();
+                accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":p.uvs.len(),"type":"VEC2"}));
+                attrs["TEXCOORD_0"] = serde_json::json!(uv_acc);
+            }
+
+            let ioff = bin.len();
+            let use_u16 = p.positions.len() < u16::MAX as usize;
+            let (ictype, iblen) = if use_u16 {
+                for &ix in &p.indices { bin.extend_from_slice(&(ix as u16).to_le_bytes()); }
+                (5123u32, p.indices.len() * 2)
+            } else {
+                for &ix in &p.indices { bin.extend_from_slice(&ix.to_le_bytes()); }
+                (5125u32, p.indices.len() * 4)
+            };
+            while (bin.len() & 3) != 0 { bin.push(0); }
+            let ibv = bviews.len();
+            bviews.push(serde_json::json!({"buffer":0,"byteOffset":ioff,"byteLength":iblen,"target":34963}));
+            let iacc = accessors.len();
+            accessors.push(serde_json::json!({"bufferView":ibv,"componentType":ictype,"count":p.indices.len(),"type":"SCALAR"}));
+
+            let mut prim = serde_json::json!({
+                "attributes": attrs,
+                "indices": iacc,
+                "mode": 4
+            });
+            if has_mats {
+                let mat = &mesh.materials[p.gid];
+                let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
+                let mslot = *mat_dedup.entry(key).or_insert_with(|| {
+                    let idx = gltf_materials.len();
+                    let lin = srgb_rgba_to_linear(mat.color);
+                    gltf_materials.push(serde_json::json!({
+                        "name": mat.name,
+                        "pbrMetallicRoughness": {
+                            "baseColorFactor": lin,
+                            "metallicFactor": mat.metallic,
+                            "roughnessFactor": mat.roughness
+                        }
+                    }));
+                    idx
+                });
+                prim["material"] = serde_json::json!(mslot);
+            }
+            prims.push(prim);
+        }
+
+        let mesh_name = proto_clusters[pi]
+            .first()
+            .map(|&ii| instances[ii].name)
+            .unwrap_or("mesh");
+        let mid = gltf_meshes.len();
+        gltf_meshes.push(serde_json::json!({"name": mesh_name, "primitives": prims}));
+        proto_to_gltf_mesh[pi] = Some(mid);
+    }
+
+    let mut gltf_nodes: Vec<serde_json::Value> = Vec::new();
+    let mut root_node_indices: Vec<usize> = Vec::new();
+    let mut group_node_map: HashMap<String, usize> = HashMap::new();
+    let mut group_children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+
+    let ensure_group = |group_path: &str,
+                        gltf_nodes: &mut Vec<serde_json::Value>,
+                        root_nodes: &mut Vec<usize>,
+                        group_map: &mut HashMap<String, usize>,
+                        children_map: &mut BTreeMap<usize, Vec<usize>>|
+     -> Option<usize> {
+        let mut cur_path = String::new();
+        let mut parent_idx: Option<usize> = None;
+        for seg in group_path.split('/').map(str::trim).filter(|s| !s.is_empty()) {
+            if !cur_path.is_empty() {
+                cur_path.push('/');
+            }
+            cur_path.push_str(seg);
+            let idx = if let Some(&existing) = group_map.get(&cur_path) {
+                existing
+            } else {
+                let id = gltf_nodes.len();
+                gltf_nodes.push(serde_json::json!({"name": seg}));
+                group_map.insert(cur_path.clone(), id);
+                if let Some(pidx) = parent_idx {
+                    children_map.entry(pidx).or_default().push(id);
+                } else {
+                    root_nodes.push(id);
+                }
+                id
+            };
+            parent_idx = Some(idx);
+        }
+        parent_idx
+    };
+
+    let push_child_node = |node_obj: serde_json::Value,
+                           group: Option<&str>,
+                           gltf_nodes: &mut Vec<serde_json::Value>,
+                           root_nodes: &mut Vec<usize>,
+                           group_map: &mut HashMap<String, usize>,
+                           children_map: &mut BTreeMap<usize, Vec<usize>>| {
+        let parent = group.and_then(|g| ensure_group(g, gltf_nodes, root_nodes, group_map, children_map));
+        let node_idx = gltf_nodes.len();
+        gltf_nodes.push(node_obj);
+        if let Some(pidx) = parent {
+            children_map.entry(pidx).or_default().push(node_idx);
+        } else {
+            root_nodes.push(node_idx);
+        }
+    };
+
+    let emit_trs_node = |name: &str, mesh_idx: usize, trs: crate::instancing::Trs| -> serde_json::Value {
+        let mut node_obj = serde_json::json!({"name": name, "mesh": mesh_idx});
+        if trs.has_translation() {
+            node_obj["translation"] = serde_json::json!([
+                trs.translation[0] as f32,
+                trs.translation[1] as f32,
+                trs.translation[2] as f32
+            ]);
+        }
+        if trs.has_rotation() {
+            node_obj["rotation"] = serde_json::json!([
+                trs.rotation[0] as f32,
+                trs.rotation[1] as f32,
+                trs.rotation[2] as f32,
+                trs.rotation[3] as f32
+            ]);
+        }
+        if trs.has_scale() {
+            node_obj["scale"] = serde_json::json!([
+                trs.scale[0] as f32,
+                trs.scale[1] as f32,
+                trs.scale[2] as f32
+            ]);
+        }
+        node_obj
+    };
+
+    let mut used_gpu_instancing = false;
+
+    let mut proto_strategies: Vec<ScenePackStrategy> = vec![ScenePackStrategy::Standalone; prototypes.len()];
+    for (pi, idxs) in proto_clusters.iter().enumerate() {
+        let Some(_) = proto_to_gltf_mesh[pi] else { continue };
+        let proto = prototypes[pi];
+        let proto_bb = proto.aabb();
+        let proto_diag = proto_bb.size().len().max(1e-6);
+        let proto_center = (proto_bb.min + proto_bb.max) * 0.5;
+
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        let mut has_rot = false;
+        let mut has_nonunif = false;
+        let mut group_counts: HashMap<Option<&str>, usize> = HashMap::new();
+        for &ii in idxs {
+            let inst = &instances[ii];
+            let c = inst.trs.apply_point(proto_center);
+            cmin[0] = cmin[0].min(c.x);
+            cmin[1] = cmin[1].min(c.y);
+            cmin[2] = cmin[2].min(c.z);
+            cmax[0] = cmax[0].max(c.x);
+            cmax[1] = cmax[1].max(c.y);
+            cmax[2] = cmax[2].max(c.z);
+            has_rot |= inst.trs.has_rotation();
+            has_nonunif |= inst.trs.is_nonuniform_scale();
+            *group_counts.entry(inst.group).or_insert(0) += 1;
+        }
+        let spread_diag = ((cmax[0] - cmin[0]).powi(2)
+            + (cmax[1] - cmin[1]).powi(2)
+            + (cmax[2] - cmin[2]).powi(2))
+        .sqrt();
+        let max_grp = group_counts.values().copied().max().unwrap_or(0);
+        let feats = ClusterPackFeatures {
+            instance_count: idxs.len(),
+            faces_per_instance: proto.faces.len(),
+            verts_per_instance: proto.verts.len(),
+            material_count: proto.materials.len().max(1),
+            has_uvs: proto.faces.iter().any(|f| !f.uvs.is_empty()),
+            has_rotation: has_rot,
+            has_nonuniform_scale: has_nonunif,
+            spatial_spread_ratio: spread_diag / proto_diag,
+            same_group_fraction: if idxs.is_empty() { 0.0 } else { max_grp as f64 / idxs.len() as f64 },
+            allow_gpu_instancing: opts.gpu_instancing,
+            preserve_node_names: opts.preserve_node_names,
+        };
+        proto_strategies[pi] = choose_scene_pack_strategy(&feats);
+    }
+
+    let mut emitted_gpu_proto = vec![false; prototypes.len()];
+    for inst in &instances {
+        let Some(mesh_idx) = proto_to_gltf_mesh[inst.proto_idx] else { continue };
+        let strat = proto_strategies[inst.proto_idx];
+        match strat {
+            ScenePackStrategy::Standalone | ScenePackStrategy::DataInstance => {
+                let gtrs = inst.trs.to_gltf_space(opts.yup, k);
+                push_child_node(
+                    emit_trs_node(inst.name, mesh_idx, gtrs),
+                    inst.group,
+                    &mut gltf_nodes,
+                    &mut root_node_indices,
+                    &mut group_node_map,
+                    &mut group_children,
+                );
+            }
+            ScenePackStrategy::GpuInstance | ScenePackStrategy::GpuInstanceSpatialCells => {
+                if emitted_gpu_proto[inst.proto_idx] {
+                    continue;
+                }
+                emitted_gpu_proto[inst.proto_idx] = true;
+                let cluster = &proto_clusters[inst.proto_idx];
+                let proto = prototypes[inst.proto_idx];
+                let proto_center = {
+                    let bb = proto.aabb();
+                    (bb.min + bb.max) * 0.5
+                };
+                let mut by_group: BTreeMap<Option<&str>, Vec<usize>> = BTreeMap::new();
+                for &ii in cluster {
+                    by_group.entry(instances[ii].group).or_default().push(ii);
+                }
+
+                let world_centers: Vec<[f64; 3]> = instances
+                    .iter()
+                    .map(|it| {
+                        let c = it.trs.apply_point(proto_center);
+                        [c.x, c.y, c.z]
+                    })
+                    .collect();
+
+                for (grp_opt, grp_idxs) in by_group {
+                    let batches = if strat == ScenePackStrategy::GpuInstanceSpatialCells {
+                        partition_spatial_cells(&world_centers, &grp_idxs)
+                    } else {
+                        vec![grp_idxs]
+                    };
+                    let multi_cell = batches.len() > 1;
+                    for (cell_i, batch) in batches.into_iter().enumerate() {
+                        if batch.len() == 1 {
+                            let one = &instances[batch[0]];
+                            let gtrs = one.trs.to_gltf_space(opts.yup, k);
+                            push_child_node(
+                                emit_trs_node(one.name, mesh_idx, gtrs),
+                                grp_opt,
+                                &mut gltf_nodes,
+                                &mut root_node_indices,
+                                &mut group_node_map,
+                                &mut group_children,
+                            );
+                            continue;
+                        }
+                        let gtrs_list: Vec<crate::instancing::Trs> = batch
+                            .iter()
+                            .map(|&ii| instances[ii].trs.to_gltf_space(opts.yup, k))
+                            .collect();
+                        let any_rot = gtrs_list.iter().any(|t| t.has_rotation());
+                        let any_scale = gtrs_list.iter().any(|t| t.has_scale());
+
+                        let mut inst_attrs = serde_json::Map::new();
+
+                        while (bin.len() & 3) != 0 { bin.push(0); }
+                        let t_off = bin.len();
+                        for t in &gtrs_list {
+                            for c in t.translation {
+                                bin.extend_from_slice(&(c as f32).to_le_bytes());
+                            }
+                        }
+                        let t_bv = bviews.len();
+                        bviews.push(serde_json::json!({"buffer":0,"byteOffset":t_off,"byteLength":gtrs_list.len()*12}));
+                        let t_acc = accessors.len();
+                        accessors.push(serde_json::json!({"bufferView":t_bv,"componentType":5126,"count":gtrs_list.len(),"type":"VEC3"}));
+                        inst_attrs.insert("TRANSLATION".into(), serde_json::json!(t_acc));
+
+                        if any_rot {
+                            let r_off = bin.len();
+                            for t in &gtrs_list {
+                                for c in t.rotation {
+                                    bin.extend_from_slice(&(c as f32).to_le_bytes());
+                                }
+                            }
+                            let r_bv = bviews.len();
+                            bviews.push(serde_json::json!({"buffer":0,"byteOffset":r_off,"byteLength":gtrs_list.len()*16}));
+                            let r_acc = accessors.len();
+                            accessors.push(serde_json::json!({"bufferView":r_bv,"componentType":5126,"count":gtrs_list.len(),"type":"VEC4"}));
+                            inst_attrs.insert("ROTATION".into(), serde_json::json!(r_acc));
+                        }
+
+                        if any_scale {
+                            let s_off = bin.len();
+                            for t in &gtrs_list {
+                                for c in t.scale {
+                                    bin.extend_from_slice(&(c as f32).to_le_bytes());
+                                }
+                            }
+                            let s_bv = bviews.len();
+                            bviews.push(serde_json::json!({"buffer":0,"byteOffset":s_off,"byteLength":gtrs_list.len()*12}));
+                            let s_acc = accessors.len();
+                            accessors.push(serde_json::json!({"bufferView":s_bv,"componentType":5126,"count":gtrs_list.len(),"type":"VEC3"}));
+                            inst_attrs.insert("SCALE".into(), serde_json::json!(s_acc));
+                        }
+
+                        let base_name = instances[batch[0]].name;
+                        let node_name = if multi_cell {
+                            format!("{base_name}_cell{cell_i}")
+                        } else {
+                            format!("{base_name}_instances")
+                        };
+                        push_child_node(
+                            serde_json::json!({
+                                "name": node_name,
+                                "mesh": mesh_idx,
+                                "extensions": {
+                                    "EXT_mesh_gpu_instancing": {
+                                        "attributes": serde_json::Value::Object(inst_attrs)
+                                    }
+                                }
+                            }),
+                            grp_opt,
+                            &mut gltf_nodes,
+                            &mut root_node_indices,
+                            &mut group_node_map,
+                            &mut group_children,
+                        );
+                        used_gpu_instancing = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (pidx, children) in group_children {
+        if !children.is_empty() {
+            gltf_nodes[pidx]["children"] = serde_json::json!(children);
+        }
+    }
+
+    if gltf_nodes.is_empty() || root_node_indices.is_empty() {
         return Err("scene had no non-empty meshes to export".into());
     }
     while bin.len() % 4 != 0 { bin.push(0); }
 
-    let node_indices: Vec<usize> = (0..gltf_nodes.len()).collect();
     let mut root = serde_json::json!({
-        "asset": {"version": "2.0", "generator": "forma-core 0.4", "extras": {"forma_yup": yup}},
+        "asset": {"version": "2.0", "generator": "forma-core 0.4", "extras": {"forma_yup": opts.yup}},
         "scene": 0,
-        "scenes": [{"nodes": node_indices}],
+        "scenes": [{"nodes": root_node_indices}],
         "nodes": gltf_nodes,
         "meshes": gltf_meshes,
         "accessors": accessors,
@@ -594,6 +921,10 @@ pub fn write_scene_glb_bytes_with_unit(
     });
     if !gltf_materials.is_empty() {
         root["materials"] = serde_json::json!(gltf_materials);
+    }
+    if used_gpu_instancing {
+        root["extensionsUsed"] = serde_json::json!(["EXT_mesh_gpu_instancing"]);
+        root["extensionsRequired"] = serde_json::json!(["EXT_mesh_gpu_instancing"]);
     }
 
     let mut json_bytes = root.to_string().into_bytes();

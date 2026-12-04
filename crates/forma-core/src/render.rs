@@ -169,6 +169,120 @@ impl Framebuffer {
         }
     }
 
+    fn raster_tri_gouraud(
+        &mut self,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        c0: [f32; 3],
+        c1: [f32; 3],
+        c2: [f32; 3],
+        vp: (i32, i32, i32, i32),
+    ) {
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        let abs_area = area.abs();
+        if abs_area < 1e-4 {
+            return;
+        }
+
+        let min_x = p0[0].min(p1[0]).min(p2[0]).floor() as i32;
+        let max_x = p0[0].max(p1[0]).max(p2[0]).ceil() as i32;
+        let min_y = p0[1].min(p1[1]).min(p2[1]).floor() as i32;
+        let max_y = p0[1].max(p1[1]).max(p2[1]).ceil() as i32;
+
+        let x0 = min_x.max(vp.0);
+        let x1 = max_x.min(vp.2 - 1);
+        let y0 = min_y.max(vp.1);
+        let y1 = max_y.min(vp.3 - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+
+        let sign = area.signum();
+        let inv_area_s = 1.0 / abs_area;
+
+        let e0_dx = (p1[1] - p2[1]) * sign;
+        let e0_dy = (p2[0] - p1[0]) * sign;
+        let e1_dx = (p2[1] - p0[1]) * sign;
+        let e1_dy = (p0[0] - p2[0]) * sign;
+        let e2_dx = (p0[1] - p1[1]) * sign;
+        let e2_dy = (p1[0] - p0[0]) * sign;
+
+        let dz_dw1 = (p1[2] - p0[2]) * inv_area_s;
+        let dz_dw2 = (p2[2] - p0[2]) * inv_area_s;
+        let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
+        let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
+
+        let dr_dw1 = (c1[0] - c0[0]) * inv_area_s;
+        let dr_dw2 = (c2[0] - c0[0]) * inv_area_s;
+        let dr_dx = e1_dx * dr_dw1 + e2_dx * dr_dw2;
+        let dr_dy = e1_dy * dr_dw1 + e2_dy * dr_dw2;
+
+        let dg_dw1 = (c1[1] - c0[1]) * inv_area_s;
+        let dg_dw2 = (c2[1] - c0[1]) * inv_area_s;
+        let dg_dx = e1_dx * dg_dw1 + e2_dx * dg_dw2;
+        let dg_dy = e1_dy * dg_dw1 + e2_dy * dg_dw2;
+
+        let db_dw1 = (c1[2] - c0[2]) * inv_area_s;
+        let db_dw2 = (c2[2] - c0[2]) * inv_area_s;
+        let db_dx = e1_dx * db_dw1 + e2_dx * db_dw2;
+        let db_dy = e1_dy * db_dw1 + e2_dy * db_dw2;
+
+        let px0 = x0 as f32 + 0.5;
+        let py0 = y0 as f32 + 0.5;
+        let mut w0_row = ((p1[0] - px0) * (p2[1] - py0) - (p2[0] - px0) * (p1[1] - py0)) * sign;
+        let mut w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let mut w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+        let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
+        let mut r_row = c0[0] + w1_row * dr_dw1 + w2_row * dr_dw2;
+        let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
+        let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
+
+        let x0u = x0 as usize;
+        let x1u = x1 as usize;
+        for y in y0..=y1 {
+            let row = y as usize * self.w;
+            let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
+            let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
+            let mut w2 = w2_row;
+            let mut z = z_row;
+            let mut r = r_row;
+            let mut g = g_row;
+            let mut b = b_row;
+            let mut entered = false;
+            for (dx, zslot) in z_slice.iter_mut().enumerate() {
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    entered = true;
+                    if z < *zslot {
+                        *zslot = z;
+                        let ci = dx * 3;
+                        rgb_slice[ci] = r.clamp(0.0, 255.0) as u8;
+                        rgb_slice[ci + 1] = g.clamp(0.0, 255.0) as u8;
+                        rgb_slice[ci + 2] = b.clamp(0.0, 255.0) as u8;
+                    }
+                } else if entered {
+                    break;
+                }
+                w0 += e0_dx;
+                w1 += e1_dx;
+                w2 += e2_dx;
+                z += dz_dx;
+                r += dr_dx;
+                g += dg_dx;
+                b += db_dx;
+            }
+            w0_row += e0_dy;
+            w1_row += e1_dy;
+            w2_row += e2_dy;
+            z_row += dz_dy;
+            r_row += dr_dy;
+            g_row += dg_dy;
+            b_row += db_dy;
+        }
+    }
+
     fn draw_line_z(
         &mut self,
         p0: [f32; 3],
@@ -287,8 +401,22 @@ fn render_views_to_png(
     let size = size.clamp(128, 2048);
     let half = size / 2;
 
-    // Pre-extract indexed triangles with normals & base colors (avoids re-projecting shared verts per face)
-    let mut tris: Vec<([usize; 3], Vec3, [f32; 3])> = Vec::with_capacity(mesh.faces.len() * 2);
+    // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
+    struct RenderTri {
+        verts: [usize; 3],
+        face_n: Vec3,
+        corner_n: [Vec3; 3],
+        is_smooth: bool,
+        base: [f32; 3],
+    }
+
+    let corner_normals = if mesh.smooth_angle_deg.is_some() {
+        Some(mesh.compute_corner_normals())
+    } else {
+        None
+    };
+
+    let mut tris: Vec<RenderTri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
     let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
     for (fi, f) in mesh.faces.iter().enumerate() {
@@ -311,14 +439,40 @@ fn render_views_to_png(
         } else {
             [0.66, 0.75, 0.86]
         };
-        for tri in mesh.triangulate_face(fi) {
-            tris.push((tri, n, base_rgb));
+        if let Some(ref all_cn) = corner_normals {
+            let cn = &all_cn[fi];
+            for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+                let n0 = cn[ca];
+                let n1 = cn[cb];
+                let n2 = cn[cc];
+                let is_smooth = (n0 - n1).len_sq() > 1e-6
+                    || (n0 - n2).len_sq() > 1e-6
+                    || (n0 - n).len_sq() > 1e-6;
+                tris.push(RenderTri {
+                    verts: [f.verts[ca], f.verts[cb], f.verts[cc]],
+                    face_n: n,
+                    corner_n: [n0, n1, n2],
+                    is_smooth,
+                    base: base_rgb,
+                });
+            }
+        } else {
+            for tri in mesh.triangulate_face(fi) {
+                tris.push(RenderTri {
+                    verts: tri,
+                    face_n: n,
+                    corner_n: [n, n, n],
+                    is_smooth: false,
+                    base: base_rgb,
+                });
+            }
         }
     }
 
-    // Collect crisp feature edges (dihedral > 22 deg or boundary) with zero per-edge heap allocations
+    // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
-    let cos_thresh = 22.0f64.to_radians().cos();
+    let edge_angle_deg = mesh.smooth_angle_deg.map(|a| a.clamp(22.0, 89.0)).unwrap_or(22.0);
+    let cos_thresh = edge_angle_deg.to_radians().cos();
     let mut feature_edges: Vec<(usize, usize)> = Vec::new();
     let mut ei = 0usize;
     while ei < edge_runs.len() {
@@ -383,21 +537,48 @@ fn render_views_to_png(
                 ((cy + half_v).ceil() as i32 + 2).min(vp.3),
             );
 
-            for (ti, n, base) in &tris {
+            for t in &tris {
                 // Backface cull on outward-wound solids (cam.fwd points into scene, so front normals have dot < 0)
-                if n.dot(cam.fwd) > 0.05 {
+                if t.face_n.dot(cam.fwd) > 0.05 {
                     continue;
                 }
-                let ndotk = n.dot(key_dir).abs();
-                let ndotf = n.dot(fill_dir).max(0.0);
-                let hemi = 0.5 + 0.5 * n.z;
-                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                let col = [
-                    (base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                    (base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                    (base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                ];
-                fb.raster_tri(proj_verts[ti[0]], proj_verts[ti[1]], proj_verts[ti[2]], col, *vp);
+                let p0 = proj_verts[t.verts[0]];
+                let p1 = proj_verts[t.verts[1]];
+                let p2 = proj_verts[t.verts[2]];
+                if t.is_smooth {
+                    let shade = |nv: Vec3| -> [f32; 3] {
+                        let ndotk = nv.dot(key_dir).max(0.0);
+                        let ndotf = nv.dot(fill_dir).max(0.0);
+                        let hemi = 0.5 + 0.5 * nv.z;
+                        let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                        [
+                            (t.base[0] * lum * 255.0).clamp(0.0, 255.0),
+                            (t.base[1] * lum * 255.0).clamp(0.0, 255.0),
+                            (t.base[2] * lum * 255.0).clamp(0.0, 255.0),
+                        ]
+                    };
+                    fb.raster_tri_gouraud(
+                        p0,
+                        p1,
+                        p2,
+                        shade(t.corner_n[0]),
+                        shade(t.corner_n[1]),
+                        shade(t.corner_n[2]),
+                        *vp,
+                    );
+                } else {
+                    let n = t.face_n;
+                    let ndotk = n.dot(key_dir).abs();
+                    let ndotf = n.dot(fill_dir).max(0.0);
+                    let hemi = 0.5 + 0.5 * n.z;
+                    let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                    let col = [
+                        (t.base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
+                        (t.base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
+                        (t.base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
+                    ];
+                    fb.raster_tri(p0, p1, p2, col, *vp);
+                }
             }
 
             // Crisp dark feature edges

@@ -482,7 +482,12 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
     if pts_raw.len() < 3 {
         return Err("loft profile requires at least 3 2D points".into());
     }
-    // Ensure CCW winding
+    for &(x, y) in pts_raw {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("loft profile contains non-finite coordinates".into());
+        }
+    }
+    // Ensure CCW winding while keeping pts_raw[0] at index 0
     let mut area2 = 0.0;
     let m = pts_raw.len();
     for i in 0..m {
@@ -491,7 +496,9 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
         area2 += x0 * y1 - x1 * y0;
     }
     let pts: Vec<(f64, f64)> = if area2 < 0.0 {
-        pts_raw.iter().rev().copied().collect()
+        let mut rev: Vec<(f64, f64)> = pts_raw.iter().rev().copied().collect();
+        rev.rotate_right(1);
+        rev
     } else {
         pts_raw.to_vec()
     };
@@ -520,42 +527,185 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
         let b = pts[(seg + 1) % m];
         sampled.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
     }
-    // Rotate vertex ring so index 0 is closest to angle 0 (+X relative to centroid)
-    let (mut cx, mut cy) = (0.0, 0.0);
-    for &(x, y) in &sampled {
-        cx += x;
-        cy += y;
+    Ok(sampled)
+}
+
+/// Cyclically rotate `curr` to minimize centered squared correspondence distance to `prev`.
+/// Translation-invariant and twist-free on arbitrary concave, C-shaped, or pleated profiles.
+fn align_ring_to_prev(prev: &[(f64, f64)], curr: &mut [(f64, f64)]) {
+    let n = prev.len();
+    if n == 0 || curr.len() != n {
+        return;
     }
-    cx /= n as f64;
-    cy /= n as f64;
-    let mut best_i = 0usize;
-    let mut best_ang = f64::INFINITY;
-    for (i, &(x, y)) in sampled.iter().enumerate() {
-        let ang = (y - cy).atan2(x - cx).abs();
-        if ang < best_ang {
-            best_ang = ang;
-            best_i = i;
+    let inv_n = 1.0 / (n as f64);
+    let (mut px, mut py) = (0.0, 0.0);
+    let (mut cx, mut cy) = (0.0, 0.0);
+    for i in 0..n {
+        px += prev[i].0;
+        py += prev[i].1;
+        cx += curr[i].0;
+        cy += curr[i].1;
+    }
+    px *= inv_n;
+    py *= inv_n;
+    cx *= inv_n;
+    cy *= inv_n;
+
+    let mut best_shift = 0usize;
+    let mut best_cost = f64::INFINITY;
+    for shift in 0..n {
+        let mut cost = 0.0;
+        for i in 0..n {
+            let j = (i + shift) % n;
+            let dx = (curr[j].0 - cx) - (prev[i].0 - px);
+            let dy = (curr[j].1 - cy) - (prev[i].1 - py);
+            cost += dx * dx + dy * dy;
+            if cost >= best_cost {
+                break;
+            }
+        }
+        if cost < best_cost - 1e-12 {
+            best_cost = cost;
+            best_shift = shift;
         }
     }
-    sampled.rotate_left(best_i);
-    Ok(sampled)
+    curr.rotate_left(best_shift);
 }
 
 /// Watertight loft interpolating arbitrary 2D cross-section polygons across elevations `(z, poly_2d)`.
 pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
+    make_loft_ext(sections, segs, 0.0, true, op_id)
+}
+
+/// Extended watertight loft supporting concave-safe cyclic ring alignment (`align`) and
+/// open-ended thin-walled hollow shells (`thickness > 0`, ideal for draped mantles, skirts,
+/// sleeves, collars, and curved architectural drums without booleans).
+pub fn make_loft_ext(
+    sections: &[(f64, Vec<(f64, f64)>)],
+    segs: usize,
+    thickness: f64,
+    align: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if sections.len() < 2 {
         return Err("loft requires at least 2 (z, profile) sections".into());
+    }
+    if !thickness.is_finite() || thickness < 0.0 {
+        return Err(format!("loft thickness must be finite and >= 0 (got {thickness})"));
+    }
+    for (z, _) in sections {
+        if !z.is_finite() {
+            return Err("loft section z elevation must be finite".into());
+        }
     }
     let segs = segs.clamp(8, 128);
     let mut ordered = sections.to_vec();
     ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut m = PolyMesh::new();
-    let mut rings = Vec::with_capacity(ordered.len());
+    let mut rings_2d: Vec<(f64, Vec<(f64, f64)>)> = Vec::with_capacity(ordered.len());
     for (z, prof) in &ordered {
-        let resampled = resample_closed_2d(prof, segs)?;
+        let mut resampled = resample_closed_2d(prof, segs)?;
+        if align {
+            if let Some((_, prev)) = rings_2d.last() {
+                align_ring_to_prev(prev, &mut resampled);
+            }
+        }
+        rings_2d.push((*z, resampled));
+    }
+
+    if thickness > 1e-9 {
+        let n_rings = rings_2d.len();
+        let outer_pts: Vec<Vec<Vec3>> = rings_2d
+            .iter()
+            .map(|(z, ring)| ring.iter().map(|&(x, y)| Vec3::new(x, y, *z)).collect())
+            .collect();
+
+        // Accumulate smooth outward vertex normals from all incident outer quads
+        let mut normals = vec![vec![Vec3::ZERO; segs]; n_rings];
+        for s in 0..(n_rings - 1) {
+            for i in 0..segs {
+                let j = (i + 1) % segs;
+                let p00 = outer_pts[s][i];
+                let p01 = outer_pts[s][j];
+                let p11 = outer_pts[s + 1][j];
+                let p10 = outer_pts[s + 1][i];
+                let n_tri1 = (p01 - p00).cross(p11 - p00);
+                let n_tri2 = (p11 - p00).cross(p10 - p00);
+                let qn = n_tri1 + n_tri2;
+                if qn.len_sq() > 1e-24 {
+                    normals[s][i] += qn;
+                    normals[s][j] += qn;
+                    normals[s + 1][j] += qn;
+                    normals[s + 1][i] += qn;
+                }
+            }
+        }
+
+        let mut m = PolyMesh::new();
+        let mut outer_idx = Vec::with_capacity(n_rings);
+        let mut inner_idx = Vec::with_capacity(n_rings);
+        for s in 0..n_rings {
+            let (mut cx, mut cy) = (0.0, 0.0);
+            for p in &outer_pts[s] {
+                cx += p.x;
+                cy += p.y;
+            }
+            cx /= segs as f64;
+            cy /= segs as f64;
+            let mut o_ring = Vec::with_capacity(segs);
+            let mut i_ring = Vec::with_capacity(segs);
+            for i in 0..segs {
+                let p = outer_pts[s][i];
+                let mut n = normals[s][i];
+                if n.len_sq() <= 1e-24 {
+                    n = Vec3::new(p.x - cx, p.y - cy, 0.0);
+                }
+                let unit_n = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::X };
+                o_ring.push(m.add_vert(p));
+                i_ring.push(m.add_vert(p - unit_n * thickness));
+            }
+            outer_idx.push(o_ring);
+            inner_idx.push(i_ring);
+        }
+
+        for s in 0..(n_rings - 1) {
+            for i in 0..segs {
+                let j = (i + 1) % segs;
+                m.add_face(
+                    smallvec![outer_idx[s][i], outer_idx[s][j], outer_idx[s + 1][j], outer_idx[s + 1][i]],
+                    op_id,
+                    Some("loft"),
+                );
+                m.add_face(
+                    smallvec![inner_idx[s][i], inner_idx[s + 1][i], inner_idx[s + 1][j], inner_idx[s][j]],
+                    op_id,
+                    Some("inner"),
+                );
+            }
+        }
+        let last = n_rings - 1;
+        for i in 0..segs {
+            let j = (i + 1) % segs;
+            m.add_face(
+                smallvec![outer_idx[0][i], inner_idx[0][i], inner_idx[0][j], outer_idx[0][j]],
+                op_id,
+                Some("bottom"),
+            );
+            m.add_face(
+                smallvec![outer_idx[last][i], outer_idx[last][j], inner_idx[last][j], inner_idx[last][i]],
+                op_id,
+                Some("top"),
+            );
+        }
+        m.ensure_outward_winding();
+        return Ok(m);
+    }
+
+    let mut m = PolyMesh::new();
+    let mut rings = Vec::with_capacity(rings_2d.len());
+    for (z, resampled) in &rings_2d {
         let mut ring = Vec::with_capacity(segs);
-        for (x, y) in resampled {
+        for &(x, y) in resampled {
             ring.push(m.add_vert(Vec3::new(x, y, *z)));
         }
         rings.push(ring);
@@ -574,6 +724,153 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
     m.add_face(bot_rev, op_id, Some("bottom"));
     let top_f: smallvec::SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
     m.add_face(top_f, op_id, Some("top"));
+    m.ensure_outward_winding();
+    Ok(m)
+}
+
+/// Watertight thickened 3D parametric surface sheet built from a `rows x cols` grid of 3D points.
+/// When `wrap_u == false`, emits an open-edged curved cloth/panel/cape/canopy patch (genus 0)
+/// sealed cleanly along all four rims. When `wrap_u == true`, wraps seamlessly around the U
+/// columns to form a draped 3D mantle/poncho/skirt (genus 1) with arbitrary non-planar rims.
+pub fn make_sheet(
+    grid: &[Vec<Vec3>],
+    thickness: f64,
+    wrap_u: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let rows = grid.len();
+    if rows < 2 {
+        return Err("sheet requires at least 2 rows of 3D points".into());
+    }
+    let cols = grid[0].len();
+    let min_cols = if wrap_u { 3 } else { 2 };
+    if cols < min_cols {
+        return Err(format!("sheet requires at least {min_cols} columns per row (got {cols})"));
+    }
+    if rows * cols > 65_536 {
+        return Err(format!("sheet grid too large ({rows}x{cols} > 65536 vertices)"));
+    }
+    for (r, row) in grid.iter().enumerate() {
+        if row.len() != cols {
+            return Err(format!(
+                "sheet row {r} has {} points, expected uniform {cols}",
+                row.len()
+            ));
+        }
+        for p in row {
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Err("sheet grid contains non-finite coordinates".into());
+            }
+        }
+    }
+    if !thickness.is_finite() || thickness <= 1e-6 {
+        return Err(format!("sheet thickness must be finite and > 0 (got {thickness})"));
+    }
+
+    let n_u = if wrap_u { cols } else { cols - 1 };
+    let mut normals = vec![vec![Vec3::ZERO; cols]; rows];
+    for r in 0..(rows - 1) {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols;
+            let p00 = grid[r][c];
+            let p01 = grid[r][cn];
+            let p11 = grid[r + 1][cn];
+            let p10 = grid[r + 1][c];
+            let qn = (p01 - p00).cross(p11 - p00) + (p11 - p00).cross(p10 - p00);
+            if qn.len_sq() > 1e-24 {
+                normals[r][c] += qn;
+                normals[r][cn] += qn;
+                normals[r + 1][cn] += qn;
+                normals[r + 1][c] += qn;
+            }
+        }
+    }
+
+    let mut any_valid_n = Vec3::Z;
+    'find_valid: for r in 0..rows {
+        for c in 0..cols {
+            if normals[r][c].len_sq() > 1e-24 {
+                any_valid_n = normals[r][c].normalized();
+                break 'find_valid;
+            }
+        }
+    }
+
+    let half_t = 0.5 * thickness;
+    let mut m = PolyMesh::new();
+    let mut front = vec![vec![0usize; cols]; rows];
+    let mut back = vec![vec![0usize; cols]; rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            let n = if normals[r][c].len_sq() > 1e-24 {
+                normals[r][c].normalized()
+            } else {
+                let mut fb = Vec3::ZERO;
+                for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0 && nr < rows as isize && nc >= 0 && nc < cols as isize {
+                        let cand = normals[nr as usize][nc as usize];
+                        if cand.len_sq() > 1e-24 {
+                            fb += cand.normalized();
+                        }
+                    }
+                }
+                if fb.len_sq() > 1e-24 { fb.normalized() } else { any_valid_n }
+            };
+            let p = grid[r][c];
+            front[r][c] = m.add_vert(p + n * half_t);
+            back[r][c] = m.add_vert(p - n * half_t);
+        }
+    }
+
+    for r in 0..(rows - 1) {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols;
+            m.add_face(
+                smallvec![front[r][c], front[r][cn], front[r + 1][cn], front[r + 1][c]],
+                op_id,
+                Some("front"),
+            );
+            m.add_face(
+                smallvec![back[r][c], back[r + 1][c], back[r + 1][cn], back[r][cn]],
+                op_id,
+                Some("back"),
+            );
+        }
+    }
+
+    let last_r = rows - 1;
+    for c in 0..n_u {
+        let cn = (c + 1) % cols;
+        m.add_face(
+            smallvec![front[0][c], back[0][c], back[0][cn], front[0][cn]],
+            op_id,
+            Some("rim"),
+        );
+        m.add_face(
+            smallvec![front[last_r][c], front[last_r][cn], back[last_r][cn], back[last_r][c]],
+            op_id,
+            Some("rim"),
+        );
+    }
+
+    if !wrap_u {
+        let last_c = cols - 1;
+        for r in 0..(rows - 1) {
+            m.add_face(
+                smallvec![front[r][0], front[r + 1][0], back[r + 1][0], back[r][0]],
+                op_id,
+                Some("rim"),
+            );
+            m.add_face(
+                smallvec![front[r][last_c], back[r][last_c], back[r + 1][last_c], front[r + 1][last_c]],
+                op_id,
+                Some("rim"),
+            );
+        }
+    }
+
     m.ensure_outward_winding();
     Ok(m)
 }
