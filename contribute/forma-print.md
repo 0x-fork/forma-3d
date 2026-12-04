@@ -1,6 +1,6 @@
 # `forma-print`: Optional 3D Printing Addon Blueprint
 
-- **Status:** Blueprint / Help Wanted (not yet implemented)
+- **Status:** Tier 1 Shipped (`crates/forma-print`, `research/`, `tests/e2e/`) — Tier 2/3 Help Wanted
 - **Target:** Opt-in workspace crate (`crates/forma-print`, excluded from `default-members`)
 - **Core Impact:** `0 bytes` on core `forma` / `forma.wasm`, `0 tokens` on core `forma-mcp`
 - **Design Review:** Required before multi-PR implementation (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
@@ -115,7 +115,7 @@ flowchart LR
 
 ## 4. Three-Tier Implementation Roadmap
 
-### Tier 1 — MVP (~2k LOC, 0 new crates, ~160–220 KB delta)
+### Tier 1 — MVP (Shipped in `crates/forma-print`, 0 new crates)
 - **`profiles.rs`:** 16+ verified FDM/SLA/SLS printer & filament profiles.
 - **`bvh.rs` + `dfm.rs`:** Pure-Rust DFM audit (`~8–25 ms` on 10k tris): watertight/manifold, build-volume fit, overhangs, floating islands, bridge vs. unsupported ceilings, BVH inward raycast min wall thickness, bed-adhesion/CoM stability, multi-part clearance, AMS swap count, material mass/time estimate.
 - **`heatmap.rs`:** Color-coded 4-view diagnostic PNG (`< 4 ms`) by assigning a 5-slot DFM severity palette to `face.mat_id` and calling `forma_core::render::render_quad_png_bytes` directly (no duplicate renderer).
