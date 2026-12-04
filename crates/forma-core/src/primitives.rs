@@ -224,16 +224,18 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     if pts.len() < 2 {
         return Err("revolve profile collapsed to fewer than 2 distinct points".into());
     }
-    let closed_loop = (pts[0].0 - pts.last().unwrap().0).hypot(pts[0].1 - pts.last().unwrap().1) < 1e-7;
+    let last = *pts.last().expect("revolve profile has at least 2 points");
+    let closed_loop = (pts[0].0 - last.0).hypot(pts[0].1 - last.1) < 1e-7;
     if closed_loop {
         pts.pop();
     } else {
         if pts[0].0 > 1e-7 {
             pts.insert(0, (0.0, pts[0].1));
         }
-        if pts.last().unwrap().0 > 1e-7 {
-            let lz = pts.last().unwrap().1;
-            pts.push((0.0, lz));
+        if let Some(&(lr, lz)) = pts.last() {
+            if lr > 1e-7 {
+                pts.push((0.0, lz));
+            }
         }
     }
 
@@ -306,7 +308,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     let same_tol_sq = (radius * 1e-6).powi(2);
     let mut cleaned: Vec<Vec3> = Vec::with_capacity(points.len());
     for &p in points {
-        if cleaned.last().map_or(true, |q| (p - *q).len_sq() > same_tol_sq) {
+        if cleaned.last().is_none_or(|q| (p - *q).len_sq() > same_tol_sq) {
             cleaned.push(p);
         }
     }
@@ -364,6 +366,10 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
 }
 
 /// Elliptical arc tube in the XZ plane (ideal for handles, arches, hooks).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public primitive constructor API"
+)]
 pub fn make_arc_tube(
     center: Vec3,
     rx: f64,
@@ -503,13 +509,14 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
         pts_raw.to_vec()
     };
     let mut cum = Vec::with_capacity(m + 1);
-    cum.push(0.0);
+    let mut total = 0.0f64;
+    cum.push(total);
     for i in 0..m {
         let a = pts[i];
         let b = pts[(i + 1) % m];
-        cum.push(cum.last().unwrap() + (b.0 - a.0).hypot(b.1 - a.1));
+        total += (b.0 - a.0).hypot(b.1 - a.1);
+        cum.push(total);
     }
-    let total = *cum.last().unwrap();
     if total < 1e-9 {
         return Err("loft profile has zero perimeter".into());
     }
@@ -555,10 +562,10 @@ fn align_ring_to_prev(prev: &[(f64, f64)], curr: &mut [(f64, f64)]) {
     let mut best_cost = f64::INFINITY;
     for shift in 0..n {
         let mut cost = 0.0;
-        for i in 0..n {
+        for (i, &(prev_x, prev_y)) in prev.iter().enumerate().take(n) {
             let j = (i + shift) % n;
-            let dx = (curr[j].0 - cx) - (prev[i].0 - px);
-            let dy = (curr[j].1 - cy) - (prev[i].1 - py);
+            let dx = (curr[j].0 - cx) - (prev_x - px);
+            let dy = (curr[j].1 - cy) - (prev_y - py);
             cost += dx * dx + dy * dy;
             if cost >= best_cost {
                 break;
@@ -722,7 +729,12 @@ pub fn make_loft_ext(
     }
     let bot_rev: smallvec::SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
     m.add_face(bot_rev, op_id, Some("bottom"));
-    let top_f: smallvec::SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
+    let top_f: smallvec::SmallVec<[usize; 4]> = rings
+        .last()
+        .expect("loft produces at least two rings")
+        .iter()
+        .copied()
+        .collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
     Ok(m)
@@ -787,10 +799,10 @@ pub fn make_sheet(
     }
 
     let mut any_valid_n = Vec3::Z;
-    'find_valid: for r in 0..rows {
-        for c in 0..cols {
-            if normals[r][c].len_sq() > 1e-24 {
-                any_valid_n = normals[r][c].normalized();
+    'find_valid: for row in normals.iter().take(rows) {
+        for n in row.iter().take(cols) {
+            if n.len_sq() > 1e-24 {
+                any_valid_n = n.normalized();
                 break 'find_valid;
             }
         }
@@ -943,7 +955,12 @@ pub fn make_thread(
     }
     let bot_rev: smallvec::SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
     m.add_face(bot_rev, op_id, Some("bottom"));
-    let top_f: smallvec::SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
+    let top_f: smallvec::SmallVec<[usize; 4]> = rings
+        .last()
+        .expect("loft produces at least two rings")
+        .iter()
+        .copied()
+        .collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
     Ok(m)

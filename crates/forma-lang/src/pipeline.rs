@@ -20,6 +20,8 @@ struct ArgNames {
     kw: HashMap<String, String>,
 }
 
+type ParsedCallArgs = (Vec<Val>, HashMap<String, Val>, ArgNames);
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Ident(String),
@@ -1251,7 +1253,7 @@ impl<'a> Parser<'a> {
         Ok((pos, kw))
     }
 
-    fn parse_call_args_named(&mut self) -> Result<(Vec<Val>, HashMap<String, Val>, ArgNames), String> {
+    fn parse_call_args_named(&mut self) -> Result<ParsedCallArgs, String> {
         self.expect(&Tok::LParen)?;
         let mut pos_args = Vec::new();
         let mut kw_args = HashMap::new();
@@ -2371,10 +2373,9 @@ impl<'a> Parser<'a> {
                     "lattice" => {
                         let pts = kw.get("corners").or_else(|| pos.get(1))
                             .ok_or(format!("{ctx}: deform('lattice') missing 8 corner points"))?.as_vec3_list(&ctx)?;
-                        if pts.len() != 8 {
-                            return Err(format!("{ctx}: deform('lattice') requires exactly 8 corner points, got {}", pts.len()));
-                        }
-                        let corners: [Vec3; 8] = pts.try_into().unwrap();
+                        let corners: [Vec3; 8] = pts.try_into().map_err(|pts: Vec<Vec3>| {
+                            format!("{ctx}: deform('lattice') requires exactly 8 corner points, got {}", pts.len())
+                        })?;
                         forma_core::deform::deform_lattice(&mesh, &corners, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     _ => {

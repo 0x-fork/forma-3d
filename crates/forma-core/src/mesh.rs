@@ -314,7 +314,7 @@ impl PolyMesh {
         }
         let id = self.add_material(mat);
         for f in &mut self.faces {
-            if tag_filter.map_or(true, |t| f.has_tag(t)) {
+            if tag_filter.is_none_or(|t| f.has_tag(t)) {
                 f.mat_id = id;
             }
         }
@@ -408,7 +408,7 @@ impl PolyMesh {
         for i in 1..(fv.len() - 1) {
             let e1 = self.verts[fv[i]] - v0;
             let e2 = self.verts[fv[i + 1]] - v0;
-            area_vec = area_vec + e1.cross(e2);
+            area_vec += e1.cross(e2);
         }
         0.5 * area_vec.len()
     }
@@ -420,7 +420,7 @@ impl PolyMesh {
         }
         let mut sum = Vec3::ZERO;
         for &vi in fv {
-            sum = sum + self.verts[vi];
+            sum += self.verts[vi];
         }
         sum / (fv.len() as f64)
     }
@@ -516,8 +516,7 @@ impl PolyMesh {
                     continue;
                 }
                 let mut any_inside = false;
-                for j in 0..m {
-                    let vj = poly[j];
+                for &vj in &poly[..m] {
                     if vj == prev || vj == curr || vj == next {
                         continue;
                     }
@@ -580,7 +579,7 @@ impl PolyMesh {
 
     pub fn translate(&mut self, delta: Vec3) {
         for v in &mut self.verts {
-            *v = *v + delta;
+            *v += delta;
         }
     }
 
@@ -719,7 +718,7 @@ impl PolyMesh {
             let v0 = self.verts[f.verts[0]];
             let mut area2 = Vec3::ZERO;
             for k in 1..(f.verts.len() - 1) {
-                area2 = area2 + (self.verts[f.verts[k]] - v0).cross(self.verts[f.verts[k + 1]] - v0);
+                area2 += (self.verts[f.verts[k]] - v0).cross(self.verts[f.verts[k + 1]] - v0);
             }
             if area2.len_sq() > 1e-24 {
                 clean_faces.push(f);

@@ -541,10 +541,9 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
         && headers
             .get("expect")
             .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
+        && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err())
     {
-        if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err() {
-            return;
-        }
+        return;
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {

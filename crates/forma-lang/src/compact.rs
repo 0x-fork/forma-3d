@@ -94,7 +94,10 @@ fn parse_prim(
                 idx += 1;
             }
             if idx < tokens.len() && is_axis_tok(tokens[idx]) {
-                axis = tokens[idx].chars().next().unwrap();
+                axis = tokens[idx]
+                    .chars()
+                    .next()
+                    .expect("axis token is non-empty");
                 idx += 1;
             }
             forma_core::primitives::make_cylinder(r, h, segs, op_id)
@@ -116,7 +119,10 @@ fn parse_prim(
                 idx += 1;
             }
             if idx < tokens.len() && is_axis_tok(tokens[idx]) {
-                axis = tokens[idx].chars().next().unwrap();
+                axis = tokens[idx]
+                    .chars()
+                    .next()
+                    .expect("axis token is non-empty");
                 idx += 1;
             }
             forma_core::primitives::make_cone(r0, r1, h, segs, op_id)
@@ -354,7 +360,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
             let (idx, what) = if cmd == "subdiv" { (2, "n") } else { (4, "segs") };
             if let Some(tok) = tokens.get(idx) {
                 let v = parse_f(tok, line)?;
-                if !(v >= 0.0 && v <= 1024.0 && v.fract() == 0.0) {
+                if !((0.0..=1024.0).contains(&v) && v.fract() == 0.0) {
                     return Err(format!("line {line}: {cmd}: {what} must be a whole number >= 0 (got {tok})"));
                 }
             }
@@ -415,7 +421,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                     return Err(format!("line {line}: shl requires ID thickness [open|closed]"));
                 }
                 let t = parse_f(tokens[2], line)?;
-                let open_top = tokens.get(3).map_or(true, |&s| s != "closed");
+                let open_top = tokens.get(3).is_none_or(|&s| s != "closed");
                 scene.shell(tokens[1], t, open_top).map_err(|e| format!("line {line}: {e}"))?;
             }
             "ext" => {

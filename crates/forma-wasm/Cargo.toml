@@ -2,6 +2,7 @@
 name = "forma-wasm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Zero-dependency WebAssembly core for Forma (Node.js, Deno, Bun, and browsers)"
 
@@ -12,3 +13,6 @@ crate-type = ["cdylib"]
 forma-core = { path = "../forma-core" }
 forma-lang = { path = "../forma-lang" }
 serde_json = "1"
+
+[lints]
+workspace = true

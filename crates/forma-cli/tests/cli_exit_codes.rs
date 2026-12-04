@@ -13,10 +13,10 @@ fn run_forma(args: &[&str], stdin_data: &str) -> (i32, String, String) {
     child
         .stdin
         .as_mut()
-        .unwrap()
+        .expect("stdin piped")
         .write_all(stdin_data.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+        .expect("write stdin to forma");
+    let out = child.wait_with_output().expect("wait for forma process");
     let code = out.status.code().unwrap_or(-1);
     (
         code,

@@ -182,7 +182,7 @@ struct PackedGlbPrim {
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
 fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
     use std::collections::HashMap;
-    let pos_quant = 1e6 / scale.min(1.0).max(1e-12);
+    let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
             [p.x as f32, p.z as f32, (-p.y) as f32]
@@ -1094,7 +1094,8 @@ pub fn write_obj(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 }
 
 pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
-    let mut tris: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
+    type StlTri = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
+    let mut tris: Vec<StlTri> = Vec::new();
     for fi in 0..mesh.faces.len() {
         let n = mesh.face_normal(fi).to_f32_array();
         for [a, b, c] in mesh.triangulate_face(fi) {
@@ -1419,7 +1420,7 @@ fn append_step_solid(
                 continue;
             }
             let key = if u < v { (u, v) } else { (v, u) };
-            if !edge_map.contains_key(&key) {
+            edge_map.entry(key).or_insert_with(|| {
                 let diff = mesh.verts[key.1] - mesh.verts[key.0];
                 let d = if diff.len_sq() > 1e-24 {
                     diff.normalized()
@@ -1437,8 +1438,8 @@ fn append_step_solid(
                     "#{ec_id}=EDGE_CURVE('',#{},#{},#{line_id},.T.);\n",
                     vp_ids[key.0], vp_ids[key.1]
                 ));
-                edge_map.insert(key, ec_id);
-            }
+                ec_id
+            });
         }
     }
 
@@ -1451,7 +1452,7 @@ fn append_step_solid(
         let v0 = mesh.verts[fv[0]];
         let mut nsum = Vec3::ZERO;
         for k in 1..(n - 1) {
-            nsum = nsum + (mesh.verts[fv[k]] - v0).cross(mesh.verts[fv[k + 1]] - v0);
+            nsum += (mesh.verts[fv[k]] - v0).cross(mesh.verts[fv[k + 1]] - v0);
         }
         let fnrm = nsum.normalized();
         if fnrm.len_sq() < 0.5 {
@@ -1673,10 +1674,17 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
     let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
         Ok(v) if !v.trim().is_empty() => vec![v],
         _ => {
-            let mut list = vec!["blender".to_string()];
             #[cfg(target_os = "macos")]
-            list.push("/Applications/Blender.app/Contents/MacOS/Blender".to_string());
-            list
+            {
+                vec![
+                    "blender".to_string(),
+                    "/Applications/Blender.app/Contents/MacOS/Blender".to_string(),
+                ]
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                vec!["blender".to_string()]
+            }
         }
     };
 

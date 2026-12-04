@@ -46,16 +46,48 @@ thread_local! {
     static STATE: RefCell<WasmState> = RefCell::new(WasmState::new());
 }
 
+/// Reads a caller-provided UTF-8 byte slice from WASM linear memory.
+///
+/// # Safety
+///
+/// When `len > 0`, `ptr` must be valid for reads of `len` bytes for the duration of this call.
 unsafe fn read_utf8(ptr: *const u8, len: usize) -> Result<String, String> {
     if len == 0 {
         return Ok(String::new());
     }
-    let slice = std::slice::from_raw_parts(ptr, len);
+    if ptr.is_null() {
+        return Err("null pointer with non-zero length".to_string());
+    }
+    if len > isize::MAX as usize {
+        return Err(format!("slice length {len} exceeds isize::MAX"));
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes; we checked `ptr` is
+    // non-null and `len <= isize::MAX`.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     std::str::from_utf8(slice)
-        .map(|s| s.to_string())
+        .map(str::to_owned)
         .map_err(|e| format!("invalid utf-8: {e}"))
 }
 
+/// Copies a caller-provided byte slice from WASM linear memory.
+///
+/// # Safety
+///
+/// When `len > 0` and `ptr` is non-null, `ptr` must be valid for reads of `len` bytes for the
+/// duration of this call.
+unsafe fn read_bytes(ptr: *const u8, len: usize) -> Result<Vec<u8>, String> {
+    if len == 0 || ptr.is_null() {
+        return Ok(Vec::new());
+    }
+    if len > isize::MAX as usize {
+        return Err(format!("slice length {len} exceeds isize::MAX"));
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes; we checked `ptr` is
+    // non-null and `len <= isize::MAX`.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+}
+
+/// Allocates a buffer of at least `len.max(1)` bytes in WASM linear memory.
 #[no_mangle]
 pub extern "C" fn forma_alloc(len: usize) -> *mut u8 {
     let mut buf = Vec::<u8>::with_capacity(len.max(1));
@@ -64,9 +96,16 @@ pub extern "C" fn forma_alloc(len: usize) -> *mut u8 {
     ptr
 }
 
+/// Frees a buffer previously allocated by [`forma_alloc`].
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer returned by [`forma_alloc`] with the same `len` that has not
+/// already been deallocated.
 #[no_mangle]
-pub extern "C" fn forma_dealloc(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn forma_dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was allocated by `forma_alloc(len)` and is not double-freed.
         unsafe {
             let _ = Vec::from_raw_parts(ptr, 0, len.max(1));
         }
@@ -102,8 +141,13 @@ pub extern "C" fn forma_spec(dialect: u32, gbnf: u32) -> u32 {
 }
 
 /// Return progressive on-demand domain spec for `topic` (`deform|curves|uv|remesh|scene`).
+///
+/// # Safety
+///
+/// When `topic_len > 0`, `topic_ptr` must be valid for reads of `topic_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_spec_topic(topic_ptr: *const u8, topic_len: usize) -> u32 {
+pub unsafe extern "C" fn forma_spec_topic(topic_ptr: *const u8, topic_len: usize) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `topic_ptr`/`topic_len`.
     let topic = match unsafe { read_utf8(topic_ptr, topic_len) } {
         Ok(s) => s,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
@@ -131,8 +175,17 @@ pub extern "C" fn forma_session_new() -> u32 {
 }
 
 /// Set the model unit for a session (`m`, `cm`, `mm`, `um`, `in`, `ft`).
+///
+/// # Safety
+///
+/// When `unit_len > 0`, `unit_ptr` must be valid for reads of `unit_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_session_set_unit(id: u32, unit_ptr: *const u8, unit_len: usize) -> u32 {
+pub unsafe extern "C" fn forma_session_set_unit(
+    id: u32,
+    unit_ptr: *const u8,
+    unit_len: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `unit_ptr`/`unit_len`.
     let unit_str = match unsafe { read_utf8(unit_ptr, unit_len) } {
         Ok(s) => s,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
@@ -159,22 +212,28 @@ pub extern "C" fn forma_session_free(id: u32) {
 }
 
 /// Attach an in-memory binary asset (`.glb`, `.obj`, `.stl`) so `load("name")` works inside WASM.
+///
+/// # Safety
+///
+/// When non-zero, `name_ptr`/`name_len` and `data_ptr`/`data_len` must be valid for reads of
+/// their respective byte lengths.
 #[no_mangle]
-pub extern "C" fn forma_session_insert_asset(
+pub unsafe extern "C" fn forma_session_insert_asset(
     id: u32,
     name_ptr: *const u8,
     name_len: usize,
     data_ptr: *const u8,
     data_len: usize,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `name_ptr`/`name_len`.
     let name = match unsafe { read_utf8(name_ptr, name_len) } {
         Ok(s) => s,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
-    let bytes = if data_len == 0 || data_ptr.is_null() {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }.to_vec()
+    // SAFETY: Caller upholds the `# Safety` contract for `data_ptr`/`data_len`.
+    let bytes = match unsafe { read_bytes(data_ptr, data_len) } {
+        Ok(b) => b,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
@@ -188,19 +247,28 @@ pub extern "C" fn forma_session_insert_asset(
 
 /// Evaluate script in session; sets result buffer to JSON Observation (or error string).
 /// dialect: 0 = pipe, 1 = compact.
+///
+/// # Safety
+///
+/// When `code_len > 0`, `code_ptr` must be valid for reads of `code_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_session_eval(
+pub unsafe extern "C" fn forma_session_eval(
     id: u32,
     code_ptr: *const u8,
     code_len: usize,
     dialect: u32,
     strict: u32,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `code_ptr`/`code_len`.
     let code = match unsafe { read_utf8(code_ptr, code_len) } {
         Ok(s) => s,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
-    let d = if dialect == 1 { Dialect::Compact } else { Dialect::Pipe };
+    let d = if dialect == 1 {
+        Dialect::Compact
+    } else {
+        Dialect::Pipe
+    };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
         let Some(scene) = s.sessions.get_mut(&id) else {
@@ -209,8 +277,9 @@ pub extern "C" fn forma_session_eval(
         scene.strict_manifold = strict != 0;
         match eval_script(scene, d, &code) {
             Ok(obs) => {
-                let payload = serde_json::to_string(&obs)
-                    .unwrap_or_else(|e| json!({ "ok": false, "text": format!("ERR: {e}") }).to_string());
+                let payload = serde_json::to_string(&obs).unwrap_or_else(|e| {
+                    json!({ "ok": false, "text": format!("ERR: {e}") }).to_string()
+                });
                 s.set_ok_str(payload)
             }
             Err(e) => s.set_err(e),
@@ -233,15 +302,25 @@ pub extern "C" fn forma_session_inspect(id: u32) -> u32 {
                 obs.text.push_str(&sync);
             }
         }
-        let payload = serde_json::to_string(&obs)
-            .unwrap_or_else(|e| json!({ "ok": false, "text": format!("ERR: {e}") }).to_string());
+        let payload = serde_json::to_string(&obs).unwrap_or_else(|e| {
+            json!({ "ok": false, "text": format!("ERR: {e}") }).to_string()
+        });
         s.set_ok_str(payload)
     })
 }
 
 /// Inspect a single named part's invariants, tags, and sync status without dumping the full scene.
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_session_inspect_part(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
+pub unsafe extern "C" fn forma_session_inspect_part(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) => s,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
@@ -287,8 +366,10 @@ pub extern "C" fn forma_session_lint(id: u32, include_raw_box: u32) -> u32 {
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let mut opts = forma_core::LintOptions::default();
-        opts.include_raw_box = include_raw_box != 0;
+        let opts = forma_core::LintOptions {
+            include_raw_box: include_raw_box != 0,
+            ..Default::default()
+        };
         let rep = scene.lint(opts);
         let payload = json!({
             "clean": rep.clean,
@@ -303,18 +384,25 @@ pub extern "C" fn forma_session_lint(id: u32, include_raw_box: u32) -> u32 {
 }
 
 /// Transactional control: action = checkpoint|rollback|undo|reset.
+///
+/// # Safety
+///
+/// When non-zero, `action_ptr`/`action_len` and `tag_ptr`/`tag_len` must be valid for reads of
+/// their respective byte lengths.
 #[no_mangle]
-pub extern "C" fn forma_session_tx(
+pub unsafe extern "C" fn forma_session_tx(
     id: u32,
     action_ptr: *const u8,
     action_len: usize,
     tag_ptr: *const u8,
     tag_len: usize,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `action_ptr`/`action_len`.
     let action = match unsafe { read_utf8(action_ptr, action_len) } {
         Ok(s) => s,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    // SAFETY: Caller upholds the `# Safety` contract for `tag_ptr`/`tag_len`.
     let tag = match unsafe { read_utf8(tag_ptr, tag_len) } {
         Ok(s) if !s.is_empty() => s,
         Ok(_) => "default".to_string(),
@@ -328,7 +416,10 @@ pub extern "C" fn forma_session_tx(
         let res: Result<String, String> = match action.as_str() {
             "checkpoint" => {
                 scene.checkpoint(&tag);
-                Ok(format!("OK checkpoint '{tag}' saved (parts={})", scene.part_names().len()))
+                Ok(format!(
+                    "OK checkpoint '{tag}' saved (parts={})",
+                    scene.part_names().len()
+                ))
             }
             "rollback" => scene
                 .rollback(&tag)
@@ -356,8 +447,13 @@ pub extern "C" fn forma_session_tx(
 
 /// Export mesh bytes for format (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `svg`, `png`).
 /// `part_len == 0` exports the default merged/latest part.
+///
+/// # Safety
+///
+/// When non-zero, `ext_ptr`/`ext_len` and `part_ptr`/`part_len` must be valid for reads of
+/// their respective byte lengths.
 #[no_mangle]
-pub extern "C" fn forma_session_export(
+pub unsafe extern "C" fn forma_session_export(
     id: u32,
     ext_ptr: *const u8,
     ext_len: usize,
@@ -365,10 +461,12 @@ pub extern "C" fn forma_session_export(
     part_len: usize,
     size: u32,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `ext_ptr`/`ext_len`.
     let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
         Ok(s) => s.trim_start_matches('.').to_lowercase(),
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
         Ok(_) => None,
@@ -429,12 +527,17 @@ pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
 }
 
 /// Export all named scene parts in the requested format (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
+///
+/// # Safety
+///
+/// When `ext_len > 0`, `ext_ptr` must be valid for reads of `ext_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_session_export_scene_format(
+pub unsafe extern "C" fn forma_session_export_scene_format(
     id: u32,
     ext_ptr: *const u8,
     ext_len: usize,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `ext_ptr`/`ext_len`.
     let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
         Ok(s) => s.trim().trim_start_matches('.').to_lowercase(),
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
@@ -460,8 +563,13 @@ pub extern "C" fn forma_session_export_scene_format(
 }
 
 /// Render a named view (`quad|front|back|right|left|top|iso`) of a part directly to PNG bytes.
+///
+/// # Safety
+///
+/// When non-zero, `part_ptr`/`part_len` and `view_ptr`/`view_len` must be valid for reads of
+/// their respective byte lengths.
 #[no_mangle]
-pub extern "C" fn forma_session_export_png_view(
+pub unsafe extern "C" fn forma_session_export_png_view(
     id: u32,
     part_ptr: *const u8,
     part_len: usize,
@@ -469,11 +577,13 @@ pub extern "C" fn forma_session_export_png_view(
     view_len: usize,
     size: u32,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
         Ok(_) => None,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
         Ok(s) if !s.is_empty() => s,
         Ok(_) => "quad".to_string(),
@@ -516,8 +626,13 @@ pub extern "C" fn forma_session_export_scene_png(id: u32, size: u32) -> u32 {
 }
 
 /// Render a named view (`quad|front|back|right|left|top|iso`) PNG for either a single part or the full scene.
+///
+/// # Safety
+///
+/// When non-zero, `part_ptr`/`part_len` and `view_ptr`/`view_len` must be valid for reads of
+/// their respective byte lengths.
 #[no_mangle]
-pub extern "C" fn forma_session_export_view_png(
+pub unsafe extern "C" fn forma_session_export_view_png(
     id: u32,
     part_ptr: *const u8,
     part_len: usize,
@@ -526,11 +641,13 @@ pub extern "C" fn forma_session_export_view_png(
     view_len: usize,
     is_scene: u32,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
         Ok(_) => None,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
         Ok(_) => "quad".to_string(),
@@ -558,13 +675,18 @@ pub extern "C" fn forma_session_export_view_png(
 }
 
 /// Render a named view (`quad|front|back|right|left|top|iso`) of all named scene parts combined.
+///
+/// # Safety
+///
+/// When `view_len > 0`, `view_ptr` must be valid for reads of `view_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_session_export_scene_png_view(
+pub unsafe extern "C" fn forma_session_export_scene_png_view(
     id: u32,
     view_ptr: *const u8,
     view_len: usize,
     size: u32,
 ) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
         Ok(s) if !s.is_empty() => s,
         Ok(_) => "quad".to_string(),
@@ -602,8 +724,17 @@ pub extern "C" fn forma_session_export_scene_svg(id: u32) -> u32 {
 }
 
 /// Return JSON invariants for the current (or named) part — useful for MCP `export` summaries.
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_session_invariants(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
+pub unsafe extern "C" fn forma_session_invariants(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
         Ok(_) => None,
@@ -626,8 +757,17 @@ pub extern "C" fn forma_session_invariants(id: u32, part_ptr: *const u8, part_le
 }
 
 /// Compile (lazily cached) geometric features for the current or named part.
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes.
 #[no_mangle]
-pub extern "C" fn forma_session_features(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
+pub unsafe extern "C" fn forma_session_features(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
         Ok(_) => None,
@@ -653,4 +793,24 @@ pub extern "C" fn forma_session_features(id: u32, part_ptr: *const u8, part_len:
             Err(e) => s.set_err(e.to_string()),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_utf8_rejects_null_pointer_with_nonzero_len() {
+        // SAFETY: Passing a null pointer is explicitly handled by `read_utf8`'s null check.
+        let err = unsafe { read_utf8(std::ptr::null(), 4) }.unwrap_err();
+        assert!(err.contains("null pointer"), "{err}");
+    }
+
+    #[test]
+    fn read_utf8_and_bytes_accept_zero_len() {
+        // SAFETY: Zero length never dereferences the pointer.
+        assert_eq!(unsafe { read_utf8(std::ptr::null(), 0) }.unwrap(), "");
+        // SAFETY: Zero length never dereferences the pointer.
+        assert!(unsafe { read_bytes(std::ptr::null(), 0) }.unwrap().is_empty());
+    }
 }

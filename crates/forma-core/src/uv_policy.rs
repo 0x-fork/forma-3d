@@ -451,6 +451,10 @@ const FEAT_MEAN: [f32; UV_FEATURE_DIM] = [
     0.582596, 0.550475, 0.126408, 0.753604, 0.423226, 0.394132, 0.308098, 0.264744,
     0.427159, 0.124445, 0.215833, 0.098228, 0.086975, 0.208415, 0.071813, 0.681530,
 ];
+#[expect(
+    clippy::excessive_precision,
+    reason = "exported 6-decimal normalization constants kept verbatim from trained policy"
+)]
 const FEAT_INV_STD: [f32; UV_FEATURE_DIM] = [
     5.926237, 7.231557, 6.921344, 4.784729, 4.232138, 5.401090, 4.454523, 3.796320,
     3.828142, 9.541981, 7.892409, 8.910910, 10.929259, 5.039339, 8.227720, 2.640654,

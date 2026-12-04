@@ -111,7 +111,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             for i in 0..n_tris {
                 let base = 84 + i * 50 + 12; // skip normal (12 bytes)
                 let mut tri = [0usize; 3];
-                for k in 0..3 {
+                for (k, slot) in tri.iter_mut().enumerate() {
                     let off = base + k * 12;
                     let x = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as f64;
                     let y = f32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as f64;
@@ -120,7 +120,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                         return Err("STL contains non-finite vertex".into());
                     }
                     let p = Vec3::new(x, y, z);
-                    tri[k] = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+                    *slot = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
                 }
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
                     mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
@@ -442,7 +442,7 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                 .and_then(|last| last.checked_mul(pos_stride))
                 .and_then(|span| pos_off.checked_add(span))
                 .and_then(|end| end.checked_add(12));
-            if pos_stride < 12 || pos_count == 0 || pos_end.map_or(true, |end| end > bin.len()) {
+            if pos_stride < 12 || pos_count == 0 || pos_end.is_none_or(|end| end > bin.len()) {
                 return Err("GLB POSITION buffer slice out of bounds".into());
             }
             if pos_count > MAX_IMPORT_FACES * 3 {
@@ -561,7 +561,7 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     other => return Err(format!("GLB unsupported index componentType {other}")),
                 };
                 let iend = count.checked_mul(elem_sz).and_then(|n| ioff.checked_add(n));
-                if iend.map_or(true, |end| end > bin.len()) {
+                if iend.is_none_or(|end| end > bin.len()) {
                     return Err("GLB indices buffer out of bounds".into());
                 }
                 if count > MAX_IMPORT_FACES * 3 + 3 {

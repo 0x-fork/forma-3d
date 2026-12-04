@@ -110,7 +110,7 @@ impl MeshInvariants {
                     for k in 1..(n - 1) {
                         let e1 = mesh.verts[fv[k]] - v0;
                         let e2 = mesh.verts[fv[k + 1]] - v0;
-                        area_vec = area_vec + e1.cross(e2);
+                        area_vec += e1.cross(e2);
                     }
                     for [ia, ib, ic] in mesh.triangulate_face(fi) {
                         let a = mesh.verts[ia] - vol_origin;

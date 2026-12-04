@@ -84,7 +84,7 @@ fn zip_entry_names(zip_bytes: &[u8]) -> Vec<String> {
         let extra_len = u16::from_le_bytes([zip_bytes[pos + 30], zip_bytes[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([zip_bytes[pos + 32], zip_bytes[pos + 33]]) as usize;
         let name = std::str::from_utf8(&zip_bytes[pos + 46..pos + 46 + fname_len])
-            .unwrap()
+            .expect("valid UTF-8 ZIP entry name")
             .to_string();
         out.push(name);
         pos += 46 + fname_len + extra_len + comment_len;

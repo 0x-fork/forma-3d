@@ -10,10 +10,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 fn parse_glb(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
-    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    let json: serde_json::Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().expect("4-byte json len")) as usize;
+    let json: serde_json::Value =
+        serde_json::from_slice(&bytes[20..20 + json_len]).expect("valid glb json");
     let bin_hdr = 20 + json_len;
-    let bin_len = u32::from_le_bytes(bytes[bin_hdr..bin_hdr + 4].try_into().unwrap()) as usize;
+    let bin_len =
+        u32::from_le_bytes(bytes[bin_hdr..bin_hdr + 4].try_into().expect("4-byte bin len"))
+            as usize;
     let bin = &bytes[bin_hdr + 8..bin_hdr + 8 + bin_len];
     (json, bin)
 }
@@ -164,7 +167,7 @@ fn test_uv_unwrap_deterministic_zero_inversions_and_elongated_packing() {
 
     let mut run1 = base.clone();
     let stats1 = unwrap_lscm(&mut run1, 45.0, 0.01).expect("unwrap run1");
-    let mut run2 = base.clone();
+    let mut run2 = base;
     let stats2 = unwrap_lscm(&mut run2, 45.0, 0.01).expect("unwrap run2");
 
     assert_eq!(stats1.charts, stats2.charts, "chart count must be deterministic");
@@ -352,7 +355,7 @@ fn test_glb_omits_unused_texcoord0_and_welds_smooth_vertices_without_45deg_split
     }
 
     // 2. Scene GLB export also omits TEXCOORD_0 when untextured and preserves it when unwrapped
-    let arc_sphere = Arc::new(sphere.clone());
+    let arc_sphere = Arc::new(sphere);
     let mut unwrapped_box = make_box(1.0, 1.0, 1.0, 3);
     unwrap_lscm(&mut unwrapped_box, 45.0, 0.01).expect("unwrap box");
     let arc_box = Arc::new(unwrapped_box);

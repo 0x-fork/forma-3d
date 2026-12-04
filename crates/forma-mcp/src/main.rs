@@ -602,14 +602,11 @@ fn main() {
             }
         };
 
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-
         // Notifications have no id -> no response
-        if id.is_none() {
+        let Some(id) = req.get("id").cloned() else {
             continue;
-        }
-        let id = id.unwrap();
+        };
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
         let resp = match method {
             "initialize" => json!({
@@ -885,7 +882,7 @@ mod tests {
             &json!({ "code": "base = box(2,2,1)" }),
             &scene,
             &r2,
-            3.1415,
+            3.25,
         );
         let logged: Value =
             serde_json::from_str(std::fs::read_to_string(&log_file).unwrap().trim()).unwrap();

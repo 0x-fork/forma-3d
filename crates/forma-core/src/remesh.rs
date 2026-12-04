@@ -53,7 +53,10 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     let eps_y = 1.137e-7 * h;
     let eps_z = 2.713e-7 * h;
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal voxel-grid scanline rasterizer taking scalar triangle coordinates"
+    )]
     fn project_tri_scanlines<F: FnMut(usize, usize, f64, i32)>(
         r0: f64, p0: f64, q0: f64,
         r1: f64, p1: f64, q1: f64,
@@ -404,7 +407,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
             if cur_vol < 1e-6 || (target_vol - cur_vol).abs() / target_vol < 1e-4 {
                 break;
             }
-            for n in &mut v_norm { *n = Vec3::ZERO; }
+            v_norm.fill(Vec3::ZERO);
             let mut area_sum = 0.0f64;
             for fi in 0..out.faces.len() {
                 let fa = out.face_area(fi);
@@ -627,9 +630,7 @@ fn bisect_plane_direct(
         while cur != start && guard > 0 {
             guard -= 1;
             loop_v.push(cur);
-            let Some(cands) = next_map.get_mut(&cur) else {
-                return None;
-            };
+            let cands = next_map.get_mut(&cur)?;
             if cands.is_empty() {
                 return None;
             }
@@ -669,8 +670,9 @@ fn bisect_plane_direct(
     }
 
     // Partition loops by signed 2D area: positive => CCW outer loop, negative => CW inner hole.
-    let mut outers: Vec<(Vec<(f64, f64)>, Vec<usize>, f64)> = Vec::new();
-    let mut holes: Vec<(Vec<(f64, f64)>, Vec<usize>)> = Vec::new();
+    type OuterLoop2d = (Vec<(f64, f64)>, Vec<usize>, f64);
+    let mut outers: Vec<OuterLoop2d> = Vec::new();
+    let mut holes: Vec<crate::curves::HoleLoop2d> = Vec::new();
     for lv in loops {
         let pts: Vec<(f64, f64)> = lv.iter().map(|&vi| proj2d(vi)).collect();
         let area = crate::curves::poly_area_2d(&pts);
@@ -685,22 +687,22 @@ fn bisect_plane_direct(
     }
 
     // Assign each hole to its smallest enclosing outer loop.
-    let mut assigned_holes: Vec<Vec<(Vec<(f64, f64)>, Vec<usize>)>> = vec![Vec::new(); outers.len()];
+    let mut assigned_holes: Vec<Vec<crate::curves::HoleLoop2d>> = vec![Vec::new(); outers.len()];
     for (h_pts, h_idx) in holes {
         let probe = h_pts[0];
         let mut best_outer: Option<(usize, f64)> = None;
         for (oi, (o_pts, _, o_area)) in outers.iter().enumerate() {
-            if crate::curves::pt_in_poly_2d(probe, o_pts) {
-                if best_outer.is_none_or(|(_, ba)| *o_area < ba) {
-                    best_outer = Some((oi, *o_area));
-                }
+            if crate::curves::pt_in_poly_2d(probe, o_pts)
+                && best_outer.is_none_or(|(_, ba)| *o_area < ba)
+            {
+                best_outer = Some((oi, *o_area));
             }
         }
         let oi = best_outer?.0;
         assigned_holes[oi].push((h_pts, h_idx));
     }
 
-    for ((o_pts, o_idx, _), o_holes) in outers.into_iter().zip(assigned_holes.into_iter()) {
+    for ((o_pts, o_idx, _), o_holes) in outers.into_iter().zip(assigned_holes) {
         let cap_tris = crate::curves::triangulate_polygon_with_holes_2d(&o_pts, &o_idx, &o_holes);
         if cap_tris.is_empty() {
             return None;

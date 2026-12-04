@@ -727,7 +727,7 @@ fn test_rim_breaking_scallop_cuts() {
     assert!(binv.is_valid_solid() && binv.genus == 1, "batched 6 scallop cuts failed: {binv:?}");
 
     // 3. All 6 sequential cuts
-    let mut seq = base.clone();
+    let mut seq = base;
     for (i, t) in tools.iter().enumerate() {
         seq = forma_core::boolean::boolean_op(&seq, t, BoolOp::Difference, None, 20 + i as u32).unwrap();
     }
@@ -1220,12 +1220,11 @@ fn test_issue_82_glb_base_color_srgb_to_linear_roundtrip() {
     // Importing the GLB back converts linear -> sRGB losslessly
     let reimported = forma_core::import::read_glb_bytes_with_opts(&single_glb, None).unwrap();
     assert_eq!(reimported.materials.len(), 1);
-    for i in 0..4 {
+    for (i, &expected) in srgb.iter().enumerate() {
         assert!(
-            (reimported.materials[0].color[i] - srgb[i]).abs() < 1e-4,
-            "round-trip sRGB color[{i}]={} != {}",
+            (reimported.materials[0].color[i] - expected).abs() < 1e-4,
+            "round-trip sRGB color[{i}]={} != {expected}",
             reimported.materials[0].color[i],
-            srgb[i]
         );
     }
 }

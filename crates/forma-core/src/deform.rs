@@ -194,8 +194,8 @@ pub fn solidify_mesh(
         let mut ov: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
         let mut iv: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
         for &vi in &f.verts {
-            ov.push(outer_map[vi].unwrap());
-            iv.push(inner_map[vi].unwrap());
+            ov.push(outer_map[vi].expect("kept-face vertex mapped to outer shell"));
+            iv.push(inner_map[vi].expect("kept-face vertex mapped to inner shell"));
         }
         let ofi = out.add_face(ov, op_id, Some("outer"));
         out.faces[ofi].mat_id = f.mat_id;
@@ -254,10 +254,10 @@ pub fn solidify_mesh(
     // Bridge every naked boundary half-edge (a -> b where (b -> a) is absent) with a rim quad
     for (&(a, b), &cnt) in &dir_count {
         if cnt == 1 && !dir_count.contains_key(&(b, a)) {
-            let oa = outer_map[a].unwrap();
-            let ob = outer_map[b].unwrap();
-            let ib = inner_map[b].unwrap();
-            let ia = inner_map[a].unwrap();
+            let oa = outer_map[a].expect("boundary vertex mapped to outer shell");
+            let ob = outer_map[b].expect("boundary vertex mapped to outer shell");
+            let ib = inner_map[b].expect("boundary vertex mapped to inner shell");
+            let ia = inner_map[a].expect("boundary vertex mapped to inner shell");
             // Outer face uses (oa -> ob), inner reversed face uses (ib -> ia), so rim uses (ob -> oa -> ia -> ib)
             out.add_face(smallvec![ob, oa, ia, ib], op_id, Some("rim"));
         }
@@ -542,8 +542,9 @@ fn clip_and_cap_wall_z(
         loops.push(loop_v);
     }
 
-    let mut outers: Vec<(Vec<(f64, f64)>, Vec<usize>, f64)> = Vec::new();
-    let mut holes: Vec<(Vec<(f64, f64)>, Vec<usize>)> = Vec::new();
+    type OuterLoop2d = (Vec<(f64, f64)>, Vec<usize>, f64);
+    let mut outers: Vec<OuterLoop2d> = Vec::new();
+    let mut holes: Vec<crate::curves::HoleLoop2d> = Vec::new();
     for lv in loops {
         let pts: Vec<(f64, f64)> = lv.iter().map(|&vi| proj2d(vi)).collect();
         if loop_self_intersects_2d(&pts) {
@@ -560,22 +561,22 @@ fn clip_and_cap_wall_z(
         return None;
     }
 
-    let mut assigned_holes: Vec<Vec<(Vec<(f64, f64)>, Vec<usize>)>> = vec![Vec::new(); outers.len()];
+    let mut assigned_holes: Vec<Vec<crate::curves::HoleLoop2d>> = vec![Vec::new(); outers.len()];
     for (h_pts, h_idx) in holes {
         let probe = h_pts[0];
         let mut best_outer: Option<(usize, f64)> = None;
         for (oi, (o_pts, _, o_area)) in outers.iter().enumerate() {
-            if crate::curves::pt_in_poly_2d(probe, o_pts) {
-                if best_outer.is_none_or(|(_, ba)| *o_area < ba) {
-                    best_outer = Some((oi, *o_area));
-                }
+            if crate::curves::pt_in_poly_2d(probe, o_pts)
+                && best_outer.is_none_or(|(_, ba)| *o_area < ba)
+            {
+                best_outer = Some((oi, *o_area));
             }
         }
         let oi = best_outer?.0;
         assigned_holes[oi].push((h_pts, h_idx));
     }
 
-    for ((o_pts, o_idx, _), o_holes) in outers.into_iter().zip(assigned_holes.into_iter()) {
+    for ((o_pts, o_idx, _), o_holes) in outers.into_iter().zip(assigned_holes) {
         let cap_tris = crate::curves::triangulate_polygon_with_holes_2d(&o_pts, &o_idx, &o_holes);
         if cap_tris.is_empty() {
             return None;
@@ -594,7 +595,10 @@ fn clip_and_cap_wall_z(
 /// meeting densely spaced side rings (where 1-to-1 vertex-miter offset folds the cap rim past
 /// the adjacent side ring). Offsets side faces along side-only pseudonormals and trims/caps the
 /// inner cavity at exact offset Z planes (`z_min + inward` / `z_max - inward`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal solidify cap-trimming helper taking precomputed shell offsets"
+)]
 fn solidify_trimmed_z_caps(
     mesh: &PolyMesh,
     keep_faces: &[usize],

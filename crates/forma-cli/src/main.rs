@@ -458,28 +458,43 @@ fn main() {
                 }
             }
             let lint_report = if critique {
-                let mut opts = LintOptions::default();
-                opts.include_raw_box = include_raw_box;
+                let opts = LintOptions {
+                    include_raw_box,
+                    ..Default::default()
+                };
                 Some(scene.lint(opts))
             } else {
                 None
             };
             if is_lint_cmd {
-                let rep = lint_report.unwrap();
+                let rep = lint_report.expect("is_lint_cmd forces critique = true");
                 if as_json {
-                    println!("{}", serde_json::to_string(&rep).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string(&rep)
+                            .expect("LintReport serialization is infallible")
+                    );
                 } else {
                     println!("{}", rep.full_text());
                 }
             } else if as_json {
                 if let Some(rep) = lint_report {
-                    let mut val = serde_json::to_value(&obs).unwrap();
+                    let mut val = serde_json::to_value(&obs)
+                        .expect("Observation serialization is infallible");
                     if let Some(obj) = val.as_object_mut() {
-                        obj.insert("lint".into(), serde_json::to_value(&rep).unwrap());
+                        obj.insert(
+                            "lint".into(),
+                            serde_json::to_value(&rep)
+                                .expect("LintReport serialization is infallible"),
+                        );
                     }
                     println!("{}", val);
                 } else {
-                    println!("{}", serde_json::to_string(&obs).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string(&obs)
+                            .expect("Observation serialization is infallible")
+                    );
                 }
             } else {
                 println!("{}", obs.text);

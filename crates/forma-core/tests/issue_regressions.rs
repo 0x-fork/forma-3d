@@ -316,8 +316,10 @@ fn has_vertex(m: &PolyMesh, p: Vec3) -> bool {
 
 /// `make_sweep` and `make_sweep_advanced` without taper or twist, which must build the same rings.
 fn both_sweeps(profile: &[(f64, f64)], path: &[Vec3], closed: bool) -> [PolyMesh; 2] {
-    let plain = forma_core::primitives::make_sweep(profile, path, closed, 1).unwrap();
-    let adv = forma_core::curves::make_sweep_advanced(profile, path, 1.0, 0.0, closed, 1).unwrap();
+    let plain = forma_core::primitives::make_sweep(profile, path, closed, 1)
+        .expect("make_sweep succeeds");
+    let adv = forma_core::curves::make_sweep_advanced(profile, path, 1.0, 0.0, closed, 1)
+        .expect("make_sweep_advanced succeeds");
     assert_eq!(plain.verts.len(), adv.verts.len());
     for (i, (a, b)) in plain.verts.iter().zip(&adv.verts).enumerate() {
         assert!((*a - *b).len() < 1e-12, "sweep and sweep_advanced differ at vertex {i}: {a:?} vs {b:?}");

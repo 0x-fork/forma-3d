@@ -352,7 +352,7 @@ mod tests {
             Err(PrintError::InvalidMesh(_))
         ));
 
-        let mut oob_mesh = box_mesh.clone();
+        let mut oob_mesh = box_mesh;
         oob_mesh.add_face(vec![0, 1, 999], 2, None);
         let sevs_oob = vec![FaceSeverity::Ok; oob_mesh.faces.len()];
         assert!(matches!(
