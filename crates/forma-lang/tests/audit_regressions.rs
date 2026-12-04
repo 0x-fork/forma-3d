@@ -386,3 +386,122 @@ right = _s | add(cone(0.045, 0.085, 0.40, segs=12, z0=0.08, at=(0.27, 0.13, 0)))
         );
     }
 }
+
+#[test]
+fn issue_116_lattice_mast_crossing_box_and_tube_beams() {
+    use forma_core::boolean::has_self_intersections;
+
+    fn gen_mast(tiers: usize, use_tube: bool) -> String {
+        let t = 0.6_f64;
+        let a = 5.0_f64;
+        let h = 8.0_f64;
+        let fmt = |v: f64| {
+            let s = format!("{v:.4}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        let mut parts: Vec<String> = Vec::with_capacity(4 + 12 * tiers);
+        for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)] {
+            parts.push(format!(
+                "box({}, {}, {}, at=({}, {}, 0), z0=0)",
+                fmt(t),
+                fmt(t),
+                fmt(tiers as f64 * h),
+                fmt(sx * a),
+                fmt(sy * a)
+            ));
+        }
+        let diag_len = (2.0 * a).hypot(h);
+        let ang = h.atan2(2.0 * a).to_degrees();
+        for k in 0..tiers {
+            let zc = (k as f64) * h + h / 2.0;
+            for face in 0..4 {
+                let turn = 90 * face;
+                for s in [1.0, -1.0] {
+                    if use_tube {
+                        parts.push(format!(
+                            "tube([({}, {}, {}), ({}, {}, {})], r={}) | rot(0, 0, {})",
+                            fmt(-a),
+                            fmt(a),
+                            fmt(zc - s * h / 2.0),
+                            fmt(a),
+                            fmt(a),
+                            fmt(zc + s * h / 2.0),
+                            fmt(t / 2.0),
+                            turn
+                        ));
+                    } else {
+                        parts.push(format!(
+                            "box({}, {}, {}, at=(0, 0, 0), rot=(0, {}, 0)) | move(0, {}, {}) | rot(0, 0, {})",
+                            fmt(diag_len),
+                            fmt(t),
+                            fmt(t),
+                            fmt(s * ang),
+                            fmt(a),
+                            fmt(zc),
+                            turn
+                        ));
+                    }
+                }
+                parts.push(format!(
+                    "box({}, {}, {}, at=(0, {}, {})) | rot(0, 0, {})",
+                    fmt(2.0 * a),
+                    fmt(t),
+                    fmt(t),
+                    fmt(a),
+                    fmt((k + 1) as f64 * h),
+                    turn
+                ));
+            }
+        }
+        let mut out: Vec<String> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("_b{i} = {p}"))
+            .collect();
+        let mut chain = String::from("mast = _b0");
+        for i in 1..parts.len() {
+            chain.push_str(&format!(" | add(_b{i})"));
+        }
+        out.push(chain);
+        out.join("\n")
+    }
+
+    // Box-brace lattice masts: 3 tiers (40 beams), 6 tiers (76 beams), 12 tiers (148 beams)
+    let mut prev_vol: Option<(usize, f64)> = None;
+    for (tiers, expected_genus) in [(3usize, 45i64), (6, 93), (12, 189)] {
+        let script = gen_mast(tiers, false);
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, &script)
+            .unwrap_or_else(|e| panic!("box mast tiers={tiers} failed under strict: {e}"));
+        let mast = s.get_part("mast").expect("mast part");
+        let inv = MeshInvariants::compute(mast);
+        assert!(
+            inv.is_valid_solid() && inv.genus == expected_genus && !has_self_intersections(mast),
+            "box mast tiers={tiers} invalid: {inv:?}"
+        );
+        if let Some((prev_t, pv)) = prev_vol {
+            let per_tier = (inv.volume - pv) / ((tiers - prev_t) as f64);
+            assert!(
+                (per_tier - 57.6556).abs() < 0.05,
+                "box mast volume per tier drifted: {per_tier:.4} (tiers {prev_t}->{tiers})"
+            );
+        }
+        prev_vol = Some((tiers, inv.volume));
+    }
+
+    // Tube-brace lattice masts: 3 tiers (40 beams) and 12 tiers (148 beams)
+    for (tiers, expected_genus) in [(3usize, 45i64), (12, 189)] {
+        let script = gen_mast(tiers, true);
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, &script)
+            .unwrap_or_else(|e| panic!("tube mast tiers={tiers} failed under strict: {e}"));
+        let mast = s.get_part("mast").expect("mast part");
+        let inv = MeshInvariants::compute(mast);
+        assert!(
+            inv.is_valid_solid() && inv.genus == expected_genus && !has_self_intersections(mast),
+            "tube mast tiers={tiers} invalid: {inv:?}"
+        );
+    }
+}
