@@ -1158,6 +1158,60 @@ fn test_deform_curve_on_3d_bezier_has_no_false_self_intersection() {
 }
 
 #[test]
+fn test_issue_93_open_top_requires_flat_top_face() {
+    let sph = forma_core::primitives::make_sphere(1.0, 24, 16, 1);
+    let err = forma_core::ops::shell_solid(&sph, 0.1, true, 2).unwrap_err();
+    assert!(err.contains("open_top=true"), "expected open_top error on sphere, got {err}");
+    let err2 = forma_core::deform::solidify_mesh(&sph, 0.1, -1.0, true, 3).unwrap_err();
+    assert!(err2.contains("open_top=true"), "expected open_top error on solidify sphere, got {err2}");
+
+    let mut hcyl = forma_core::primitives::make_cylinder(1.0, 3.0, 24, 4);
+    hcyl.rotate_deg(0.0, 90.0, 0.0);
+    assert!(forma_core::ops::shell_solid(&hcyl, 0.1, true, 5).is_err());
+
+    // Closed shell (open_top=false) on sphere still works cleanly
+    let closed = forma_core::ops::shell_solid(&sph, 0.1, false, 6).unwrap();
+    let cinv = MeshInvariants::compute(&closed);
+    assert!(cinv.is_valid_solid() && cinv.components == 2);
+}
+
+#[test]
+fn test_issue_94_bevel_general_polyhedron_is_deterministic() {
+    let build = || -> Vec<u8> {
+        let mut m = forma_core::primitives::make_box(2.0, 1.0, 1.0, 1);
+        m = forma_core::ops::bevel_edges(&m, &EdgeSelector::All, 0.1, 1, 2).unwrap();
+        let stats = forma_core::uv::unwrap_lscm(&mut m, 45.0, 0.01).unwrap();
+        assert_eq!(stats.inverted_tris, 0);
+        forma_core::export::write_glb_bytes(&m, true).unwrap()
+    };
+    let first = build();
+    for _ in 0..8 {
+        assert_eq!(build(), first, "bevel(all) + unwrap() must produce byte-identical GLB");
+    }
+}
+
+#[test]
+fn test_issue_81_remesh_voxel_preserves_center_all_axes() {
+    for &vs in &[0.03, 0.05, 0.1] {
+        let b = forma_core::primitives::make_box(1.0, 1.0, 1.0, 1);
+        let r = forma_core::remesh::remesh_voxel(&b, vs, 2).unwrap();
+        let c = r.aabb().center();
+        assert!(
+            c.len() < 1e-3,
+            "voxel_size={vs}: expected center near (0,0,0), got {c:?}"
+        );
+    }
+    let mut b_off = forma_core::primitives::make_box(1.0, 1.0, 1.0, 3);
+    b_off.translate(Vec3::new(10.0, 10.0, 10.0));
+    let r_off = forma_core::remesh::remesh_voxel(&b_off, 0.1, 4).unwrap();
+    let c_off = r_off.aabb().center();
+    assert!(
+        (c_off - Vec3::new(10.0, 10.0, 10.0)).len() < 1e-3,
+        "translated box center shifted to {c_off:?}"
+    );
+}
+
+#[test]
 fn test_issue_78_high_res_twisted_loft_shell_and_cut() {
     use forma_core::boolean::has_self_intersections;
     use std::f64::consts::PI;
