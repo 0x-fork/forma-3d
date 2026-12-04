@@ -144,6 +144,12 @@ section(flange, 0.0)
   const ver = execFileSync(process.execPath, [cli, "--version"], { encoding: "utf-8" }).trim();
   assert.equal(ver, `forma ${pkgVersion}`, ver);
 
+  const boxInput = { input: "p = box(1,1,1)\n", encoding: "utf-8" };
+  const critique = execFileSync(process.execPath, [cli, "eval", "--critique", "--raw-box"], boxInput);
+  assert.match(critique, /^lint\[INFO\|RAW_BOX\]: p: .+/m);
+  const cleanCritique = execFileSync(process.execPath, [cli, "eval", "--critique"], boxInput);
+  assert.doesNotMatch(cleanCritique, /lint/i);
+
   const cliGlb = join(tmp, "cli.glb");
   const cliPng = join(tmp, "cli.png");
   const cliSvg = join(tmp, "cli.svg");
