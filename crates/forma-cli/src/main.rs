@@ -23,22 +23,36 @@ fn print_help() {
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
-           forma lint [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [file|-]\n\
+           forma eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           forma lint [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
            forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
-           forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
+           forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            forma version | --version | -V\n\
            forma --help\n\
+         \n\
+         KEY OPTIONS:\n\
+           --scene               Export/render/draw ALL named parts together\n\
+                                 (default without --scene exports ONLY the last-modified part)\n\
+           --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n\
+           --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
+           --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
+           --size PX             Preview PNG size in pixels (default: 512)\n\
+           --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
+           --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
+           --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
+           --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
+           --json                Emit machine-readable JSON observation to stdout\n\
+         \n\
+         EXAMPLES:\n\
+           forma eval --scene --out scene.glb --render preview.png scene.forma\n\
+           forma spec --topic deform     # also: curves, uv, remesh, scene\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
            1  Script, I/O, or export error\n\
            2  Invalid CLI usage or flag\n\
-           3  Strict manifold/invariant check failed\n\
-         \n\
-         Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
-         emits compact spatial/topological diagnostics to stdout, and exports deterministically."
+           3  Strict manifold/invariant check failed"
     );
 }
 
@@ -307,6 +321,14 @@ fn main() {
 
     match eval_script(&mut scene, dialect, &src) {
         Ok(obs) => {
+            let total_parts = scene.part_names().len();
+            let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
+            if !export_scene && wrote_any && total_parts > 1 {
+                let last = scene.last_part_name().unwrap_or("last");
+                eprintln!(
+                    "NOTE: scene has {total_parts} parts, but exported/rendered only the last part ('{last}') because --scene was not set. Pass --scene to export/render all {total_parts} parts together."
+                );
+            }
             if let Some(ref out) = out_path {
                 if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {

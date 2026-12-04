@@ -1125,12 +1125,14 @@ mod tests {
             color: [0.9, 0.2, 0.2, 1.0],
             metallic: 0.0,
             roughness: 0.5,
+            ..Default::default()
         });
         let mat_b = m.add_material(forma_core::Material {
             name: "right_blue".into(),
             color: [0.2, 0.4, 0.9, 1.0],
             metallic: 0.0,
             roughness: 0.5,
+            ..Default::default()
         });
 
         // Rings at x = -20 (0..4), x = 0 (4..8), x = +20 (8..12)

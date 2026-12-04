@@ -212,6 +212,23 @@ impl Val {
             _ => Err(format!("{ctx}: expected 3-tuple (x, y, z)")),
         }
     }
+    fn as_rgba(&self, ctx: &str) -> Result<[f32; 4], String> {
+        match self {
+            Val::List(v) if v.len() == 3 => Ok([
+                v[0].as_num(ctx)? as f32,
+                v[1].as_num(ctx)? as f32,
+                v[2].as_num(ctx)? as f32,
+                1.0,
+            ]),
+            Val::List(v) if v.len() == 4 => Ok([
+                v[0].as_num(ctx)? as f32,
+                v[1].as_num(ctx)? as f32,
+                v[2].as_num(ctx)? as f32,
+                v[3].as_num(ctx)? as f32,
+            ]),
+            _ => Err(format!("{ctx}: expected RGB (r, g, b) or RGBA (r, g, b, a) tuple")),
+        }
+    }
     fn as_vec3_list(&self, ctx: &str) -> Result<Vec<Vec3>, String> {
         match self {
             Val::List(v) if v.len() == 3 && matches!(v[0], Val::Num(_)) => {
@@ -378,11 +395,12 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "bevel" => 3,
         "shell" | "extrude" | "subsurf" | "subdiv" => 2,
         "inset" => 3,
-        "move" | "translate" | "rot" | "rotate" | "scale" | "color" => 3,
+        "move" | "translate" | "rot" | "rotate" | "scale" => 3,
+        "color" => 4,
         "align_z0" => 1,
         "align" => 3,
         "on" | "place_on" => 2,
-        "mat" | "material" => 4,
+        "mat" | "material" => 5,
         "mirror" => 2,
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
         "decimate" | "lod" | "remesh" => 1,
@@ -510,10 +528,28 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "extrude" => &["faces", "dist", "d"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
-        "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "color" | "flat" => &[],
+        "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "flat" => &[],
+        "color" => &["alpha", "opacity", "a", "faces", "tag"],
         "align" => &["axis", "mode", "val", "to"],
         "on" | "place_on" => &["base", "gap"],
-        "mat" | "material" => &["name", "color", "metallic", "m", "roughness", "r", "faces", "tag"],
+        "mat" | "material" => &[
+            "name",
+            "color",
+            "metallic",
+            "m",
+            "roughness",
+            "r",
+            "alpha",
+            "opacity",
+            "a",
+            "emissive",
+            "emissive_strength",
+            "transmission",
+            "ior",
+            "double_sided",
+            "faces",
+            "tag",
+        ],
         "mirror" => &["axis", "union"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
@@ -1931,40 +1967,100 @@ impl<'a> Parser<'a> {
             }
             "mat" | "material" => {
                 let mname = kw.get("name").or_else(|| pos.first()).map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("mat").to_string();
-                let col_v = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
-                    cv.as_vec3(&ctx)?
+                let mut rgba = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
+                    cv.as_rgba(&ctx)?
                 } else {
-                    Vec3::new(0.78, 0.80, 0.84)
+                    [0.78, 0.80, 0.84, 1.0]
                 };
-                let metallic = kw.get("metallic").or_else(|| kw.get("m")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1) as f32;
+                let metallic = kw.get("metallic").or_else(|| kw.get("m")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
                 let roughness = kw.get("roughness").or_else(|| kw.get("r")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5) as f32;
+                if let Some(av) = kw.get("alpha").or_else(|| kw.get("opacity")).or_else(|| kw.get("a")).or_else(|| pos.get(4)) {
+                    rgba[3] = av.as_num(&ctx)? as f32;
+                }
+                rgba = [
+                    rgba[0].clamp(0.0, 1.0),
+                    rgba[1].clamp(0.0, 1.0),
+                    rgba[2].clamp(0.0, 1.0),
+                    rgba[3].clamp(0.0, 1.0),
+                ];
+                let emissive = if let Some(ev) = kw.get("emissive") {
+                    let v = ev.as_vec3(&ctx)?;
+                    [
+                        (v.x as f32).clamp(0.0, 1.0),
+                        (v.y as f32).clamp(0.0, 1.0),
+                        (v.z as f32).clamp(0.0, 1.0),
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let emissive_strength = kw
+                    .get("emissive_strength")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(1.0) as f32;
+                let transmission = kw
+                    .get("transmission")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0) as f32;
+                let ior = kw
+                    .get("ior")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(1.5) as f32;
+                let double_sided = kw
+                    .get("double_sided")
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
                 let mat = forma_core::Material {
                     name: mname,
-                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
+                    color: rgba,
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
+                    emissive,
+                    emissive_strength: emissive_strength.max(0.0),
+                    transmission: transmission.clamp(0.0, 1.0),
+                    ior: ior.clamp(1.0, 3.0),
+                    double_sided,
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
             }
             "color" => {
-                let col_v = if pos.len() == 1 {
-                    pos[0].as_vec3(&ctx)?
+                let mut rgba = if pos.len() == 1 {
+                    pos[0].as_rgba(&ctx)?
                 } else {
-                    Vec3::new(
-                        pos.first().ok_or(format!("{ctx}: missing r"))?.as_num(&ctx)?,
-                        pos.get(1).ok_or(format!("{ctx}: missing g"))?.as_num(&ctx)?,
-                        pos.get(2).ok_or(format!("{ctx}: missing b"))?.as_num(&ctx)?,
-                    )
+                    let r = pos.first().ok_or(format!("{ctx}: missing r"))?.as_num(&ctx)? as f32;
+                    let g = pos.get(1).ok_or(format!("{ctx}: missing g"))?.as_num(&ctx)? as f32;
+                    let b = pos.get(2).ok_or(format!("{ctx}: missing b"))?.as_num(&ctx)? as f32;
+                    let a = pos.get(3).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                    [r, g, b, a]
+                };
+                if let Some(av) = kw.get("alpha").or_else(|| kw.get("opacity")).or_else(|| kw.get("a")) {
+                    rgba[3] = av.as_num(&ctx)? as f32;
+                }
+                rgba = [
+                    rgba[0].clamp(0.0, 1.0),
+                    rgba[1].clamp(0.0, 1.0),
+                    rgba[2].clamp(0.0, 1.0),
+                    rgba[3].clamp(0.0, 1.0),
+                ];
+                let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
+                let name = if rgba[3] < 1.0 - 1e-4 {
+                    format!("rgba_{:.2}_{:.2}_{:.2}_{:.2}", rgba[0], rgba[1], rgba[2], rgba[3])
+                } else {
+                    format!("rgb_{:.2}_{:.2}_{:.2}", rgba[0], rgba[1], rgba[2])
                 };
                 let mat = forma_core::Material {
-                    name: format!("rgb_{:.2}_{:.2}_{:.2}", col_v.x, col_v.y, col_v.z),
-                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
-                    metallic: 0.1,
+                    name,
+                    color: rgba,
+                    metallic: 0.0,
                     roughness: 0.5,
+                    ..Default::default()
                 };
-                mesh.assign_material(mat, None);
+                mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
             }
             "mirror" => {

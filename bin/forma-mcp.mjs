@@ -168,16 +168,11 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
       ];
     }
     if (ext === "blend") {
-      await writeBlendFromGlbBytes(session.exportSceneBytes(), p);
+      await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), p);
       const byteLen = (await stat(p)).size;
       return [`OK exported multi-node scene '${p}' (${byteLen} bytes, parts=${partsCount})`, null];
     }
-    if (ext !== "glb") {
-      throw new Error(
-        `multi-node scene export requires .glb, .blend, .png, or .svg (got '.${ext}')`
-      );
-    }
-    const bytes = session.exportSceneBytes();
+    const bytes = session.exportSceneBytes(ext);
     await writeFile(p, bytes);
     return [`OK exported multi-node scene '${p}' (${bytes.length} bytes, parts=${partsCount})`, null];
   }

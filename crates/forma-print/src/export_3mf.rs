@@ -1889,6 +1889,7 @@ pub(crate) mod tests {
                 color: [0.8, 0.2, 0.2, 1.0],
                 metallic: 0.0,
                 roughness: 0.5,
+                ..Default::default()
             },
             None,
         );
@@ -1898,6 +1899,7 @@ pub(crate) mod tests {
                 color: [0.2, 0.8, 0.3, 1.0],
                 metallic: 0.0,
                 roughness: 0.5,
+                ..Default::default()
             },
             Some("top"),
         );

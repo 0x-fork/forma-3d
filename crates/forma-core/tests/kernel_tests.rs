@@ -293,6 +293,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
             color: [0.72, 0.76, 0.82, 1.0],
             metallic: 0.9,
             roughness: 0.25,
+            ..Default::default()
         },
         None,
     );
@@ -1062,6 +1063,7 @@ fn test_snapshot_restores_last_modified_and_mesh_materials() {
             color: [1.0, 0.0, 0.0, 1.0],
             metallic: 0.0,
             roughness: 0.5,
+            ..Default::default()
         },
         None,
     );
@@ -1167,6 +1169,7 @@ fn test_issue_82_glb_base_color_srgb_to_linear_roundtrip() {
             color: srgb,
             metallic: 0.2,
             roughness: 0.7,
+            ..Default::default()
         },
         None,
     );

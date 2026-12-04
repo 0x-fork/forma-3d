@@ -66,6 +66,7 @@ impl HeatmapPalette {
             color: Self::color_for(sev),
             metallic: 0.05,
             roughness: 0.65,
+            ..Default::default()
         })
         .collect()
     }
@@ -198,6 +199,7 @@ mod tests {
                 color: [0.1, 0.2, 0.3, 1.0],
                 metallic: 0.9,
                 roughness: 0.1,
+                ..Default::default()
             },
             None,
         );
