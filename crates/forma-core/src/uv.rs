@@ -1547,7 +1547,7 @@ fn unwrap_lscm_inner(
             let mut best_children: Option<(f64, Vec<Vec<usize>>)> = None;
             let split_pad_weight: f64 = 0.0050;
             let mut cands = generate_cut_candidates(&ch, &prep.face_a, ch_bb, area3, fill, depth, min_child_faces);
-            cands.sort_by(|a, b| b.score.cmp(&a.score));
+            cands.sort_by_key(|a| std::cmp::Reverse(a.score));
 
             let eval_limit = if oracle_out.is_some() { cands.len() } else { cands.len().min(3) };
             let mut oracle_cands = if oracle_out.is_some() {

@@ -2696,7 +2696,7 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
     if half_edges.is_empty() {
         return None;
     }
-    half_edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    half_edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
 
     let mut sum = Vec3::ZERO;
     let mut bad_bb = Aabb::empty();
