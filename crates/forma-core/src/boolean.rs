@@ -1189,10 +1189,23 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
             prune_folded_flaps(&mut m);
             m.compact_unused_verts();
             bad = count_bad_or_unoriented_edges(&m);
+            if bad > 0 && bad <= 24 {
+                if seal_micro_tri_holes(&mut m) {
+                    bad = count_bad_or_unoriented_edges(&m);
+                }
+            }
+            if bad > 0 && count_bad_edges(&m) == 0 {
+                fix_isolated_flipped_faces(&mut m);
+                bad = count_bad_or_unoriented_edges(&m);
+            }
         }
+    }
+    if bad == 0 && m.faces.len() > 12 {
+        unfold_coplanar_slivers(&mut m);
     }
     if bad == 0 && m.faces.len() > 24 {
         simplify_coplanar_mesh(&mut m);
+        unfold_coplanar_slivers(&mut m);
     }
     for f in &mut m.faces {
         let tid = f.op_id as usize;
@@ -1202,6 +1215,268 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
         }
     }
     (m, bad)
+}
+
+/// Seal isolated 3-edge micro-sliver boundary holes `(a -> b -> c -> a)` left when `emit_poly_tris`
+/// drops a near-collinear seam triangle (height < 1e-4). Adds the matching closing triangle `[a, c, b]`
+/// (inheriting material/tag from the longest adjacent edge), which `unfold_coplanar_slivers` then
+/// immediately edge-flips into two healthy triangles.
+fn seal_micro_tri_holes(mesh: &mut PolyMesh) -> bool {
+    let nf = mesh.faces.len();
+    if nf < 4 {
+        return false;
+    }
+    let mut half_edges: Vec<(u64, usize, usize, u32)> = Vec::with_capacity(nf * 3);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if f.verts.len() != 3 {
+            continue;
+        }
+        for ei in 0..3 {
+            let u = f.verts[ei];
+            let v = f.verts[(ei + 1) % 3];
+            if u == v {
+                continue;
+            }
+            let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+            half_edges.push(((lo << 32) | hi, u, v, fi as u32));
+        }
+    }
+    half_edges.sort_unstable_by_key(|&(ek, _, _, fi)| (ek, fi));
+
+    // Collect strictly naked boundary half-edges `(u -> v)` (undirected count == 1)
+    let mut b_edges: Vec<(usize, usize, u32)> = Vec::new();
+    let mut i = 0;
+    while i < half_edges.len() {
+        let ek = half_edges[i].0;
+        let mut j = i + 1;
+        while j < half_edges.len() && half_edges[j].0 == ek {
+            j += 1;
+        }
+        if j - i == 1 {
+            b_edges.push((half_edges[i].1, half_edges[i].2, half_edges[i].3));
+        }
+        i = j;
+    }
+    if b_edges.len() < 3 || b_edges.len() > 48 {
+        return false;
+    }
+
+    // Match 3-cycles `(a -> b), (b -> c), (c -> a)` where each vertex has unique outgoing edge
+    let mut used = vec![false; b_edges.len()];
+    let mut added = false;
+    for i0 in 0..b_edges.len() {
+        if used[i0] {
+            continue;
+        }
+        let (a, b, f0) = b_edges[i0];
+        let Some(i1) = (0..b_edges.len()).find(|&k| !used[k] && b_edges[k].0 == b) else {
+            continue;
+        };
+        let (_, c, f1) = b_edges[i1];
+        if c == a || c == b {
+            continue;
+        }
+        let Some(i2) = (0..b_edges.len()).find(|&k| !used[k] && b_edges[k].0 == c && b_edges[k].1 == a) else {
+            continue;
+        };
+        let f2 = b_edges[i2].2;
+        let pa = mesh.verts[a];
+        let pb = mesh.verts[b];
+        let pc = mesh.verts[c];
+        let e0 = (pb - pa).len();
+        let e1 = (pc - pb).len();
+        let e2 = (pa - pc).len();
+        let max_e = e0.max(e1).max(e2).max(1e-12);
+        let h = (pb - pa).cross(pc - pa).len() / max_e;
+        // Only seal genuine micro-sliver seam holes (height < 1e-4)
+        if h < 1e-4 {
+            let src_fi = if e0 >= e1 && e0 >= e2 {
+                f0 as usize
+            } else if e1 >= e2 {
+                f1 as usize
+            } else {
+                f2 as usize
+            };
+            let src = &mesh.faces[src_fi];
+            let mut nf_face = Face::new(SmallVec::from_slice(&[a, c, b]), src.lineage, src.op_id);
+            nf_face.mat_id = src.mat_id;
+            mesh.faces.push(nf_face);
+            used[i0] = true;
+            used[i1] = true;
+            used[i2] = true;
+            added = true;
+        }
+    }
+    added
+}
+
+/// On a closed undirected 2-manifold (`NM == 0 && B == 0`), flip any isolated triangle whose 3
+/// edges ALL share the same half-edge direction as their manifold neighbors (e.g., a micro-sliver
+/// whose vertices were snapped past collinearity). Subsequent `unfold_coplanar_slivers` then
+/// replaces any resulting 180°-folded coplanar pair with two properly oriented triangles.
+fn fix_isolated_flipped_faces(mesh: &mut PolyMesh) {
+    let nf = mesh.faces.len();
+    if nf < 4 {
+        return;
+    }
+    let mut half_edges: Vec<(u64, u32, u8)> = Vec::with_capacity(nf * 3);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if f.verts.len() != 3 {
+            continue;
+        }
+        for ei in 0..3 {
+            let u = f.verts[ei];
+            let v = f.verts[(ei + 1) % 3];
+            if u == v {
+                continue;
+            }
+            if u < v {
+                half_edges.push((((u as u64) << 32) | (v as u64), fi as u32, 0));
+            } else {
+                half_edges.push((((v as u64) << 32) | (u as u64), fi as u32, 1));
+            }
+        }
+    }
+    half_edges.sort_unstable_by_key(|&(ek, fi, _)| (ek, fi));
+    let mut bad_edge_cnt = vec![0u8; nf];
+    let mut i = 0;
+    while i < half_edges.len() {
+        let ek = half_edges[i].0;
+        let mut j = i + 1;
+        while j < half_edges.len() && half_edges[j].0 == ek {
+            j += 1;
+        }
+        if j - i == 2 && half_edges[i].2 == half_edges[i + 1].2 {
+            bad_edge_cnt[half_edges[i].1 as usize] += 1;
+            bad_edge_cnt[half_edges[i + 1].1 as usize] += 1;
+        }
+        i = j;
+    }
+    for (fi, &cnt) in bad_edge_cnt.iter().enumerate() {
+        if cnt == 3 && mesh.faces[fi].verts.len() == 3 {
+            mesh.faces[fi].verts.swap(1, 2);
+        }
+    }
+}
+
+/// Unfold 180°-folded coplanar sliver triangles across shared interior manifold edges via exact
+/// zero-geometry-change edge flips `(a, b) -> (c, d)`. Preserves manifoldness, winding, and volume
+/// while eliminating self-intersections caused by seam snapping across ultra-thin coplanar wedges.
+fn unfold_coplanar_slivers(mesh: &mut PolyMesh) {
+    let nf = mesh.faces.len();
+    if nf < 4 {
+        return;
+    }
+    for _pass in 0..4 {
+        // Build sorted undirected edge -> incident face list (zero HashMap)
+        let mut edge_inc: Vec<(u64, u32, u8)> = Vec::with_capacity(nf * 3);
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if f.verts.len() != 3 {
+                continue;
+            }
+            for ei in 0..3 {
+                let u = f.verts[ei];
+                let v = f.verts[(ei + 1) % 3];
+                if u == v {
+                    continue;
+                }
+                let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                edge_inc.push(((lo << 32) | hi, fi as u32, ei as u8));
+            }
+        }
+        edge_inc.sort_unstable();
+        let has_edge = |u: usize, v: usize| -> bool {
+            let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+            let ek = (lo << 32) | hi;
+            edge_inc.binary_search_by_key(&ek, |&(k, _, _)| k).is_ok()
+        };
+
+        let mut flipped_face = vec![false; nf];
+        let mut added_edges: Vec<u64> = Vec::new();
+        let mut flipped_any = false;
+
+        let mut i = 0;
+        while i < edge_inc.len() {
+            let ek = edge_inc[i].0;
+            let mut j = i + 1;
+            while j < edge_inc.len() && edge_inc[j].0 == ek {
+                j += 1;
+            }
+            if j - i == 2 {
+                let f1 = edge_inc[i].1 as usize;
+                let e1 = edge_inc[i].2 as usize;
+                let f2 = edge_inc[i + 1].1 as usize;
+                let e2 = edge_inc[i + 1].2 as usize;
+                if !flipped_face[f1]
+                    && !flipped_face[f2]
+                    && mesh.faces[f1].mat_id == mesh.faces[f2].mat_id
+                    && mesh.faces[f1].op_id == mesh.faces[f2].op_id
+                {
+                    let a = mesh.faces[f1].verts[e1];
+                    let b = mesh.faces[f1].verts[(e1 + 1) % 3];
+                    let c = mesh.faces[f1].verts[(e1 + 2) % 3];
+                    let a2 = mesh.faces[f2].verts[e2];
+                    let b2 = mesh.faces[f2].verts[(e2 + 1) % 3];
+                    let d = mesh.faces[f2].verts[(e2 + 2) % 3];
+                    // Must be consistently opposed half-edges: f1 has (a -> b), f2 has (b -> a)
+                    if a2 == b && b2 == a && c != d {
+                        let pa = mesh.verts[a];
+                        let pb = mesh.verts[b];
+                        let pc = mesh.verts[c];
+                        let pd = mesh.verts[d];
+                        let n1 = (pb - pa).cross(pc - pa);
+                        let n2 = (pa - pb).cross(pd - pb);
+                        let l1 = n1.len();
+                        let l2 = n2.len();
+                        // Detect either:
+                        // (1) 180°-folded coplanar pair (opposite normals on the same plane), OR
+                        // (2) Zero-area / collinear bridge sliver lying on the shared edge of a larger
+                        //     coplanar triangle (which blocks direct vertex sharing across a rim!).
+                        let is_folded = l1 > 1e-18 && l2 > 1e-18 && n1.dot(n2) < -(1.0 - 1e-4) * l1 * l2;
+                        let is_collinear_cap =
+                            (l1 > 1e-14 && l2 <= 1e-10 * l1) || (l2 > 1e-14 && l1 <= 1e-10 * l2);
+                        if is_folded || is_collinear_cap {
+                            let n_true = if l2 >= l1 { n2 / l2 } else { n1 / l1 };
+                            let plane_ok = (pc - pa).dot(n_true).abs() < 1e-6
+                                && (pd - pa).dot(n_true).abs() < 1e-6;
+                            if plane_ok {
+                                let nt1 = (pd - pa).cross(pc - pa);
+                                let nt2 = (pb - pd).cross(pc - pd);
+                                let lt1 = nt1.len();
+                                let lt2 = nt2.len();
+                                let min_a = if is_folded {
+                                    1e-12 * l1.max(l2)
+                                } else {
+                                    (1e-10 * l1.max(l2)).max(l1.min(l2) * 10.0)
+                                };
+                                if lt1 > min_a
+                                    && lt2 > min_a
+                                    && nt1.dot(n_true) > lt1 * (1.0 - 1e-4)
+                                    && nt2.dot(n_true) > lt2 * (1.0 - 1e-4)
+                                    && !has_edge(c, d)
+                                {
+                                    let (lo, hi) = if c < d { (c as u64, d as u64) } else { (d as u64, c as u64) };
+                                    let new_ek = (lo << 32) | hi;
+                                    if !added_edges.contains(&new_ek) {
+                                        mesh.faces[f1].verts = SmallVec::from_slice(&[a, d, c]);
+                                        mesh.faces[f2].verts = SmallVec::from_slice(&[d, b, c]);
+                                        flipped_face[f1] = true;
+                                        flipped_face[f2] = true;
+                                        added_edges.push(new_ek);
+                                        flipped_any = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+        if !flipped_any {
+            break;
+        }
+    }
 }
 
 /// Strictly manifold-preserving, zero-error coplanar & collinear-ridge half-edge collapse.
@@ -1695,20 +1970,39 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
         let mut next_is_new: Vec<bool> = Vec::with_capacity(mesh.faces.len() + 64);
         let mut did_split = false;
 
-        for (fi_old, f) in mesh.faces.drain(..).enumerate() {
+        // When scanning interior (`count == 2`) edges in the `!bad_edges_only` fallback, collect
+        // proposals first and only split a non-bad edge if BOTH incident triangles split it at the
+        // exact same vertex list. Half-splitting a manifold edge always breaks topology.
+        let mut deferred_splits: Vec<Option<(usize, SmallVec<[usize; 4]>, bool)>> = if !bad_edges_only {
+            vec![None; mesh.faces.len()]
+        } else {
+            Vec::new()
+        };
+
+        let nf_cur = mesh.faces.len();
+        let mut old_faces = if bad_edges_only {
+            std::mem::take(&mut mesh.faces)
+        } else {
+            Vec::new()
+        };
+
+        for fi_old in 0..nf_cur {
+            let f_ref: &Face = if bad_edges_only { &old_faces[fi_old] } else { &mesh.faces[fi_old] };
             let is_new = face_is_new.get(fi_old).copied().unwrap_or(true);
-            if f.verts.len() != 3 || new_faces.len() >= max_faces {
-                new_faces.push(f);
-                next_is_new.push(false);
+            if f_ref.verts.len() != 3 || (bad_edges_only && new_faces.len() >= max_faces) {
+                if bad_edges_only {
+                    new_faces.push(std::mem::replace(&mut old_faces[fi_old], Face::new(SmallVec::new(), 0, 0)));
+                    next_is_new.push(false);
+                }
                 continue;
             }
-            let tri = [f.verts[0], f.verts[1], f.verts[2]];
+            let tri = [f_ref.verts[0], f_ref.verts[1], f_ref.verts[2]];
             let mut edge_bad_flags = [true; 3];
             let mut bad_edge_cnt = 3usize;
             if bad_edges_only {
                 // O(1) reject: ~95% of faces have zero boundary vertices and cannot own a T-junction edge!
                 if !bad_mask[tri[0]] && !bad_mask[tri[1]] && !bad_mask[tri[2]] {
-                    new_faces.push(f);
+                    new_faces.push(std::mem::replace(&mut old_faces[fi_old], Face::new(SmallVec::new(), 0, 0)));
                     next_is_new.push(false);
                     continue;
                 }
@@ -1726,14 +2020,12 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                     }
                 }
                 if bad_edge_cnt == 0 {
-                    new_faces.push(f);
+                    new_faces.push(std::mem::replace(&mut old_faces[fi_old], Face::new(SmallVec::new(), 0, 0)));
                     next_is_new.push(false);
                     continue;
                 }
             }
             if !bad_edges_only && !is_new && bvh_new.is_none() {
-                new_faces.push(f);
-                next_is_new.push(false);
                 continue;
             }
             let p0 = mesh.verts[tri[0]];
@@ -1761,16 +2053,20 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 &bverts
             };
             if verts_slice.is_empty() {
-                new_faces.push(f);
-                next_is_new.push(false);
+                if bad_edges_only {
+                    new_faces.push(std::mem::replace(&mut old_faces[fi_old], Face::new(SmallVec::new(), 0, 0)));
+                    next_is_new.push(false);
+                }
                 continue;
             }
 
             let n_orig = (p1 - p0).cross(p2 - p0);
             let orig_area2_sq = n_orig.len_sq();
             if orig_area2_sq < 1e-24 {
-                new_faces.push(f);
-                next_is_new.push(false);
+                if bad_edges_only {
+                    new_faces.push(std::mem::replace(&mut old_faces[fi_old], Face::new(SmallVec::new(), 0, 0)));
+                    next_is_new.push(false);
+                }
                 continue;
             }
             let min_dot = 1e-10 * orig_area2_sq;
@@ -1848,24 +2144,100 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 }
             }
 
-            if let Some((ei, hits)) = best_edge {
-                did_split = true;
-                let a = tri[ei];
-                let b = tri[(ei + 1) % 3];
-                let c = tri[(ei + 2) % 3];
-                let mut prev = a;
-                for &(_, bv) in &hits {
-                    let mut nf = f.clone();
-                    nf.verts = SmallVec::from_slice(&[prev, bv, c]);
-                    new_faces.push(nf);
+            if bad_edges_only {
+                let f = std::mem::replace(&mut old_faces[fi_old], Face::new(SmallVec::new(), 0, 0));
+                if let Some((ei, hits)) = best_edge {
+                    did_split = true;
+                    let a = tri[ei];
+                    let b = tri[(ei + 1) % 3];
+                    let c = tri[(ei + 2) % 3];
+                    let mut prev = a;
+                    for &(_, bv) in &hits {
+                        let mut nf = f.clone();
+                        nf.verts = SmallVec::from_slice(&[prev, bv, c]);
+                        new_faces.push(nf);
+                        next_is_new.push(true);
+                        prev = bv;
+                    }
+                    let mut last_f = f;
+                    last_f.verts = SmallVec::from_slice(&[prev, b, c]);
+                    new_faces.push(last_f);
                     next_is_new.push(true);
-                    prev = bv;
+                } else {
+                    new_faces.push(f);
+                    next_is_new.push(false);
                 }
-                let mut last_f = f;
-                last_f.verts = SmallVec::from_slice(&[prev, b, c]);
-                new_faces.push(last_f);
-                next_is_new.push(true);
-            } else {
+            } else if let Some((ei, hits)) = best_edge {
+                let u = tri[ei];
+                let v = tri[(ei + 1) % 3];
+                let is_bad = bad_mask[u] && bad_mask[v] && {
+                    let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                    bad_edges.binary_search(&((lo << 32) | hi)).is_ok()
+                };
+                let hit_ids: SmallVec<[usize; 4]> = hits.iter().map(|&(_, bv)| bv).collect();
+                deferred_splits[fi_old] = Some((ei, hit_ids, is_bad));
+            }
+        }
+
+        if !bad_edges_only {
+            // Pair-match proposed splits on interior (`!is_bad`) edges: only commit if BOTH
+            // incident faces propose splitting the same edge at the exact same vertices.
+            let mut interior_props: Vec<(u64, usize, SmallVec<[usize; 4]>)> = Vec::new();
+            for (fi, prop) in deferred_splits.iter().enumerate() {
+                if let Some((ei, hit_ids, false)) = prop {
+                    let fv = &mesh.faces[fi].verts;
+                    let u = fv[*ei];
+                    let v = fv[(*ei + 1) % 3];
+                    let (ek, canon_hits) = if u < v {
+                        (((u as u64) << 32) | (v as u64), hit_ids.clone())
+                    } else {
+                        let mut rev = hit_ids.clone();
+                        rev.reverse();
+                        (((v as u64) << 32) | (u as u64), rev)
+                    };
+                    interior_props.push((ek, fi, canon_hits));
+                }
+            }
+            interior_props.sort_unstable_by_key(|&(ek, fi, _)| (ek, fi));
+            let mut k = 0;
+            while k < interior_props.len() {
+                let ek = interior_props[k].0;
+                let mut m = k + 1;
+                while m < interior_props.len() && interior_props[m].0 == ek {
+                    m += 1;
+                }
+                let matched_pair = (m - k) == 2 && interior_props[k].2 == interior_props[k + 1].2;
+                if !matched_pair {
+                    for item in &interior_props[k..m] {
+                        deferred_splits[item.1] = None;
+                    }
+                }
+                k = m;
+            }
+
+            for (fi_old, f) in mesh.faces.drain(..).enumerate() {
+                if new_faces.len() < max_faces {
+                    if let Some((ei, hit_ids, _)) = &deferred_splits[fi_old] {
+                        did_split = true;
+                        let tri = [f.verts[0], f.verts[1], f.verts[2]];
+                        let a = tri[*ei];
+                        let b = tri[(*ei + 1) % 3];
+                        let c = tri[(*ei + 2) % 3];
+                        let mut prev = a;
+                        for &bv in hit_ids {
+                            let mut nf = f.clone();
+                            nf.verts = SmallVec::from_slice(&[prev, bv, c]);
+                            new_faces.push(nf);
+                            next_is_new.push(true);
+                            prev = bv;
+                        }
+                        let mut last_f = f;
+                        last_f.verts = SmallVec::from_slice(&[prev, b, c]);
+                        new_faces.push(last_f);
+                        next_is_new.push(true);
+                        continue;
+                    }
+                }
                 new_faces.push(f);
                 next_is_new.push(false);
             }
@@ -1934,6 +2306,7 @@ fn repair_seam_micro_edges(mesh: &mut PolyMesh) {
                     && f.verts[2] != f.verts[0]
             });
             cancel_opposing_and_dup_tris(mesh);
+            unfold_coplanar_slivers(mesh);
             eliminate_t_junctions(mesh, snap_tol.clamp(1e-5, 2e-5));
             cancel_opposing_and_dup_tris(mesh);
         } else if snap_tol > 1e-5 && snap_tol <= 2e-5 {
