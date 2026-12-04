@@ -18,12 +18,28 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n` +
+      `  forma-3d eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
+      `  forma-3d lint [--unit UNIT] [--strict|--no-strict] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
       `  forma-3d render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n` +
       `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
-      `  forma-3d spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n` +
+      `  forma-3d spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n` +
       `  forma-3d mcp\n` +
       `  forma-3d version | --version | -V\n\n` +
+      `KEY OPTIONS:\n` +
+      `  --scene               Export/render/draw ALL named parts together\n` +
+      `                        (default without --scene exports ONLY the last-modified part)\n` +
+      `  --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n` +
+      `  --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n` +
+      `  --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n` +
+      `  --size PX             Preview PNG size in pixels (default: 512)\n` +
+      `  --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n` +
+      `  --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n` +
+      `  --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n` +
+      `  --critique            Run deterministic craftsmanship lint & assembly contact checks\n` +
+      `  --json                Emit machine-readable JSON observation to stdout\n\n` +
+      `EXAMPLES:\n` +
+      `  forma-3d eval --scene --out scene.glb --render preview.png scene.forma\n` +
+      `  forma-3d spec --topic deform   # also: curves, uv, remesh, scene\n\n` +
       `EXIT CODES:\n` +
       `  0  Success\n` +
       `  1  Script, I/O, or export error\n` +
@@ -101,13 +117,16 @@ async function main() {
     }
   }
 
-  if (cmd !== "eval" && cmd !== "render" && cmd !== "draw") {
+  if (cmd !== "eval" && cmd !== "lint" && cmd !== "render" && cmd !== "draw") {
     usageErr(`unknown subcommand '${cmd}'. Run 'forma-3d --help'.`);
   }
 
+  const isLintCmd = cmd === "lint";
   let dialect = "pipe";
   let unit = null;
   let strict = true;
+  let critique = isLintCmd;
+  let includeRawBox = false;
   let asJson = false;
   let exportScene = false;
   let outPath = null;
@@ -145,6 +164,10 @@ async function main() {
       strict = true;
     } else if (a === "--no-strict") {
       strict = false;
+    } else if (a === "--critique") {
+      critique = true;
+    } else if (a === "--raw-box") {
+      includeRawBox = true;
     } else if (a === "--json") {
       asJson = true;
     } else if (a === "--scene") {
@@ -177,15 +200,23 @@ async function main() {
     }
     const obs = session.eval(src, { dialect, strict });
 
+    const partCount = Object.keys(obs.parts ?? {}).length;
+    const instMatch = /\binsts=(\d+)/.exec(obs.text ?? "");
+    const totalObjs = partCount + (instMatch ? Number.parseInt(instMatch[1], 10) : 0);
+    const wroteAny = Boolean(outPath || renderPath || drawPath);
+    if (!exportScene && wroteAny && totalObjs > 1) {
+      process.stderr.write(
+        `NOTE: scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.\n`
+      );
+    }
+
     if (outPath) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
       if (exportScene) {
         if (ext === "blend") {
-          await writeBlendFromGlbBytes(session.exportSceneBytes(), outPath);
-        } else if (ext === "glb") {
-          await writeFile(outPath, session.exportSceneBytes());
+          await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), outPath);
         } else {
-          throw new Error(`multi-node scene export requires .glb or .blend (got '.${ext}')`);
+          await writeFile(outPath, session.exportSceneBytes(ext));
         }
       } else if (ext === "blend") {
         await writeBlendFromGlbBytes(session.exportBytes("glb"), outPath);
@@ -204,10 +235,23 @@ async function main() {
       await writeFile(drawPath, svgData);
     }
 
-    if (asJson) {
-      process.stdout.write(JSON.stringify(obs) + "\n");
+    const lintRep = critique ? session.lint({ includeRawBox }) : null;
+    if (isLintCmd) {
+      if (asJson) {
+        process.stdout.write(JSON.stringify(lintRep) + "\n");
+      } else {
+        process.stdout.write((lintRep.text ?? "") + "\n");
+      }
+    } else if (asJson) {
+      const payload = lintRep ? { ...obs, lint: lintRep } : obs;
+      process.stdout.write(JSON.stringify(payload) + "\n");
     } else {
       process.stdout.write(obs.text + "\n");
+      if (lintRep && lintRep.critique_text) {
+        process.stdout.write(lintRep.critique_text + "\n");
+      } else if (lintRep && lintRep.issues?.length > 0 && lintRep.text) {
+        process.stdout.write(lintRep.text + "\n");
+      }
     }
     if (strict && !obs.ok) {
       process.exit(3);

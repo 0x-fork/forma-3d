@@ -397,6 +397,37 @@ pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
     })
 }
 
+/// Export all named scene parts in the requested format (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
+#[no_mangle]
+pub extern "C" fn forma_session_export_scene_format(
+    id: u32,
+    ext_ptr: *const u8,
+    ext_len: usize,
+) -> u32 {
+    let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
+        Ok(s) => s.trim().trim_start_matches('.').to_lowercase(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let is_png = ext == "png";
+        match scene.export_scene_bytes(&ext) {
+            Ok(bytes) => {
+                if is_png {
+                    scene.mark_rendered();
+                } else {
+                    scene.mark_exported();
+                }
+                s.set_ok_bytes(bytes)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
 /// Render a named view (`quad|front|back|right|left|top|iso`) of a part directly to PNG bytes.
 #[no_mangle]
 pub extern "C" fn forma_session_export_png_view(

@@ -2,8 +2,9 @@
 //! 3MF (.3mf), faceted STEP (.step/.stp), and Blender (.blend via optional Blender CLI bridge).
 
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
+use crate::mesh::{Material, PolyMesh};
 use crate::units::Unit;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -50,6 +51,80 @@ pub(crate) fn linear_rgba_to_srgb(rgba: [f32; 4]) -> [f32; 4] {
         linear_to_srgb(rgba[2]),
         rgba[3].clamp(0.0, 1.0),
     ]
+}
+
+/// Build a spec-compliant glTF 2.0 material JSON object from a Forma `Material`.
+/// Converts sRGB `color[0..3]` and `emissive[0..3]` to linear RGB per glTF 2.0,
+/// emits `alphaMode: "BLEND"` whenever `color[3] < 1.0`, and records any used KHR
+/// material extensions (`KHR_materials_transmission`, `KHR_materials_ior`,
+/// `KHR_materials_emissive_strength`) in `used_extensions`.
+fn build_gltf_material(
+    mat: &Material,
+    used_extensions: &mut BTreeSet<&'static str>,
+) -> serde_json::Value {
+    let base_color = srgb_rgba_to_linear(mat.color);
+    let mut obj = serde_json::json!({
+        "name": mat.name,
+        "pbrMetallicRoughness": {
+            "baseColorFactor": base_color,
+            "metallicFactor": mat.metallic.clamp(0.0, 1.0),
+            "roughnessFactor": mat.roughness.clamp(0.0, 1.0)
+        }
+    });
+    if mat.is_alpha_blended() {
+        obj["alphaMode"] = serde_json::json!("BLEND");
+    }
+    if mat.double_sided {
+        obj["doubleSided"] = serde_json::json!(true);
+    }
+    let mut mat_exts = serde_json::Map::new();
+    if mat.has_emissive() {
+        let em = [
+            srgb_to_linear(mat.emissive[0]),
+            srgb_to_linear(mat.emissive[1]),
+            srgb_to_linear(mat.emissive[2]),
+        ];
+        obj["emissiveFactor"] = serde_json::json!(em);
+        if (mat.emissive_strength - 1.0).abs() > 1e-4 {
+            used_extensions.insert("KHR_materials_emissive_strength");
+            mat_exts.insert(
+                "KHR_materials_emissive_strength".into(),
+                serde_json::json!({ "emissiveStrength": mat.emissive_strength.max(0.0) }),
+            );
+        }
+    }
+    let trans = mat.transmission.clamp(0.0, 1.0);
+    if trans > 1e-4 {
+        used_extensions.insert("KHR_materials_transmission");
+        mat_exts.insert(
+            "KHR_materials_transmission".into(),
+            serde_json::json!({ "transmissionFactor": trans }),
+        );
+    }
+    let ior = mat.ior.clamp(1.0, 3.0);
+    if (ior - 1.5).abs() > 1e-4 {
+        used_extensions.insert("KHR_materials_ior");
+        mat_exts.insert("KHR_materials_ior".into(), serde_json::json!({ "ior": ior }));
+    }
+    if !mat_exts.is_empty() {
+        obj["extensions"] = serde_json::Value::Object(mat_exts);
+    }
+    obj
+}
+
+fn gltf_material_dedup_key(mat: &Material) -> String {
+    format!(
+        "{}:{:?}:{}:{}:{:?}:{}:{}:{}:{}",
+        mat.name,
+        mat.color,
+        mat.metallic,
+        mat.roughness,
+        mat.emissive,
+        mat.emissive_strength,
+        mat.transmission,
+        mat.ior,
+        mat.double_sided,
+    )
 }
 
 /// Compute deterministic triplanar box UV coordinates for vertex `p` on a face with normal `n`.
@@ -396,33 +471,31 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Resu
         }
     }
 
+    let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
     let mats_json = if has_mats {
-        let mut s = String::from(r#","materials":["#);
-        for (i, mat) in mesh.materials.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
-            }
-            let name_json = serde_json::to_string(&mat.name).unwrap_or_else(|_| "\"mat\"".to_string());
-            let lin = srgb_rgba_to_linear(mat.color);
-            s.push_str(&format!(
-                r#"{{"name":{},"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
-                name_json,
-                lin[0], lin[1], lin[2], lin[3],
-                mat.metallic, mat.roughness
-            ));
-        }
-        s.push(']');
-        s
+        let mats: Vec<serde_json::Value> = mesh
+            .materials
+            .iter()
+            .map(|mat| build_gltf_material(mat, &mut used_extensions))
+            .collect();
+        format!(r#","materials":{}"#, serde_json::Value::Array(mats))
     } else {
         String::new()
+    };
+    let exts_json = if used_extensions.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<&str> = used_extensions.into_iter().collect();
+        format!(r#","extensionsUsed":{}"#, serde_json::json!(list))
     };
 
     let yup_flag = if yup { "true" } else { "false" };
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
         yup_flag,
         prims_json,
         mats_json,
+        exts_json,
         bin.len(),
         bviews_json,
         accs_json,
@@ -536,6 +609,7 @@ pub fn write_scene_glb_bytes_with_options(
     let mut accessors: Vec<serde_json::Value> = Vec::new();
     let mut gltf_materials: Vec<serde_json::Value> = Vec::new();
     let mut mat_dedup: HashMap<String, usize> = HashMap::new();
+    let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
     let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
     let mut proto_to_gltf_mesh: Vec<Option<usize>> = vec![None; prototypes.len()];
 
@@ -602,18 +676,10 @@ pub fn write_scene_glb_bytes_with_options(
             });
             if has_mats {
                 let mat = &mesh.materials[p.gid];
-                let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
+                let key = gltf_material_dedup_key(mat);
                 let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                     let idx = gltf_materials.len();
-                    let lin = srgb_rgba_to_linear(mat.color);
-                    gltf_materials.push(serde_json::json!({
-                        "name": mat.name,
-                        "pbrMetallicRoughness": {
-                            "baseColorFactor": lin,
-                            "metallicFactor": mat.metallic,
-                            "roughnessFactor": mat.roughness
-                        }
-                    }));
+                    gltf_materials.push(build_gltf_material(mat, &mut used_extensions));
                     idx
                 });
                 prim["material"] = serde_json::json!(mslot);
@@ -923,8 +989,12 @@ pub fn write_scene_glb_bytes_with_options(
         root["materials"] = serde_json::json!(gltf_materials);
     }
     if used_gpu_instancing {
-        root["extensionsUsed"] = serde_json::json!(["EXT_mesh_gpu_instancing"]);
+        used_extensions.insert("EXT_mesh_gpu_instancing");
         root["extensionsRequired"] = serde_json::json!(["EXT_mesh_gpu_instancing"]);
+    }
+    if !used_extensions.is_empty() {
+        let list: Vec<&str> = used_extensions.into_iter().collect();
+        root["extensionsUsed"] = serde_json::json!(list);
     }
 
     let mut json_bytes = root.to_string().into_bytes();
@@ -973,6 +1043,44 @@ pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
             write!(out, " {}", vi + 1).map_err(|e| e.to_string())?;
         }
         writeln!(out).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// Export a multi-object named scene to Wavefront `.obj` bytes with `o <name>` object groups.
+pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, String> {
+    if parts.is_empty() {
+        return Err("cannot export empty scene to OBJ".into());
+    }
+    let total_v: usize = parts.iter().map(|(_, m)| m.verts.len()).sum();
+    let total_f: usize = parts.iter().map(|(_, m)| m.faces.len()).sum();
+    if total_v == 0 || total_f == 0 {
+        return Err("scene had no non-empty meshes to export".into());
+    }
+    let mut out = Vec::with_capacity(total_v * 32 + total_f * 20 + parts.len() * 24);
+    writeln!(out, "# Exported by forma-core 0.4 (multi-object scene)").map_err(|e| e.to_string())?;
+    let mut v_offset = 0usize;
+    for &(name, mesh) in parts {
+        if mesh.verts.is_empty() || mesh.faces.is_empty() {
+            continue;
+        }
+        let clean_name: String = name
+            .chars()
+            .map(|c| if c.is_whitespace() { '_' } else { c })
+            .collect();
+        writeln!(out, "o {}", if clean_name.is_empty() { "part" } else { &clean_name })
+            .map_err(|e| e.to_string())?;
+        for v in &mesh.verts {
+            writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
+        }
+        for face in &mesh.faces {
+            write!(out, "f").map_err(|e| e.to_string())?;
+            for &vi in &face.verts {
+                write!(out, " {}", v_offset + vi + 1).map_err(|e| e.to_string())?;
+            }
+            writeln!(out).map_err(|e| e.to_string())?;
+        }
+        v_offset += mesh.verts.len();
     }
     Ok(out)
 }
@@ -1028,13 +1136,23 @@ pub fn write_3mf_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     write_3mf_bytes_with_unit(mesh, Unit::Meter)
 }
 
-/// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
-/// Vertices are written in model units and `model/@unit` declares `unit`, so slicers and CAD
-/// tools interpret the coordinates at the right physical size.
-pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
-    if mesh.faces.is_empty() || mesh.verts.is_empty() {
-        return Err("cannot export empty mesh to 3MF".into());
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
     }
+    out
+}
+
+fn package_3mf_zip(model: &str) -> Vec<u8> {
     let content_types = concat!(
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
@@ -1048,24 +1166,6 @@ pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>,
         r#"<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>"#,
         r#"</Relationships>"#
     );
-    let mut model = String::with_capacity(mesh.verts.len() * 48 + mesh.faces.len() * 40 + 512);
-    model.push_str(&format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="{}" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>"#,
-        unit.threemf_name()
-    ));
-    for v in &mesh.verts {
-        model.push_str(&format!(r#"<vertex x="{:.6}" y="{:.6}" z="{:.6}"/>"#, v.x, v.y, v.z));
-    }
-    model.push_str("</vertices><triangles>");
-    for fi in 0..mesh.faces.len() {
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            model.push_str(&format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#));
-        }
-    }
-    model.push_str(
-        r#"</triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#,
-    );
-
     let files: [(&str, &[u8]); 3] = [
         ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", rels.as_bytes()),
@@ -1079,7 +1179,6 @@ pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>,
         let crc = zip_crc32(data);
         let len = data.len() as u32;
         let nb = name.as_bytes();
-        // Local file header (stored, method=0)
         zip.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         zip.extend_from_slice(&20u16.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
@@ -1094,7 +1193,6 @@ pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>,
         zip.extend_from_slice(nb);
         zip.extend_from_slice(data);
 
-        // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
@@ -1117,7 +1215,6 @@ pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>,
     let cd_off = zip.len() as u32;
     let cd_len = central.len() as u32;
     zip.extend_from_slice(&central);
-    // End of central directory
     zip.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
     zip.extend_from_slice(&0u16.to_le_bytes());
     zip.extend_from_slice(&0u16.to_le_bytes());
@@ -1126,7 +1223,78 @@ pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>,
     zip.extend_from_slice(&cd_len.to_le_bytes());
     zip.extend_from_slice(&cd_off.to_le_bytes());
     zip.extend_from_slice(&0u16.to_le_bytes());
-    Ok(zip)
+    zip
+}
+
+/// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
+/// Vertices are written in model units and `model/@unit` declares `unit`, so slicers and CAD
+/// tools interpret the coordinates at the right physical size.
+pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("cannot export empty mesh to 3MF".into());
+    }
+    let mut model = String::with_capacity(mesh.verts.len() * 48 + mesh.faces.len() * 40 + 512);
+    model.push_str(&format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="{}" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>"#,
+        unit.threemf_name()
+    ));
+    for v in &mesh.verts {
+        model.push_str(&format!(r#"<vertex x="{:.6}" y="{:.6}" z="{:.6}"/>"#, v.x, v.y, v.z));
+    }
+    model.push_str("</vertices><triangles>");
+    for fi in 0..mesh.faces.len() {
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            model.push_str(&format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#));
+        }
+    }
+    model.push_str(
+        r#"</triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#,
+    );
+    Ok(package_3mf_zip(&model))
+}
+
+/// Export a multi-object named scene to 3MF bytes with separate named `<object>` entries.
+pub fn write_scene_3mf_bytes_with_unit(parts: &[(&str, &PolyMesh)], unit: Unit) -> Result<Vec<u8>, String> {
+    let non_empty: Vec<(&str, &PolyMesh)> = parts
+        .iter()
+        .copied()
+        .filter(|(_, m)| !m.verts.is_empty() && !m.faces.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Err("cannot export empty scene to 3MF".into());
+    }
+    let est_v: usize = non_empty.iter().map(|(_, m)| m.verts.len()).sum();
+    let est_f: usize = non_empty.iter().map(|(_, m)| m.faces.len()).sum();
+    let mut model = String::with_capacity(est_v * 48 + est_f * 40 + 512 + non_empty.len() * 128);
+    model.push_str(&format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="{}" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#,
+        unit.threemf_name()
+    ));
+    let mut ids: Vec<usize> = Vec::with_capacity(non_empty.len());
+    for (idx, &(name, mesh)) in non_empty.iter().enumerate() {
+        let oid = idx + 1;
+        ids.push(oid);
+        model.push_str(&format!(
+            r#"<object id="{oid}" name="{}" type="model"><mesh><vertices>"#,
+            xml_escape_attr(name)
+        ));
+        for v in &mesh.verts {
+            model.push_str(&format!(r#"<vertex x="{:.6}" y="{:.6}" z="{:.6}"/>"#, v.x, v.y, v.z));
+        }
+        model.push_str("</vertices><triangles>");
+        for fi in 0..mesh.faces.len() {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                model.push_str(&format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#));
+            }
+        }
+        model.push_str("</triangles></mesh></object>");
+    }
+    model.push_str("</resources><build>");
+    for oid in ids {
+        model.push_str(&format!(r#"<item objectid="{oid}"/>"#));
+    }
+    model.push_str("</build></model>");
+    Ok(package_3mf_zip(&model))
 }
 
 /// Export a PolyMesh to 3MF (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
@@ -1184,48 +1352,27 @@ fn step_length_unit_entities(unit: Unit) -> String {
     }
 }
 
-/// Export a PolyMesh to faceted STEP (AP214). Coordinates are written in model units and the
-/// geometric context declares `unit` as its length unit. The 1e-6 m distance accuracy is
-/// converted into model units so it stays physically constant.
-pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
-    if mesh.faces.is_empty() || mesh.verts.is_empty() {
-        return Err("cannot export empty mesh to STEP".into());
-    }
-    let mut s = String::with_capacity(mesh.verts.len() * 120 + mesh.faces.len() * 480 + 2048);
-    s.push_str(
-        "ISO-10303-21;\n\
-         HEADER;\n\
-         FILE_DESCRIPTION(('Forma Pure-Rust Faceted Manifold Solid (Planar Faces)'),'2;1');\n\
-         FILE_NAME('forma_part.step','2026-12-03T00:00:00',('forma'),('forma-core 0.4'),'forma-core','forma','');\n\
-         FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n\
-         ENDSEC;\n\
-         DATA;\n\
-         #1=APPLICATION_CONTEXT('automotive design');\n\
-         #2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n\
-         #3=PRODUCT_CONTEXT('',#1,'mechanical');\n\
-         #4=PRODUCT('forma_part','forma_part','',(#3));\n\
-         #5=PRODUCT_DEFINITION_FORMATION('','',#4);\n\
-         #6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
-         #7=PRODUCT_DEFINITION('design','',#5,#6);\n\
-         #8=PRODUCT_DEFINITION_SHAPE('','',#7);\n",
-    );
-    s.push_str(&step_length_unit_entities(unit));
-    s.push_str(&format!(
-        "#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
-         #11=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
-         #12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({:.6E}),#9,'distance_accuracy_value','');\n\
-         #13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n",
-        1e-6 / unit.meters_per_unit()
-    ));
+fn step_escape_str(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\'' || c.is_control() { '_' } else { c })
+        .collect()
+}
 
-    let mut next_id = 20usize;
+fn append_step_solid(
+    mesh: &PolyMesh,
+    solid_name: &str,
+    s: &mut String,
+    next_id: &mut usize,
+) -> Option<usize> {
     let mut alloc = || {
-        let id = next_id;
-        next_id += 1;
+        let id = *next_id;
+        *next_id += 1;
         id
     };
+    if mesh.verts.is_empty() || mesh.faces.is_empty() {
+        return None;
+    }
 
-    // 1. Vertices -> CARTESIAN_POINT + VERTEX_POINT
     let mut vp_ids = Vec::with_capacity(mesh.verts.len());
     let mut cp_ids = Vec::with_capacity(mesh.verts.len());
     for v in &mesh.verts {
@@ -1237,7 +1384,6 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
         vp_ids.push(vpid);
     }
 
-    // Expand non-planar n-gons into planar triangles so every STEP ADVANCED_FACE lies on a true plane.
     let mut planar_faces: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len());
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = f.verts.len();
@@ -1263,7 +1409,6 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
         }
     }
 
-    // 2. Deduplicated undirected edges -> LINE + EDGE_CURVE (oriented min_v -> max_v)
     let mut edge_map: std::collections::BTreeMap<(usize, usize), usize> = std::collections::BTreeMap::new();
     for fv in &planar_faces {
         let n = fv.len();
@@ -1297,7 +1442,6 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
         }
     }
 
-    // 3. Faces -> PLANE + EDGE_LOOP + FACE_OUTER_BOUND + ADVANCED_FACE
     let mut face_ids = Vec::with_capacity(planar_faces.len());
     for fv in &planar_faces {
         let n = fv.len();
@@ -1360,17 +1504,90 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
         face_ids.push(af_id);
     }
 
+    if face_ids.is_empty() {
+        return None;
+    }
     let sh_id = alloc();
     let msb_id = alloc();
-    let rep_id = alloc();
-    let sdr_id = alloc();
     let f_list: Vec<String> = face_ids.iter().map(|id| format!("#{id}")).collect();
     s.push_str(&format!("#{sh_id}=CLOSED_SHELL('',({}));\n", f_list.join(",")));
-    s.push_str(&format!("#{msb_id}=MANIFOLD_SOLID_BREP('forma_solid',#{sh_id});\n"));
-    s.push_str(&format!("#{rep_id}=ADVANCED_BREP_SHAPE_REPRESENTATION('forma_part',(#{msb_id}),#13);\n"));
+    s.push_str(&format!(
+        "#{msb_id}=MANIFOLD_SOLID_BREP('{}',#{sh_id});\n",
+        step_escape_str(solid_name)
+    ));
+    Some(msb_id)
+}
+
+/// Export a multi-solid faceted STEP (AP214) scene declaring `unit`.
+pub fn write_scene_step_bytes_with_unit(parts: &[(&str, &PolyMesh)], unit: Unit) -> Result<Vec<u8>, String> {
+    let non_empty: Vec<(&str, &PolyMesh)> = parts
+        .iter()
+        .copied()
+        .filter(|(_, m)| !m.verts.is_empty() && !m.faces.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Err("cannot export empty scene to STEP".into());
+    }
+    let est_v: usize = non_empty.iter().map(|(_, m)| m.verts.len()).sum();
+    let est_f: usize = non_empty.iter().map(|(_, m)| m.faces.len()).sum();
+    let rep_name = if non_empty.len() == 1 { "forma_part" } else { "forma_scene" };
+    let mut s = String::with_capacity(est_v * 120 + est_f * 480 + 2048);
+    s.push_str(&format!(
+        "ISO-10303-21;\n\
+         HEADER;\n\
+         FILE_DESCRIPTION(('Forma Pure-Rust Faceted Manifold Solid (Planar Faces)'),'2;1');\n\
+         FILE_NAME('{rep_name}.step','2026-12-03T00:00:00',('forma'),('forma-core 0.4'),'forma-core','forma','');\n\
+         FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\n\
+         ENDSEC;\n\
+         DATA;\n\
+         #1=APPLICATION_CONTEXT('automotive design');\n\
+         #2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n\
+         #3=PRODUCT_CONTEXT('',#1,'mechanical');\n\
+         #4=PRODUCT('{rep_name}','{rep_name}','',(#3));\n\
+         #5=PRODUCT_DEFINITION_FORMATION('','',#4);\n\
+         #6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
+         #7=PRODUCT_DEFINITION('design','',#5,#6);\n\
+         #8=PRODUCT_DEFINITION_SHAPE('','',#7);\n"
+    ));
+    s.push_str(&step_length_unit_entities(unit));
+    s.push_str(&format!(
+        "#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
+         #11=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
+         #12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({:.6E}),#9,'distance_accuracy_value','');\n\
+         #13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n",
+        1e-6 / unit.meters_per_unit()
+    ));
+
+    let mut next_id = 20usize;
+    let mut msb_ids = Vec::with_capacity(non_empty.len());
+    for &(name, mesh) in &non_empty {
+        if let Some(id) = append_step_solid(mesh, name, &mut s, &mut next_id) {
+            msb_ids.push(id);
+        }
+    }
+    if msb_ids.is_empty() {
+        return Err("cannot export empty scene to STEP".into());
+    }
+    let rep_id = next_id;
+    let sdr_id = next_id + 1;
+    let msb_list: Vec<String> = msb_ids.iter().map(|id| format!("#{id}")).collect();
+    s.push_str(&format!(
+        "#{rep_id}=ADVANCED_BREP_SHAPE_REPRESENTATION('{rep_name}',({}),#13);\n",
+        msb_list.join(",")
+    ));
     s.push_str(&format!("#{sdr_id}=SHAPE_DEFINITION_REPRESENTATION(#8,#{rep_id});\n"));
     s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
     Ok(s.into_bytes())
+}
+
+/// Export a PolyMesh to faceted STEP (AP214). Coordinates are written in model units and the
+/// geometric context declares `unit` as its length unit. The 1e-6 m distance accuracy is
+/// converted into model units so it stays physically constant.
+pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("cannot export empty mesh to STEP".into());
+    }
+    write_scene_step_bytes_with_unit(&[("forma_solid", mesh)], unit)
 }
 
 /// Export a PolyMesh to faceted ISO 10303-21 STEP (AP214) planar-face manifold solid (`.step` / `.stp`).

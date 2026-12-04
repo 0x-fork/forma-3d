@@ -30,12 +30,16 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 ### Option B — CLI (single-shot Unix pipes)
 Use either the compiled native binary (`forma`) or the cross-platform npm CLI (`npx -y forma-3d`):
 ```bash
-forma spec                                       # Print ~485-token language reference
+forma spec                                       # Print ~485-token core language reference
+forma spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
 forma spec --gbnf                                # Print GBNF grammar for constrained decoding
 forma lint --json script.forma                   # Deterministic Layer A lint + contact graph
+
+# Multi-part export/render: ALWAYS pass --scene to include ALL named parts!
+# (Omitting --scene exports ONLY the last-modified part.)
 forma eval --strict --critique --scene \
-  --out scene.glb \
-  --render preview.png \
+  --out scene.glb \                              # .glb, .blend, .obj, .3mf, .stl, or .step
+  --render preview.png \                         # --view quad|front|back|right|left|top|iso
   --draw blueprint.svg <<'EOF'
 ...Forma-Pipe script...
 EOF
@@ -50,8 +54,8 @@ Minimize round-trips and output tokens by treating `Forma-Pipe` as a parametric 
 1. **Batch the whole part or assembly into 1–2 `eval` calls.** Define shared parameters as scalars (which persist across MCP `eval` calls), reuse geometry with `def name(p1, p2=default) = expr` macros and `[expr for i in range(n)]` comprehensions, and prefix temporary cutters/helpers with `_` (`_tmp = ...`) so they stay local and never pollute `scene.parts` or `scene: true` exports.
 2. **Set coordinates (Z-up) and unit upfront.** Numbers default to meters; for mm/in parts, start with `units("mm")` (or `forma eval --unit mm`) so `.3mf`/`.step` open at the right size (`.glb` scales to metres; `.stl`/`.obj` keep model units). Primitives center at `(0, 0, 0)` unless placed with `at=(x,y,z)` or `z0=Z` (`z0=` overrides Z if both are given).
 3. **Skip routine checkpoints.** `eval` with `strict: true` (default) already auto-rolls back on any error or watertightness failure (`WT!=ok`, `NM>0`). Only call `tx(action="checkpoint", tag="...")` before genuinely risky or exploratory edits you may want to discard even if they succeed.
-4. **Verify from the returned diff, then preview once.** Check `WT=ok NM=0`, `bbox`/`size`, `vol`, `genus`, and geometric queries (`clearance(a, b)`, `section(part, z)`) directly in the `eval` output. Call `export({ path: "preview.png", scene: true })` once at the end (or when debugging complex spatial fit) instead of re-rendering after every edit — `scene: true` renders all named parts together with their materials, so never boolean-merge a dummy assembly just to preview.
-5. **Clean up & export.** Remove unwanted parts with `del("name")`, then export `.glb`/`.blend` (with `scene: true` for multi-part assemblies), `.step`, `.3mf`, `.stl`, `.obj`, or `.svg`.
+4. **Verify from the returned diff, then preview once.** Check `WT=ok NM=0`, `bbox`/`size`, `vol`, `genus`, and geometric queries (`clearance(a, b)`, `section(part, z)`) directly in the `eval` output. Preview the full assembly with `export({ path: "preview.png", scene: true })` (MCP) or `forma eval --scene --render preview.png ...` (CLI) — **never boolean-merge (`add`) separate scene parts just to export or preview them together**; `--scene` / `scene: true` exports all named parts with their materials intact.
+5. **Clean up & export.** Remove unwanted parts with `del("name")`, then export with `--scene` (CLI) or `scene: true` (MCP) for multi-part assemblies (`.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`). Without `--scene` / `scene: true`, only the last-modified part exports.
 
 ---
 
@@ -98,10 +102,18 @@ Minimize round-trips and output tokens by treating `Forma-Pipe` as a parametric 
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
 - **Materials, State & Spatial Queries:**
-  - `mat("name", color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)`
+  - `mat("name", color=(r,g,b[,a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r,g,b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)` | `color(r,g,b[,a], alpha=)`
+    - Colors are display **sRGB** (`0..1`) and automatically converted to linear RGB in glTF `.glb` export (matching Forma's PNG preview).
+    - Use `alpha=0.25` (or `opacity=0.25` / 4-tuple `color=(1,1,1,0.25)`) for translucent steam/smoke/tinted glass (`alphaMode: "BLEND"` in `.glb`), `transmission=0.85, ior=1.33` for refractive water/glass (`KHR_materials_transmission`), and `emissive=(1.0, 0.78, 0.45), emissive_strength=2.0` for glowing lamps/shoji/screens.
   - `del("name")` — remove a named part from the scene.
   - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
   - `clearance(a, b)` — returns exact minimum 3D distance between parts `a` and `b`.
+- **Advanced Topics (load via `forma spec --topic <name>` or MCP `inspect({ topic })`):**
+  - `deform`: `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"|"twist"|"taper"|"curve"|"lattice", ...)`
+  - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
+  - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `decimate(ratio=)`
+  - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
+  - `scene`: multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
 
 ---
 
@@ -127,7 +139,7 @@ wheel = gear(z2, module=m, h=h, bore=4, z0=0)
   | move(cd, 0, 0)
   | mat("brass", color=(0.82, 0.66, 0.28), metallic=0.88, roughness=0.28)
 ```
-Then render both gears together in one call: `export({ path: "gears.png", scene: true })` (and `export({ path: "gears.glb", scene: true })`). `_hole` stays local and does not appear in the exported scene.
+Then render/export both gears together in one call — MCP: `export({ paths: ["gears.png", "gears.glb"], scene: true })`, or CLI: `forma eval --scene --out gears.glb --render gears.png gears.forma`. `_hole` stays local and does not appear in the exported scene.
 
 ### Brushed-Steel 5-Hole Mounting Flange
 ```forma

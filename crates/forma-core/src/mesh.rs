@@ -8,12 +8,39 @@ use std::collections::{BTreeMap, HashMap};
 
 pub type LineageId = u64;
 
+#[inline]
+fn default_emissive_strength() -> f32 {
+    1.0
+}
+
+#[inline]
+fn default_ior() -> f32 {
+    1.5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Material {
     pub name: String,
+    /// Display sRGB `[r, g, b]` plus linear `alpha` in `0.0..=1.0`.
+    /// Converted to linear RGB on glTF 2.0 `baseColorFactor` export.
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// Display sRGB emissive color `[r, g, b]` in `0.0..=1.0` (all zeros = non-emissive).
+    #[serde(default)]
+    pub emissive: [f32; 3],
+    /// Emissive intensity multiplier (`>= 0.0`, default `1.0`; emits `KHR_materials_emissive_strength` when `!= 1.0`).
+    #[serde(default = "default_emissive_strength")]
+    pub emissive_strength: f32,
+    /// Optical transmission factor `0.0..=1.0` (`KHR_materials_transmission`) for glass/water.
+    #[serde(default)]
+    pub transmission: f32,
+    /// Index of refraction (`1.0..=3.0`, default `1.5`; emits `KHR_materials_ior` when `!= 1.5`).
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+    /// Render both sides of faces (emits glTF `doubleSided: true`).
+    #[serde(default)]
+    pub double_sided: bool,
 }
 
 impl Default for Material {
@@ -21,9 +48,29 @@ impl Default for Material {
         Self {
             name: "default".into(),
             color: [0.78, 0.80, 0.84, 1.0],
-            metallic: 0.1,
+            metallic: 0.0,
             roughness: 0.55,
+            emissive: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
+            transmission: 0.0,
+            ior: 1.5,
+            double_sided: false,
         }
+    }
+}
+
+impl Material {
+    /// True when the material uses alpha blending (`color[3] < 1.0`).
+    #[inline]
+    pub fn is_alpha_blended(&self) -> bool {
+        self.color[3] < 1.0 - 1e-4
+    }
+
+    /// True when any emissive channel is non-zero with positive strength.
+    #[inline]
+    pub fn has_emissive(&self) -> bool {
+        self.emissive_strength > 1e-4
+            && (self.emissive[0] > 1e-6 || self.emissive[1] > 1e-6 || self.emissive[2] > 1e-6)
     }
 }
 

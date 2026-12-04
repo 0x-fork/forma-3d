@@ -387,6 +387,13 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
         }
         mat_hash = fnv_mix(mat_hash, m.metallic.to_bits() as u64);
         mat_hash = fnv_mix(mat_hash, m.roughness.to_bits() as u64);
+        for e in m.emissive {
+            mat_hash = fnv_mix(mat_hash, e.to_bits() as u64);
+        }
+        mat_hash = fnv_mix(mat_hash, m.emissive_strength.to_bits() as u64);
+        mat_hash = fnv_mix(mat_hash, m.transmission.to_bits() as u64);
+        mat_hash = fnv_mix(mat_hash, m.ior.to_bits() as u64);
+        mat_hash = fnv_mix(mat_hash, m.double_sided as u64);
     }
 
     let mut topo_uv_hash = FNV_OFFSET;

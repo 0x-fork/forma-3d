@@ -492,11 +492,51 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                             ])
                         })
                         .unwrap_or([0.72, 0.75, 0.80, 1.0]);
-                    let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.1) as f32;
+                    let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                     let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                    let emissive = mval
+                        .get("emissiveFactor")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| a.len() >= 3)
+                        .map(|a| [
+                            crate::export::linear_to_srgb(a[0].as_f64().unwrap_or(0.0) as f32),
+                            crate::export::linear_to_srgb(a[1].as_f64().unwrap_or(0.0) as f32),
+                            crate::export::linear_to_srgb(a[2].as_f64().unwrap_or(0.0) as f32),
+                        ])
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    let exts = mval.get("extensions");
+                    let emissive_strength = exts
+                        .and_then(|e| e.get("KHR_materials_emissive_strength"))
+                        .and_then(|e| e.get("emissiveStrength"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.0) as f32;
+                    let transmission = exts
+                        .and_then(|e| e.get("KHR_materials_transmission"))
+                        .and_then(|e| e.get("transmissionFactor"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0) as f32;
+                    let ior = exts
+                        .and_then(|e| e.get("KHR_materials_ior"))
+                        .and_then(|e| e.get("ior"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.5) as f32;
+                    let double_sided = mval
+                        .get("doubleSided")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
                     let slot = out.materials.len() as u16;
-                    out.materials.push(Material { name, color: col, metallic, roughness });
+                    out.materials.push(Material {
+                        name,
+                        color: col,
+                        metallic,
+                        roughness,
+                        emissive,
+                        emissive_strength,
+                        transmission,
+                        ior,
+                        double_sided,
+                    });
                     mat_map.insert(mi, slot);
                     Some(slot)
                 });

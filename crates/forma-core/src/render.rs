@@ -283,6 +283,129 @@ impl Framebuffer {
         }
     }
 
+    /// Alpha-blended Gouraud triangle rasterizer tested against opaque `zbuf` without writing depth.
+    fn raster_tri_blend(
+        &mut self,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        c0: [f32; 3],
+        c1: [f32; 3],
+        c2: [f32; 3],
+        alpha: f32,
+        vp: (i32, i32, i32, i32),
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 1e-4 {
+            return;
+        }
+        let inv_a = 1.0 - a;
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        let abs_area = area.abs();
+        if abs_area < 1e-4 {
+            return;
+        }
+
+        let min_x = p0[0].min(p1[0]).min(p2[0]).floor() as i32;
+        let max_x = p0[0].max(p1[0]).max(p2[0]).ceil() as i32;
+        let min_y = p0[1].min(p1[1]).min(p2[1]).floor() as i32;
+        let max_y = p0[1].max(p1[1]).max(p2[1]).ceil() as i32;
+
+        let x0 = min_x.max(vp.0);
+        let x1 = max_x.min(vp.2 - 1);
+        let y0 = min_y.max(vp.1);
+        let y1 = max_y.min(vp.3 - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+
+        let sign = area.signum();
+        let inv_area_s = 1.0 / abs_area;
+
+        let e0_dx = (p1[1] - p2[1]) * sign;
+        let e0_dy = (p2[0] - p1[0]) * sign;
+        let e1_dx = (p2[1] - p0[1]) * sign;
+        let e1_dy = (p0[0] - p2[0]) * sign;
+        let e2_dx = (p0[1] - p1[1]) * sign;
+        let e2_dy = (p1[0] - p0[0]) * sign;
+
+        let dz_dw1 = (p1[2] - p0[2]) * inv_area_s;
+        let dz_dw2 = (p2[2] - p0[2]) * inv_area_s;
+        let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
+        let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
+
+        let dr_dw1 = (c1[0] - c0[0]) * inv_area_s;
+        let dr_dw2 = (c2[0] - c0[0]) * inv_area_s;
+        let dr_dx = e1_dx * dr_dw1 + e2_dx * dr_dw2;
+        let dr_dy = e1_dy * dr_dw1 + e2_dy * dr_dw2;
+
+        let dg_dw1 = (c1[1] - c0[1]) * inv_area_s;
+        let dg_dw2 = (c2[1] - c0[1]) * inv_area_s;
+        let dg_dx = e1_dx * dg_dw1 + e2_dx * dg_dw2;
+        let dg_dy = e1_dy * dg_dw1 + e2_dy * dg_dw2;
+
+        let db_dw1 = (c1[2] - c0[2]) * inv_area_s;
+        let db_dw2 = (c2[2] - c0[2]) * inv_area_s;
+        let db_dx = e1_dx * db_dw1 + e2_dx * db_dw2;
+        let db_dy = e1_dy * db_dw1 + e2_dy * db_dw2;
+
+        let px0 = x0 as f32 + 0.5;
+        let py0 = y0 as f32 + 0.5;
+        let mut w0_row = ((p1[0] - px0) * (p2[1] - py0) - (p2[0] - px0) * (p1[1] - py0)) * sign;
+        let mut w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let mut w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+        let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
+        let mut r_row = c0[0] + w1_row * dr_dw1 + w2_row * dr_dw2;
+        let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
+        let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
+
+        let x0u = x0 as usize;
+        let x1u = x1 as usize;
+        for y in y0..=y1 {
+            let row = y as usize * self.w;
+            let z_slice = &self.zbuf[row + x0u..=row + x1u];
+            let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
+            let mut w2 = w2_row;
+            let mut z = z_row;
+            let mut r = r_row;
+            let mut g = g_row;
+            let mut b = b_row;
+            let mut entered = false;
+            for (dx, &zslot) in z_slice.iter().enumerate() {
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    entered = true;
+                    if z < zslot {
+                        let ci = dx * 3;
+                        let dr = rgb_slice[ci] as f32;
+                        let dg = rgb_slice[ci + 1] as f32;
+                        let db = rgb_slice[ci + 2] as f32;
+                        rgb_slice[ci] = (r.clamp(0.0, 255.0) * a + dr * inv_a).clamp(0.0, 255.0) as u8;
+                        rgb_slice[ci + 1] = (g.clamp(0.0, 255.0) * a + dg * inv_a).clamp(0.0, 255.0) as u8;
+                        rgb_slice[ci + 2] = (b.clamp(0.0, 255.0) * a + db * inv_a).clamp(0.0, 255.0) as u8;
+                    }
+                } else if entered {
+                    break;
+                }
+                w0 += e0_dx;
+                w1 += e1_dx;
+                w2 += e2_dx;
+                z += dz_dx;
+                r += dr_dx;
+                g += dg_dx;
+                b += db_dx;
+            }
+            w0_row += e0_dy;
+            w1_row += e1_dy;
+            w2_row += e2_dy;
+            z_row += dz_dy;
+            r_row += dr_dy;
+            g_row += dg_dy;
+            b_row += db_dy;
+        }
+    }
+
     fn draw_line_z(
         &mut self,
         p0: [f32; 3],
@@ -408,6 +531,9 @@ fn render_views_to_png(
         corner_n: [Vec3; 3],
         is_smooth: bool,
         base: [f32; 3],
+        emissive: [f32; 3],
+        alpha: f32,
+        double_sided: bool,
     }
 
     let corner_normals = if mesh.smooth_angle_deg.is_some() {
@@ -418,27 +544,47 @@ fn render_views_to_png(
 
     let mut tris: Vec<RenderTri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
+    let mut face_translucent: Vec<bool> = Vec::with_capacity(mesh.faces.len());
     let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
+        let (base_rgb, emissive_rgb, alpha, double_sided) =
+            if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
+                let raw_a = mat.color[3].clamp(0.0, 1.0);
+                let trans = mat.transmission.clamp(0.0, 1.0);
+                // Show transmissive glass/water as translucent in the software preview too.
+                let eff_a = if trans > 1e-4 && raw_a >= 0.995 {
+                    (1.0 - 0.72 * trans).clamp(0.12, 0.95)
+                } else {
+                    raw_a
+                };
+                let em_s = mat.emissive_strength.max(0.0);
+                (
+                    [mat.color[0], mat.color[1], mat.color[2]],
+                    [mat.emissive[0] * em_s, mat.emissive[1] * em_s, mat.emissive[2] * em_s],
+                    eff_a,
+                    mat.double_sided,
+                )
+            } else {
+                ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
+            };
+        let is_trans = alpha < 0.995;
+        face_translucent.push(is_trans);
         let nv_f = f.verts.len();
-        for i in 0..nv_f {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % nv_f];
-            if u != v {
-                let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
-                edge_runs.push(((lo << 32) | hi, fi as u32));
+        if !is_trans {
+            for i in 0..nv_f {
+                let u = f.verts[i];
+                let v = f.verts[(i + 1) % nv_f];
+                if u != v {
+                    let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                    edge_runs.push(((lo << 32) | hi, fi as u32));
+                }
             }
         }
         if n.len_sq() <= 1e-18 {
             continue;
         }
-        let base_rgb = if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
-            [mat.color[0], mat.color[1], mat.color[2]]
-        } else {
-            [0.66, 0.75, 0.86]
-        };
         if let Some(ref all_cn) = corner_normals {
             let cn = &all_cn[fi];
             for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
@@ -454,6 +600,9 @@ fn render_views_to_png(
                     corner_n: [n0, n1, n2],
                     is_smooth,
                     base: base_rgb,
+                    emissive: emissive_rgb,
+                    alpha,
+                    double_sided,
                 });
             }
         } else {
@@ -464,10 +613,14 @@ fn render_views_to_png(
                     corner_n: [n, n, n],
                     is_smooth: false,
                     base: base_rgb,
+                    emissive: emissive_rgb,
+                    alpha,
+                    double_sided,
                 });
             }
         }
     }
+    let _ = &face_translucent;
 
     // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
@@ -537,24 +690,33 @@ fn render_views_to_png(
                 ((cy + half_v).ceil() as i32 + 2).min(vp.3),
             );
 
-            for t in &tris {
-                // Backface cull on outward-wound solids (cam.fwd points into scene, so front normals have dot < 0)
-                if t.face_n.dot(cam.fwd) > 0.05 {
+            let mut translucent_indices: Vec<(f32, usize)> = Vec::new();
+            for (ti, t) in tris.iter().enumerate() {
+                // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
+                let back_facing = t.face_n.dot(cam.fwd) > 0.05;
+                if back_facing && !t.double_sided {
                     continue;
                 }
                 let p0 = proj_verts[t.verts[0]];
                 let p1 = proj_verts[t.verts[1]];
                 let p2 = proj_verts[t.verts[2]];
+                if t.alpha < 0.995 {
+                    let avg_z = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+                    translucent_indices.push((avg_z, ti));
+                    continue;
+                }
+                let flip = if back_facing { -1.0 } else { 1.0 };
                 if t.is_smooth {
                     let shade = |nv: Vec3| -> [f32; 3] {
+                        let nv = nv * flip;
                         let ndotk = nv.dot(key_dir).max(0.0);
                         let ndotf = nv.dot(fill_dir).max(0.0);
                         let hemi = 0.5 + 0.5 * nv.z;
                         let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
                         [
-                            (t.base[0] * lum * 255.0).clamp(0.0, 255.0),
-                            (t.base[1] * lum * 255.0).clamp(0.0, 255.0),
-                            (t.base[2] * lum * 255.0).clamp(0.0, 255.0),
+                            ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
                         ]
                     };
                     fb.raster_tri_gouraud(
@@ -567,27 +729,61 @@ fn render_views_to_png(
                         *vp,
                     );
                 } else {
-                    let n = t.face_n;
+                    let n = t.face_n * flip;
                     let ndotk = n.dot(key_dir).abs();
                     let ndotf = n.dot(fill_dir).max(0.0);
                     let hemi = 0.5 + 0.5 * n.z;
                     let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
                     let col = [
-                        (t.base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                        (t.base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                        (t.base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
+                        ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
+                        ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
+                        ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0) as u8,
                     ];
                     fb.raster_tri(p0, p1, p2, col, *vp);
                 }
             }
 
-            // Crisp dark feature edges
+            // Crisp dark feature edges on opaque geometry
             for &(a, b) in &feature_edges {
                 fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
             }
 
             // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
             apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+
+            // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
+            if !translucent_indices.is_empty() {
+                translucent_indices.sort_unstable_by(|a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for &(_, ti) in &translucent_indices {
+                    let t = &tris[ti];
+                    let back_facing = t.face_n.dot(cam.fwd) > 0.05;
+                    let flip = if back_facing { -1.0 } else { 1.0 };
+                    let p0 = proj_verts[t.verts[0]];
+                    let p1 = proj_verts[t.verts[1]];
+                    let p2 = proj_verts[t.verts[2]];
+                    let shade = |nv: Vec3| -> [f32; 3] {
+                        let nv = nv * flip;
+                        let ndotk = nv.dot(key_dir).max(0.0);
+                        let ndotf = nv.dot(fill_dir).max(0.0);
+                        let hemi = 0.5 + 0.5 * nv.z;
+                        let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
+                        [
+                            ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                        ]
+                    };
+                    let (c0, c1, c2) = if t.is_smooth {
+                        (shade(t.corner_n[0]), shade(t.corner_n[1]), shade(t.corner_n[2]))
+                    } else {
+                        let c = shade(t.face_n);
+                        (c, c, c)
+                    };
+                    fb.raster_tri_blend(p0, p1, p2, c0, c1, c2, t.alpha, *vp);
+                }
+            }
 
             fb.draw_label(vp.0 + 8, vp.1 + 8, label);
         }

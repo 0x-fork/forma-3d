@@ -457,7 +457,71 @@ impl Scene {
             .map_err(SceneError::OpFailed)
     }
 
-    /// Export all named scene parts as a multi-node `.glb` or `.blend` scene file.
+    /// Collect every named scene part and transformed lightweight instance for multi-object export.
+    fn collect_scene_meshes(&self) -> Result<Vec<(String, std::borrow::Cow<'_, PolyMesh>)>, SceneError> {
+        if self.parts.is_empty() && self.instances.is_empty() {
+            return Err(SceneError::EmptyScene);
+        }
+        let mut out = Vec::with_capacity(self.parts.len() + self.total_instance_count());
+        for (name, entry) in &self.parts {
+            out.push((name.clone(), std::borrow::Cow::Borrowed(entry.mesh.as_ref())));
+        }
+        for inst_list in self.instances.values() {
+            for inst in inst_list {
+                let transformed = inst.trs.transform_mesh(&inst.mesh);
+                out.push((inst.name.clone(), std::borrow::Cow::Owned(transformed)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
+    /// (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
+    pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
+        match ext.trim_start_matches('.').to_lowercase().as_str() {
+            "glb" => self.export_scene_glb_bytes(true),
+            "obj" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_obj_bytes(&refs).map_err(SceneError::OpFailed)
+            }
+            "3mf" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_3mf_bytes_with_unit(&refs, self.unit)
+                    .map_err(SceneError::OpFailed)
+            }
+            "stl" => {
+                let merged = self.merged_scene_mesh()?;
+                crate::export::write_stl_binary_bytes(&merged).map_err(SceneError::OpFailed)
+            }
+            "step" | "stp" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_step_bytes_with_unit(&refs, self.unit)
+                    .map_err(SceneError::OpFailed)
+            }
+            "png" => self.render_preview_scene_bytes(512),
+            "svg" => self
+                .export_blueprint_svg_scene_string()
+                .map(String::into_bytes),
+            other => Err(SceneError::OpFailed(format!(
+                "unsupported scene export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step, .blend, .png, .svg)"
+            ))),
+        }
+    }
+
+    /// Export all named scene parts as a multi-part scene file
+    /// (`.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.stp`, `.png`, `.svg`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_scene_path(&self, path: &Path) -> Result<usize, SceneError> {
         let ext = path
@@ -465,20 +529,21 @@ impl Scene {
             .and_then(|s| s.to_str())
             .map(|s| s.to_lowercase())
             .unwrap_or_default();
-        let bytes = self.export_scene_glb_bytes(true)?;
         match ext.as_str() {
-            "glb" => {
-                std::fs::write(path, &bytes).map_err(|e| SceneError::OpFailed(e.to_string()))?;
-                Ok(bytes.len())
-            }
             "blend" => {
+                let bytes = self.export_scene_glb_bytes(true)?;
                 crate::export::write_blend_from_glb_bytes(&bytes, path)
                     .map_err(SceneError::OpFailed)?;
                 let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
                 Ok(len)
             }
+            "glb" | "obj" | "3mf" | "stl" | "step" | "stp" | "png" | "svg" => {
+                let bytes = self.export_scene_bytes(&ext)?;
+                std::fs::write(path, &bytes).map_err(|e| SceneError::OpFailed(e.to_string()))?;
+                Ok(bytes.len())
+            }
             _ => Err(SceneError::OpFailed(format!(
-                "multi-node scene export requires .glb or .blend (got '.{ext}')"
+                "unsupported scene export extension '.{ext}' (supported: .glb, .blend, .obj, .3mf, .stl, .step, .png, .svg)"
             ))),
         }
     }
