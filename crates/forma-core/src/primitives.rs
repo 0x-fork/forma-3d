@@ -286,7 +286,8 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     Ok(m)
 }
 
-/// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames.
+/// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter
+/// joints (see `add_sweep_rings`).
 pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, op_id: u32) -> Result<PolyMesh, String> {
     if !radius.is_finite() || radius <= 1e-9 {
         return Err(format!("tube requires radius > 0 (got {radius})"));
@@ -323,58 +324,15 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     let points: &[Vec3] = &cleaned;
     let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
-    let mut tangents = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = if closed {
-            points[(i + 1) % n] - points[(i + n - 1) % n]
-        } else if i == 0 {
-            points[1] - points[0]
-        } else if i == n - 1 {
-            points[n - 1] - points[n - 2]
-        } else {
-            points[i + 1] - points[i - 1]
-        };
-        let tn = t.normalized();
-        if tn.len_sq() < 1e-12 {
-            return Err("tube contains duplicate adjacent points".into());
-        }
-        tangents.push(tn);
-    }
-
-    // Initial frame
-    let mut normal = if tangents[0].y.abs() < 0.9 {
-        tangents[0].cross(Vec3::Y).normalized()
-    } else {
-        tangents[0].cross(Vec3::X).normalized()
-    };
-    let mut binormal = tangents[0].cross(normal).normalized();
-
-    let mut m = PolyMesh::new();
-    let mut rings = Vec::with_capacity(n);
-
-    for i in 0..n {
-        if i > 0 {
-            let t_prev = tangents[i - 1];
-            let t_curr = tangents[i];
-            let axis = t_prev.cross(t_curr);
-            let sin_a = axis.len();
-            if sin_a > 1e-9 {
-                let ax = axis / sin_a;
-                let cos_a = t_prev.dot(t_curr).clamp(-1.0, 1.0);
-                let ang = sin_a.atan2(cos_a);
-                normal = rodrigues(normal, ax, ang).normalized();
-                binormal = t_curr.cross(normal).normalized();
-            }
-        }
-        let mut ring = Vec::with_capacity(ring_segs);
-        for j in 0..ring_segs {
+    let circle: Vec<(f64, f64)> = (0..ring_segs)
+        .map(|j| {
             let a = 2.0 * PI * (j as f64) / (ring_segs as f64);
             let (s, c) = a.sin_cos();
-            let p = points[i] + normal * (radius * c) + binormal * (radius * s);
-            ring.push(m.add_vert(p));
-        }
-        rings.push(ring);
-    }
+            (radius * c, radius * s)
+        })
+        .collect();
+    let mut m = PolyMesh::new();
+    let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, "tube", &|_| circle.clone())?;
 
     let seg_count = if closed { n } else { n - 1 };
     for i in 0..seg_count {
@@ -695,7 +653,7 @@ pub fn make_thread(
 }
 
 /// Sweep an arbitrary closed 2D cross-section polygon along a 3D polyline using twist-free
-/// parallel transport frames (ideal for I-beams, channels, gaskets, rails, handles).
+/// parallel transport frames and miter joints (ideal for I-beams, channels, gaskets, rails, handles).
 pub fn make_sweep(
     profile_2d: &[(f64, f64)],
     path: &[Vec3],
@@ -723,54 +681,8 @@ pub fn make_sweep(
     };
 
     let n = path.len();
-    let mut tangents = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = if closed {
-            path[(i + 1) % n] - path[(i + n - 1) % n]
-        } else if i == 0 {
-            path[1] - path[0]
-        } else if i == n - 1 {
-            path[n - 1] - path[n - 2]
-        } else {
-            path[i + 1] - path[i - 1]
-        };
-        let tn = t.normalized();
-        if tn.len_sq() < 1e-12 {
-            return Err("sweep path contains duplicate adjacent points".into());
-        }
-        tangents.push(tn);
-    }
-
-    let mut normal = if tangents[0].z.abs() < 0.9 {
-        tangents[0].cross(Vec3::Z).normalized()
-    } else {
-        tangents[0].cross(Vec3::X).normalized()
-    };
-    let mut binormal = tangents[0].cross(normal).normalized();
-
     let mut m = PolyMesh::new();
-    let mut rings = Vec::with_capacity(n);
-    for i in 0..n {
-        if i > 0 {
-            let t_prev = tangents[i - 1];
-            let t_curr = tangents[i];
-            let axis = t_prev.cross(t_curr);
-            let sin_a = axis.len();
-            if sin_a > 1e-9 {
-                let ax = axis / sin_a;
-                let cos_a = t_prev.dot(t_curr).clamp(-1.0, 1.0);
-                let ang = sin_a.atan2(cos_a);
-                normal = rodrigues(normal, ax, ang).normalized();
-                binormal = t_curr.cross(normal).normalized();
-            }
-        }
-        let mut ring = Vec::with_capacity(np);
-        for &(px, py) in &prof {
-            let p = path[i] + normal * px + binormal * py;
-            ring.push(m.add_vert(p));
-        }
-        rings.push(ring);
-    }
+    let rings = add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|_| prof.clone())?;
 
     let seg_count = if closed { n } else { n - 1 };
     for i in 0..seg_count {
@@ -1067,6 +979,125 @@ pub fn make_gear(
     } else {
         make_extrude_2d(&profile, -hz, hz, op_id)
     }
+}
+
+/// A turn with cos(turn / 2) below this doubles back on itself: its miter would be over a million
+/// times the cross-section, too long for the self-intersection test (tolerance 1e-7 of the part's
+/// size) to still resolve the cross-section.
+const MIN_MITER_COS: f64 = 1e-6;
+
+/// Adds the cross-section rings of a polyline sweep with miter joints to `m` and returns their
+/// vertex indices, one ring per path point (shared by `make_tube`, `make_sweep` and
+/// `curves::make_sweep_advanced`). `section(i)` is the 2D cross-section at path point `i`; `path`
+/// has at least 2 points.
+///
+/// Each segment carries a frame, turned from the previous segment's by the minimal rotation between
+/// their directions, so a straight run never twists, even on a non-planar path. The first frame is
+/// built for the direction at point 0 (the first segment of an open path, `p[1] - p[n-1]` on a
+/// closed one): its normal is `direction x up`, or `direction x X` within about 26 degrees of the
+/// `up` axis. At a turn the ring lies on the miter plane, through the point and normal to the
+/// bisector of the two segment directions: each cross-section point is placed in its segment's
+/// frame and slid along the segment onto that plane. Both runs then keep their exact cross-section
+/// up to the joint and meet in the same ring, which is stretched by 1 / cos(turn / 2) across the
+/// bend.
+///
+/// Errors name what cannot be built instead of returning a folded solid: a duplicate point, a turn
+/// that doubles back (it has no miter plane), and a segment too short for the miters at its ends.
+pub(crate) fn add_sweep_rings(
+    m: &mut PolyMesh,
+    path: &[Vec3],
+    closed: bool,
+    up: Vec3,
+    what: &str,
+    section: &dyn Fn(usize) -> Vec<(f64, f64)>,
+) -> Result<Vec<Vec<usize>>, String> {
+    let n = path.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let mut dirs = Vec::with_capacity(seg_count);
+    for k in 0..seg_count {
+        let d = (path[(k + 1) % n] - path[k]).normalized();
+        if d.len_sq() < 1e-12 {
+            return Err(format!("{what} path contains duplicate adjacent points"));
+        }
+        dirs.push(d);
+    }
+    // `normal` turned by the minimal rotation from direction `from` to `to` (None if parallel).
+    let turn = |normal: Vec3, from: Vec3, to: Vec3| {
+        let axis = from.cross(to);
+        let sin_a = axis.len();
+        let angle = sin_a.atan2(from.dot(to).clamp(-1.0, 1.0));
+        (sin_a > 1e-9).then(|| rodrigues(normal, axis / sin_a, angle).normalized())
+    };
+    // The first frame is built for the direction at point 0 and turned onto the first segment. On a
+    // closed path that direction is `p[1] - p[n-1]`, which keeps the profile's roll against the loop.
+    let seed = if closed { (path[1] - path[n - 1]).normalized() } else { dirs[0] };
+    let seed = if seed.len_sq() < 1e-12 { dirs[0] } else { seed };
+    let mut normal = if seed.dot(up).abs() < 0.9 {
+        seed.cross(up).normalized()
+    } else {
+        seed.cross(Vec3::X).normalized()
+    };
+    normal = turn(normal, seed, dirs[0]).unwrap_or(normal);
+    let mut binormal = dirs[0].cross(normal).normalized();
+    let mut frames = Vec::with_capacity(seg_count);
+    frames.push((normal, binormal));
+    for k in 1..seg_count {
+        if let Some(turned) = turn(normal, dirs[k - 1], dirs[k]) {
+            normal = turned;
+            binormal = dirs[k].cross(normal).normalized();
+        }
+        frames.push((normal, binormal));
+    }
+
+    let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(n);
+    for (i, &origin) in path.iter().enumerate() {
+        // The ring comes from the segment leaving the point; an open path's last point has none.
+        let k = if closed || i + 1 < n { i } else { i - 1 };
+        let incoming = if closed {
+            Some(dirs[(i + n - 1) % n])
+        } else if i > 0 && i + 1 < n {
+            Some(dirs[i - 1])
+        } else {
+            None
+        };
+        let mut miter = None;
+        if let Some(d_in) = incoming {
+            let bisector = d_in + dirs[k];
+            if 0.5 * bisector.len() < MIN_MITER_COS {
+                return Err(format!(
+                    "{what}: path turns back on itself at ({}, {}, {}): a 180-degree turn has no miter joint (widen the U-turn with an extra point)",
+                    origin.x, origin.y, origin.z
+                ));
+            }
+            if d_in.cross(dirs[k]).len() > 1e-9 {
+                miter = Some(bisector.normalized());
+            }
+        }
+        let (normal, binormal, dir) = (frames[k].0, frames[k].1, dirs[k]);
+        let ring = section(i).into_iter().map(|(x, y)| match miter {
+            None => origin + normal * x + binormal * y,
+            Some(plane) => {
+                let o = normal * x + binormal * y;
+                origin + o - dir * (o.dot(plane) / dir.dot(plane))
+            }
+        });
+        rings.push(ring.collect());
+    }
+
+    // A miter that reaches past the far end of its segment makes some cross-section point run
+    // backwards along the segment, folding the solid over itself between two rings. The
+    // triangle-pair self-intersection test can miss such a fold, so it is refused here.
+    for k in 0..seg_count {
+        let (a, b) = (path[k], path[(k + 1) % n]);
+        let min_run = 1e-9 * (b - a).len();
+        if rings[k].iter().zip(&rings[(k + 1) % n]).any(|(p, q)| (*q - *p).dot(dirs[k]) <= min_run) {
+            return Err(format!(
+                "{what}: the segment from ({}, {}, {}) to ({}, {}, {}) is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)",
+                a.x, a.y, a.z, b.x, b.y, b.z
+            ));
+        }
+    }
+    Ok(rings.into_iter().map(|ring| ring.into_iter().map(|p| m.add_vert(p)).collect()).collect())
 }
 
 fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {

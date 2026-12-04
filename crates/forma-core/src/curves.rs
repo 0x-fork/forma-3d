@@ -517,59 +517,15 @@ pub fn make_sweep_advanced(
         prof.reverse();
     }
     let n = path.len();
-    let mut tangents = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = if closed {
-            path[(i + 1) % n] - path[(i + n - 1) % n]
-        } else if i == 0 {
-            path[1] - path[0]
-        } else if i == n - 1 {
-            path[n - 1] - path[n - 2]
-        } else {
-            path[i + 1] - path[i - 1]
-        };
-        let tn = t.normalized();
-        if tn.len_sq() < 1e-12 {
-            return Err("sweep path contains duplicate adjacent points".into());
-        }
-        tangents.push(tn);
-    }
-
-    let mut normal = if tangents[0].z.abs() < 0.9 {
-        tangents[0].cross(Vec3::Z).normalized()
-    } else {
-        tangents[0].cross(Vec3::X).normalized()
-    };
-    let mut binormal = tangents[0].cross(normal).normalized();
-
     let mut m = PolyMesh::new();
-    let mut rings = Vec::with_capacity(n);
     let twist_rad = twist_deg.to_radians();
     let sc_end = scale_end.clamp(0.05, 10.0);
-
-    for i in 0..n {
-        if i > 0 {
-            let ax = tangents[i - 1].cross(tangents[i]);
-            let sa = ax.len();
-            if sa > 1e-9 {
-                let k = ax / sa;
-                let ang = sa.atan2(tangents[i - 1].dot(tangents[i]).clamp(-1.0, 1.0));
-                let (s, cs) = ang.sin_cos();
-                normal = (normal * cs + k.cross(normal) * s + k * (k.dot(normal) * (1.0 - cs))).normalized();
-                binormal = tangents[i].cross(normal).normalized();
-            }
-        }
+    let rings = crate::primitives::add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|i| {
         let u = (i as f64) / ((n - 1).max(1) as f64);
         let sc = 1.0 + (sc_end - 1.0) * u;
         let (st, ct) = (twist_rad * u).sin_cos();
-        let mut ring = Vec::with_capacity(prof.len());
-        for &(px, py) in &prof {
-            let rx = (px * ct - py * st) * sc;
-            let ry = (px * st + py * ct) * sc;
-            ring.push(m.add_vert(path[i] + normal * rx + binormal * ry));
-        }
-        rings.push(ring);
-    }
+        prof.iter().map(|&(px, py)| ((px * ct - py * st) * sc, (px * st + py * ct) * sc)).collect()
+    })?;
 
     let seg_count = if closed { n } else { n - 1 };
     let np = prof.len();
