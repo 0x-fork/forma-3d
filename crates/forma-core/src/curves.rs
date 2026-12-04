@@ -50,13 +50,13 @@ pub fn eval_nurbs_3d(ctrl: &[Vec3], weights: Option<&[f64]>, degree: usize, segs
     let m = n + p;
     let mut knots = vec![0.0f64; m + 1];
     let internal = m - 2 * p;
-    for i in 0..=m {
+    for (i, knot) in knots.iter_mut().enumerate().take(m + 1) {
         if i <= p {
-            knots[i] = 0.0;
+            *knot = 0.0;
         } else if i >= m - p {
-            knots[i] = 1.0;
+            *knot = 1.0;
         } else {
-            knots[i] = ((i - p) as f64) / (internal.max(1) as f64);
+            *knot = ((i - p) as f64) / (internal.max(1) as f64);
         }
     }
 
@@ -221,12 +221,14 @@ pub(crate) fn pt_in_poly_2d(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
     inside
 }
 
+pub(crate) type HoleLoop2d = (Vec<(f64, f64)>, Vec<usize>);
+
 /// Triangulate a CCW 2D outer polygon with zero or more CW inner holes, returning
 /// triangle index triples using the caller's mesh vertex indices.
 pub(crate) fn triangulate_polygon_with_holes_2d(
     outer_pts: &[(f64, f64)],
     outer_idx: &[usize],
-    holes: &[(Vec<(f64, f64)>, Vec<usize>)],
+    holes: &[HoleLoop2d],
 ) -> Vec<[usize; 3]> {
     if outer_pts.len() < 3 || outer_pts.len() != outer_idx.len() {
         return Vec::new();
@@ -239,14 +241,12 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
         .iter()
         .enumerate()
         .filter(|(_, (pts, idx))| pts.len() >= 3 && pts.len() == idx.len())
-        .map(|(hi, (pts, _))| {
-            let (best_j, best_x) = pts
+        .filter_map(|(hi, (pts, _))| {
+            let (best_j, p) = pts
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
-                .map(|(j, p)| (j, p.0))
-                .unwrap();
-            (hi, best_j, best_x)
+                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
+            Some((hi, best_j, p.0))
         })
         .collect();
     hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
@@ -391,14 +391,12 @@ pub fn make_extrude_2d_with_holes(
     let mut hole_order: Vec<(usize, usize, f64)> = holes
         .iter()
         .enumerate()
-        .map(|(hi, h)| {
-            let (best_j, best_x) = h
+        .filter_map(|(hi, h)| {
+            let (best_j, p) = h
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
-                .map(|(j, p)| (j, p.0))
-                .unwrap();
-            (hi, best_j, best_x)
+                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
+            Some((hi, best_j, p.0))
         })
         .collect();
     hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));

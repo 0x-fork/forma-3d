@@ -356,7 +356,10 @@ fn ray_hits_aabb_preshifted(p_lo: Vec3, p_hi: Vec3, inv_d: Vec3, bb: &Aabb) -> b
     tmax >= tmin
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "kept as branchless reference helper alongside ray_hits_aabb_dist"
+)]
 #[inline]
 fn ray_hits_aabb(p: Vec3, inv_d: Vec3, bb: &Aabb) -> bool {
     // Since inv_d > 0 on all 3 axes, tmin/tmax are branchless!
@@ -418,7 +421,7 @@ fn ray_tri_intersect(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Ray
     let f = 1.0 / a;
     let s = orig - v0;
     let u = f * s.dot(h);
-    if u < -1e-6 || u > 1.0 + 1e-6 {
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
         return RayHit::Miss;
     }
     let q = s.cross(e1);
@@ -526,6 +529,10 @@ type PolyVerts = SmallVec<[Vec3; 8]>;
 /// `(n, w)` ONLY IF its AABB overlaps `cut_aabb` AND its cut segment along `line_dir` overlaps
 /// `[seg_lo, seg_hi]` (within `1e-5`). Prevents O(k^2) distant shattering!
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot inner-loop plane clipper taking precomputed plane, segment, and AABB bounds"
+)]
 fn split_poly_by_plane_guarded(
     poly: PolyVerts,
     p_bb: Aabb,
@@ -821,14 +828,15 @@ fn classify_point_vs_mesh(
     for &ci in local_cands {
         let tb = &other_tris[ci as usize];
         let dn = n_p.dot(tb.normal);
-        if dn.abs() > 1.0 - 1e-6 && (tb.normal.dot(p) - tb.w).abs() < 1e-5 {
-            if point_in_tri_3d(p, tb) {
-                return if dn > 0.0 {
-                    Loc::CoplanarSame
-                } else {
-                    Loc::CoplanarOpp
-                };
-            }
+        if dn.abs() > 1.0 - 1e-6
+            && (tb.normal.dot(p) - tb.w).abs() < 1e-5
+            && point_in_tri_3d(p, tb)
+        {
+            return if dn > 0.0 {
+                Loc::CoplanarSame
+            } else {
+                Loc::CoplanarOpp
+            };
         }
     }
     if other_bvh.point_inside(other_tris, p) {
@@ -870,11 +878,16 @@ fn emit_poly_tris(poly: &PolyVerts, normal: Vec3, flip: bool, tag_idx: u32, line
     // Deduplicate & drop strictly collinear boundary points
     let mut pts: PolyVerts = SmallVec::with_capacity(poly.len());
     for &v in poly {
-        if pts.last().map_or(true, |&prev| (v - prev).len_sq() > 1e-14) {
+        if pts.last().is_none_or(|&prev| (v - prev).len_sq() > 1e-14) {
             pts.push(v);
         }
     }
-    while pts.len() > 1 && (*pts.first().unwrap() - *pts.last().unwrap()).len_sq() <= 1e-14 {
+    while pts.len() > 1
+        && pts
+            .first()
+            .zip(pts.last())
+            .is_some_and(|(&first, &last)| (first - last).len_sq() <= 1e-14)
+    {
         pts.pop();
     }
     let mut changed = true;
@@ -955,15 +968,14 @@ fn intern_tags(
     tag_table: &mut Vec<SmallVec<[String; 2]>>,
 ) -> u32 {
     // Fast-path lookup against existing unique tag sets (typically only 4-10 per mesh!)
-    if extra_tag.is_none() {
+    let Some(et) = extra_tag else {
         if let Some(pos) = tag_table.iter().position(|existing| existing.as_slice() == tags.as_slice()) {
             return pos as u32;
         }
         let id = tag_table.len() as u32;
         tag_table.push(tags.clone());
         return id;
-    }
-    let et = extra_tag.unwrap();
+    };
     let has_et = tags.iter().any(|x| x == et);
     if has_et {
         if let Some(pos) = tag_table.iter().position(|existing| existing.as_slice() == tags.as_slice()) {
@@ -1056,7 +1068,7 @@ fn process_csg_side(
         for (poly, _) in &scratch_a {
             let mut c = Vec3::ZERO;
             for &v in poly {
-                c = c + v;
+                c += v;
             }
             c = c / (poly.len() as f64);
             let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &coplanar_cands);
@@ -1202,10 +1214,8 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
             prune_folded_flaps(&mut m);
             m.compact_unused_verts();
             bad = count_bad_or_unoriented_edges(&m);
-            if bad > 0 && bad <= 24 {
-                if seal_micro_tri_holes(&mut m) {
-                    bad = count_bad_or_unoriented_edges(&m);
-                }
+            if bad > 0 && bad <= 24 && seal_micro_tri_holes(&mut m) {
+                bad = count_bad_or_unoriented_edges(&m);
             }
             if bad > 0 && count_bad_edges(&m) == 0 {
                 fix_isolated_flipped_faces(&mut m);
@@ -1737,7 +1747,9 @@ fn cancel_opposing_and_dup_tris(mesh: &mut PolyMesh) {
     // Pack ([a, b, c]: [u32; 3], idx_sign: u32) = 16 bytes (half the size of ([usize; 3], u32, i32))
     let mut entries: Vec<([u32; 3], u32)> = Vec::with_capacity(old_faces.len());
     for (idx, opt_f) in old_faces.iter().enumerate() {
-        let f = opt_f.as_ref().unwrap();
+        let Some(f) = opt_f.as_ref() else {
+            continue;
+        };
         if f.verts.len() != 3 {
             continue;
         }
@@ -1986,7 +1998,8 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
         // When scanning interior (`count == 2`) edges in the `!bad_edges_only` fallback, collect
         // proposals first and only split a non-bad edge if BOTH incident triangles split it at the
         // exact same vertex list. Half-splitting a manifold edge always breaks topology.
-        let mut deferred_splits: Vec<Option<(usize, SmallVec<[usize; 4]>, bool)>> = if !bad_edges_only {
+        type DeferredSplit = (usize, SmallVec<[usize; 4]>, bool);
+        let mut deferred_splits: Vec<Option<DeferredSplit>> = if !bad_edges_only {
             vec![None; mesh.faces.len()]
         } else {
             Vec::new()
@@ -2057,7 +2070,10 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 }
             };
             let verts_slice: &[usize] = if !bad_edges_only && !is_new {
-                bvh_new.as_ref().unwrap().query_aabb(&query_bb, pad, &mut cand_verts);
+                bvh_new
+                    .as_ref()
+                    .expect("bvh_new is built whenever !bad_edges_only")
+                    .query_aabb(&query_bb, pad, &mut cand_verts);
                 &cand_verts
             } else if let Some(ref bvh) = bvh_all {
                 bvh.query_aabb(&query_bb, pad, &mut cand_verts);
@@ -2084,7 +2100,8 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
             }
             let min_dot = 1e-10 * orig_area2_sq;
 
-            let mut best_edge: Option<(usize, SmallVec<[(f64, usize); 4]>)> = None;
+            type EdgeSplitProposal = (usize, SmallVec<[(f64, usize); 4]>);
+            let mut best_edge: Option<EdgeSplitProposal> = None;
             for ei in 0..3 {
                 if !edge_bad_flags[ei] {
                     continue;
@@ -2128,7 +2145,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                     // Deduplicate hits that are too close together along the edge
                     let mut filtered: SmallVec<[(f64, usize); 4]> = SmallVec::new();
                     for &(t, bv) in &hits {
-                        if filtered.last().map_or(true, |&(_, prev_bv)| {
+                        if filtered.last().is_none_or(|&(_, prev_bv)| {
                             (mesh.verts[bv] - mesh.verts[prev_bv]).len_sq() > end_tol_sq
                         }) {
                             filtered.push((t, bv));
@@ -2397,7 +2414,7 @@ fn prune_folded_flaps(mesh: &mut PolyMesh) {
             ];
             let cs = [lookup(es[0]).0, lookup(es[1]).0, lookup(es[2]).0];
             // Seed must touch at least one boundary (1) edge
-            if !cs.iter().any(|&c| c == 1) {
+            if !cs.contains(&1) {
                 continue;
             }
             // Fast path: classic single-triangle [1, >=3, >=3] flap
@@ -2699,7 +2716,7 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
             let pu = mesh.verts[u as usize];
             let pv = mesh.verts[v as usize];
             if pu.is_finite() && pv.is_finite() {
-                sum = sum + (pu + pv) * 0.5;
+                sum += (pu + pv) * 0.5;
                 bad_bb.include(pu);
                 bad_bb.include(pv);
                 bad_count += 1;
@@ -2759,7 +2776,7 @@ fn surface_sample_decisive(container: &PolyMesh, probe: &PolyMesh, want_inside: 
     }
     let sp = bb_p.size();
     let p_max = sp.x.max(sp.y).max(sp.z);
-    if !(p_max > 0.0) || !p_max.is_finite() {
+    if !p_max.is_finite() || p_max <= 0.0 {
         return None;
     }
     let mut p_min = p_max;
@@ -2886,7 +2903,7 @@ fn boolean_op_unchecked(
     };
     // Normalize both operands around their combined AABB center whenever the geometry is far
     // from unit scale, far from the origin, or has an extreme part/tool feature ratio.
-    let needs_norm = scale < 0.25 || scale > 8.0 || center.len() > 1e3 || extreme_ratio;
+    let needs_norm = !(0.25..=8.0).contains(&scale) || center.len() > 1e3 || extreme_ratio;
     let (an_buf, bn_buf);
     let (a_ref, b_ref): (&PolyMesh, &PolyMesh) = if needs_norm {
         let inv_scale = 1.0 / scale;

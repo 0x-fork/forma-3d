@@ -222,7 +222,7 @@ fn segment_charts(
                     }
                     let nb_n = chart_avg_n[nb_c].normalized();
                     let d = my_n.dot(nb_n);
-                    if d > absorb_cos && best_nbr.map_or(true, |(_, bd)| d > bd) {
+                    if d > absorb_cos && best_nbr.is_none_or(|(_, bd)| d > bd) {
                         best_nbr = Some((nb_c, d));
                     }
                 }
@@ -457,9 +457,9 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         // Assemble sparse normal equations A^T A x = A^T b for free vertices (u_i, v_i)
         let mut free_map = vec![usize::MAX; n_verts];
         let mut free_verts = Vec::with_capacity(n_verts.saturating_sub(2));
-        for vi in 0..n_verts {
+        for (vi, slot) in free_map.iter_mut().enumerate().take(n_verts) {
             if vi != pin0 && vi != pin1 {
-                free_map[vi] = free_verts.len();
+                *slot = free_verts.len();
                 free_verts.push(vi);
             }
         }
@@ -541,11 +541,9 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
                             if cv.abs() > 1e-14 { terms[n_terms] = (2 * fi + 1, cv); n_terms += 1; }
                         }
                     }
-                    for a in 0..n_terms {
-                        let (ra, va) = terms[a];
+                    for &(ra, va) in &terms[..n_terms] {
                         atb[ra] += va * rhs;
-                        for b in 0..n_terms {
-                            let (cb, vb) = terms[b];
+                        for &(cb, vb) in &terms[..n_terms] {
                             *ata[ra].entry(cb).or_insert(0.0) += va * vb;
                         }
                     }
@@ -567,8 +565,8 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             let mut col_idx = Vec::with_capacity(nf_dof * 8);
             let mut row_val = Vec::with_capacity(nf_dof * 8);
             row_ptr.push(0usize);
-            for r in 0..nf_dof {
-                let mut entries: Vec<(usize, f64)> = ata[r].iter().map(|(&c, &v)| (c, v)).collect();
+            for row in ata.iter().take(nf_dof) {
+                let mut entries: Vec<(usize, f64)> = row.iter().map(|(&c, &v)| (c, v)).collect();
                 entries.sort_unstable_by_key(|&(c, _)| c);
                 for (c, v) in entries {
                     col_idx.push(c);
@@ -1064,9 +1062,8 @@ fn try_pack_single(
             let a = next_free[i];
             if a.w < 1e-6 || a.h < 1e-6 { continue; }
             let mut contained = false;
-            for j in 0..next_free.len() {
+            for (j, &b) in next_free.iter().enumerate() {
                 if i == j { continue; }
-                let b = next_free[j];
                 if a.x >= b.x - 1e-9 && a.y >= b.y - 1e-9
                     && a.x + a.w <= b.x + b.w + 1e-9
                     && a.y + a.h <= b.y + b.h + 1e-9
@@ -1161,7 +1158,7 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
     }
     // Deterministic local 2-opt order swap search for compact chart sets (boosts 5-28 chart meshes!)
     let perm_trials: usize = policy.perm_trials;
-    if n >= 4 && n <= 28 && perm_trials > 0 {
+    if (4..=28).contains(&n) && perm_trials > 0 {
         let mut ord = ord_area.clone();
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n as u64);
         for _ in 0..perm_trials {
@@ -1532,7 +1529,7 @@ fn unwrap_lscm_inner(
                 [a_faces, b_faces]
             };
             for half in halves {
-                for comp in split_connected_components(&half, &face_nbrs) {
+                for comp in split_connected_components(&half, face_nbrs) {
                     pending.push_back((comp, depth + 1));
                 }
             }
@@ -1653,7 +1650,7 @@ fn unwrap_lscm_inner(
                 let mut worst_side = 0.0f64;
                 let mut ok = true;
                 for half in [a_faces, b_faces] {
-                    for comp in split_connected_components(&half, &face_nbrs) {
+                    for comp in split_connected_components(&half, face_nbrs) {
                         let sub = solve_chart_lscm(mesh, &comp);
                         if sub.bad_tris > ch.bad_tris {
                             ok = false;

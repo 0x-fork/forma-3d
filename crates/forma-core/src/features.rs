@@ -246,8 +246,8 @@ fn solve_3x3(mut m: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
         let mut pivot = col;
         let mut best = m[col][col].abs();
-        for r in (col + 1)..3 {
-            let v = m[r][col].abs();
+        for (r, row) in m.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
             if v > best {
                 best = v;
                 pivot = r;
@@ -261,10 +261,11 @@ fn solve_3x3(mut m: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
             b.swap(col, pivot);
         }
         let diag = m[col][col];
+        let pivot_row = m[col];
         for r in (col + 1)..3 {
             let factor = m[r][col] / diag;
-            for c in col..3 {
-                m[r][c] -= factor * m[col][c];
+            for (dst, &src) in m[r][col..3].iter_mut().zip(&pivot_row[col..3]) {
+                *dst -= factor * src;
             }
             b[r] -= factor * b[col];
         }
@@ -993,8 +994,8 @@ fn estimate_wall_thickness(
     diag: f64,
 ) -> Option<WallThicknessReport> {
     let mut tris: Vec<RayTri> = Vec::with_capacity(mesh.faces.len() * 2);
-    for fi in 0..mesh.faces.len() {
-        if !face_valid[fi] {
+    for (fi, &valid) in face_valid.iter().enumerate().take(mesh.faces.len()) {
+        if !valid {
             continue;
         }
         for [a, b, c] in mesh.triangulate_face(fi) {

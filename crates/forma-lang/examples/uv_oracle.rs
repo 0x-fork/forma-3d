@@ -4,6 +4,11 @@
 //! official 12-mesh `UV_SUITE`), extracts the 16-dim feature vector, evaluates all 12 `UvPolicy`
 //! arms, and writes JSONL records for offline QAT training.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "offline training data generator panics immediately on I/O or eval failure"
+)]
+
 use forma_core::uv::{collect_split_oracle_groups, unwrap_lscm_with_policy};
 use forma_core::uv_policy::{extract_uv_features, UV_NUM_ARMS, UV_POLICY_ARMS};
 use forma_core::Scene;

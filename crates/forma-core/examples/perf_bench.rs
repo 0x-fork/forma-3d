@@ -1,6 +1,11 @@
 //! Microsecond-precision kernel benchmark & manifold invariant check.
 //! Run with: cargo run --release -p forma-core --example perf_bench
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "standalone benchmark harness panics immediately on setup failure"
+)]
+
 use forma_core::boolean::BoolOp;
 use forma_core::export::write_glb_bytes;
 use forma_core::invariants::MeshInvariants;

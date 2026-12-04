@@ -30,7 +30,7 @@ pub fn extrude_faces(
     } else {
         let mut s = Vec3::ZERO;
         for &fi in &selected {
-            s = s + mesh.face_normal(fi);
+            s += mesh.face_normal(fi);
         }
         s.normalized()
     };
@@ -47,7 +47,7 @@ pub fn extrude_faces(
     // through it. It is a pocket: subtract the swept prism from the part instead.
     let mut own_normal = Vec3::ZERO;
     for &fi in &selected {
-        own_normal = own_normal + mesh.face_normal(fi) * mesh.face_area(fi);
+        own_normal += mesh.face_normal(fi) * mesh.face_area(fi);
     }
     if offset.dot(own_normal) < 0.0 {
         return extrude_inward_pocket(mesh, &selected, offset, dist, op_id);
@@ -121,12 +121,12 @@ fn extrude_inward_pocket(
         let n = fv.len();
         for i in 0..n {
             let v = fv[i];
-            if !top.contains_key(&v) {
+            top.entry(v).or_insert_with(|| {
                 let t = tool.add_vert(mesh.verts[v]);
                 let b = tool.add_vert(mesh.verts[v] + offset);
-                top.insert(v, t);
                 bot.insert(v, b);
-            }
+                t
+            });
             dir_edges.insert((v, fv[(i + 1) % n]));
         }
     }
@@ -365,7 +365,11 @@ fn simplify_collinear_2d(pts: &[(f64, f64)], rel_eps: f64) -> Vec<(f64, f64)> {
             cur.push(p);
         }
     }
-    if cur.len() > 1 && (cur[0].0 - cur.last().unwrap().0).hypot(cur[0].1 - cur.last().unwrap().1) <= 1e-12 {
+    if cur.len() > 1
+        && cur
+            .last()
+            .is_some_and(|&last| (cur[0].0 - last.0).hypot(cur[0].1 - last.1) <= 1e-12)
+    {
         cur.pop();
     }
     let mut changed = true;
@@ -767,9 +771,12 @@ fn try_bevel_vertical_prism(
     Some((res, min_clamped_d))
 }
 
+type ZPrismRing = (Vec<(f64, f64)>, f64);
+type TaggedZPrismRing<'a> = (Vec<(f64, f64)>, f64, &'a str);
+
 /// Extract ordered horizontal rings `(poly_xy, z)` from bottom face to top face on a Z-prism
 /// (including prisms that already have a top or bottom bevel!). Returns `None` if mesh is not a layered Z-prism.
-fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f64) -> Option<Vec<(Vec<(f64, f64)>, f64)>> {
+fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f64) -> Option<Vec<ZPrismRing>> {
     let bot_raw = &mesh.faces[bot_fi].verts;
     let top_raw = &mesh.faces[top_fi].verts;
     let n = bot_raw.len();
@@ -834,7 +841,7 @@ fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f
             }
             next_ring[nj] = v_up;
         }
-        if next_ring.iter().any(|&x| x == usize::MAX) {
+        if next_ring.contains(&usize::MAX) {
             return None;
         }
         // Mark strip quads visited
@@ -1048,7 +1055,7 @@ fn try_bevel_z_rims(
     };
 
     // Build final ring stack `(poly_xy, z, tag_from_prev)` preserving untouched ends!
-    let mut final_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
+    let mut final_rings: Vec<TaggedZPrismRing<'_>> = Vec::new();
 
     // Determine vertical span available at bottom & top, AND clamp against 2D cap XY inradius!
     let bot_avail = existing[1].1 - existing[0].1;
@@ -1127,7 +1134,7 @@ fn try_bevel_z_rims(
     }
 
     // Deduplicate consecutive rings at virtually identical Z & XY
-    let mut clean_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::with_capacity(final_rings.len());
+    let mut clean_rings: Vec<TaggedZPrismRing<'_>> = Vec::with_capacity(final_rings.len());
     for r in final_rings {
         if let Some(prev) = clean_rings.last() {
             if (prev.1 - r.1).abs() < 1e-7 && is_same_xy(&prev.0, &r.0) {
@@ -1167,7 +1174,12 @@ fn try_bevel_z_rims(
         }
     }
     // Top cap
-    let top_f: SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
+    let top_f: SmallVec<[usize; 4]> = rings
+        .last()
+        .expect("prism bevel produces at least two rings")
+        .iter()
+        .copied()
+        .collect();
     m.add_face(top_f, op_id, Some("top"));
     if let Some(mid) = uniform_mat {
         for f in &mut m.faces {
@@ -1234,14 +1246,14 @@ fn bevel_general_polyhedron(
                     if eff < width - 1e-9 {
                         min_clamped_w = Some(min_clamped_w.map_or(eff, |m| m.min(eff)));
                     }
-                    shift = shift + d_prev * eff;
+                    shift += d_prev * eff;
                 }
                 if e_next_sel {
                     let eff = width.min(l_next * 0.35);
                     if eff < width - 1e-9 {
                         min_clamped_w = Some(min_clamped_w.map_or(eff, |m| m.min(eff)));
                     }
-                    shift = shift + d_next * eff;
+                    shift += d_next * eff;
                 }
                 if shift.len_sq() < 1e-12 {
                     p.lerp(c, 0.1)
@@ -1323,7 +1335,7 @@ fn bevel_general_polyhedron(
         // Order incident corners angularly around average vertex normal
         let mut vn = Vec3::ZERO;
         for &fi in &inc {
-            vn = vn + mesh.face_normal(fi);
+            vn += mesh.face_normal(fi);
         }
         let vn = vn.normalized();
         let u_ax = if vn.x.abs() < 0.9 {
@@ -1396,14 +1408,14 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         let k = f.verts.len();
         let mut sum = Vec3::ZERO;
         for &vi in &f.verts {
-            sum = sum + mesh.verts[vi];
+            sum += mesh.verts[vi];
         }
         let fp = if k > 0 { sum / (k as f64) } else { Vec3::ZERO };
         face_pts.push(fp);
         for i in 0..k {
             let vi = f.verts[i];
             let vj = f.verts[(i + 1) % k];
-            v_face_sum[vi] = v_face_sum[vi] + fp;
+            v_face_sum[vi] += fp;
             v_face_cnt[vi] += 1;
             if vi != vj {
                 let (u, v) = if vi < vj { (vi, vj) } else { (vj, vi) };
@@ -1454,14 +1466,14 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         edge_keys.push(key);
         edge_pts.push(ep);
 
-        v_edge_sum[u] = v_edge_sum[u] + mid;
+        v_edge_sum[u] += mid;
         v_edge_cnt[u] += 1;
-        v_edge_sum[v] = v_edge_sum[v] + mid;
+        v_edge_sum[v] += mid;
         v_edge_cnt[v] += 1;
         if run == 1 || is_sharp_crease {
-            v_bnd_sum[u] = v_bnd_sum[u] + mid;
+            v_bnd_sum[u] += mid;
             v_bnd_cnt[u] += 1;
-            v_bnd_sum[v] = v_bnd_sum[v] + mid;
+            v_bnd_sum[v] += mid;
             v_bnd_cnt[v] += 1;
         }
         i = j;

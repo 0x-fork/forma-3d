@@ -874,7 +874,7 @@ impl Scene {
             found = true;
         }
         if let Some(list) = self.instances.get_mut(name) {
-            let grp_opt = if clean.is_empty() { None } else { Some(clean.clone()) };
+            let grp_opt = if clean.is_empty() { None } else { Some(clean) };
             for inst in list.iter_mut() {
                 inst.group = grp_opt.clone();
             }
@@ -1018,6 +1018,10 @@ impl Scene {
         self.set_part(name, m)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public Scene primitive constructor API"
+    )]
     pub fn add_cone(&mut self, name: &str, r_bot: f64, r_top: f64, h: f64, segs: usize, at: Vec3, axis: char) -> Result<MeshInvariants, SceneError> {
         if !h.is_finite() || h <= 1e-9 || !r_bot.is_finite() || !r_top.is_finite() || r_bot < 0.0 || r_top < 0.0 || r_bot.max(r_top) <= 1e-9 {
             return Err(SceneError::OpFailed(format!(
@@ -1064,6 +1068,10 @@ impl Scene {
         self.set_part(name, m)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public Scene primitive constructor API"
+    )]
     pub fn add_arc_tube(
         &mut self,
         name: &str,
@@ -1239,8 +1247,8 @@ impl Scene {
         if let Some(p) = part_opt {
             return Ok((**self.get_part(p)?).clone());
         }
-        if let Some(last) = self.last_part_name() {
-            return Ok((*self.parts.get(last).unwrap().mesh).clone());
+        if let Some(entry) = self.last_part_name().and_then(|last| self.parts.get(last)) {
+            return Ok((*entry.mesh).clone());
         }
         self.merged_scene_mesh()
     }
@@ -1254,8 +1262,7 @@ impl Scene {
             export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
             return Ok(entry.inv.clone());
         }
-        if let Some(last) = self.last_part_name() {
-            let entry = self.parts.get(last).unwrap();
+        if let Some(entry) = self.last_part_name().and_then(|last| self.parts.get(last)) {
             export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
             return Ok(entry.inv.clone());
         }
@@ -1462,7 +1469,7 @@ impl Scene {
 
         // Pairwise assembly contact graph (bounded to <= 64 parts to keep lint < 5 ms).
         let mut contacts: Vec<PartContact> = Vec::new();
-        if total_parts >= 2 && total_parts <= 64 {
+        if (2..=64).contains(&total_parts) {
             let entries: Vec<(&String, &Arc<CachedPart>)> = self.parts.iter().collect();
             for i in 0..entries.len() {
                 for j in (i + 1)..entries.len() {

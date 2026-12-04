@@ -187,6 +187,10 @@ impl EdgeSelector {
         out
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal edge-selector predicate receiving precomputed mesh bounds"
+    )]
     fn matches(
         &self,
         mesh: &PolyMesh,

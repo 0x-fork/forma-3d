@@ -85,11 +85,16 @@ fn drill_seeded(seed: u64, holes: usize, faces: &[usize]) {
             2 => rod(ALONG_Y, Vec3::new(u, -0.5, v)),
             _ => rod(ALONG_X, Vec3::new(17.5, u, v)),
         };
-        part = boolean_op(&part, &tool, BoolOp::Difference, None, 0).unwrap();
+        part = boolean_op(&part, &tool, BoolOp::Difference, None, 0)
+            .expect("boolean difference succeeds");
         k += 1;
         let inv = MeshInvariants::compute(&part);
         let want = expected - k as f64 * hole;
-        assert!(inv.is_valid_solid(), "seed {seed}, hole {k} {:?}: {inv:?}", taken.last().unwrap());
+        assert!(
+            inv.is_valid_solid(),
+            "seed {seed}, hole {k} {:?}: {inv:?}",
+            taken.last().expect("taken has current hole")
+        );
         assert!((inv.volume - want).abs() < 1e-6 * want, "seed {seed}, hole {k}: volume {} not {want}", inv.volume);
     }
 }
