@@ -295,3 +295,213 @@ fn remove_part_keeps_last_modified_on_remaining_part_and_step_triangulates_nonpl
     assert!(!step.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))"));
     assert!(step.contains("CLOSED_SHELL"));
 }
+
+#[test]
+fn reserved_constant_assignment_rejected_and_bare_selector_last_assignment_diagnosed() {
+    // 1. Assigning to `pi` / `PI` / `true` / `false` must fail cleanly instead of creating an unreferenceable part
+    for name in ["pi", "PI", "true", "false"] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let err = eval_script(&mut s, Dialect::Pipe, &format!("{name} = box(2,2,1)")).unwrap_err();
+        assert!(
+            err.contains("cannot assign to built-in constant"),
+            "expected built-in constant error for '{name}', got: {err}"
+        );
+    }
+
+    // 2. Final assignment `result = all` under strict mode fails loudly instead of exporting `knob`
+    let mut s_strict = Scene::new();
+    s_strict.strict_manifold = true;
+    let err = eval_script(
+        &mut s_strict,
+        Dialect::Pipe,
+        "body = box(2,2,1)\nknob = sphere(0.3) | move(0,0,1)\nresult = all",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("selector keyword 'all'") && err.contains("knob"),
+        "expected selector assignment error, got: {err}"
+    );
+
+    // 3. Under non-strict mode, final bare selector assignment warns clearly
+    let mut s_lax = Scene::new();
+    s_lax.strict_manifold = false;
+    let obs = eval_script(
+        &mut s_lax,
+        Dialect::Pipe,
+        "body = box(2,2,1)\nknob = sphere(0.3) | move(0,0,1)\nresult = all",
+    )
+    .unwrap();
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("selector keyword 'all'")),
+        "expected selector warning, got: {:?}",
+        obs.warnings
+    );
+
+    // 4. Intermediate bare selector variable followed by real mesh assignment still works cleanly
+    let mut s_ok = Scene::new();
+    s_ok.strict_manifold = true;
+    let obs_ok = eval_script(
+        &mut s_ok,
+        Dialect::Pipe,
+        "sel = vertical\np = box(2,2,1) | bevel(sel, 0.2)",
+    )
+    .unwrap();
+    assert!(obs_ok.ok);
+}
+
+#[test]
+fn issue_80_subsurfed_loft_add_cone_left_and_right_valid_solids() {
+    use forma_core::boolean::has_self_intersections;
+
+    let case_a = r#"
+def egg(cz, rz, ry, n=14) = [(-cz - rz * cos(2 * pi * i / n), ry * sin(2 * pi * i / n)) for i in range(n)]
+_s = loft([(-0.64, egg(0.58, 0.08, 0.07)), (-0.57, egg(0.57, 0.20, 0.17)), (-0.40, egg(0.57, 0.26, 0.23)), (-0.15, egg(0.58, 0.28, 0.26))], segs=14) | rot(0, 90, 0) | subsurf(1)
+left = _s | add(cone(0.05, 0.11, 0.44, segs=10, z0=0.08, at=(-0.43, -0.15, 0)))
+right = _s | add(cone(0.05, 0.11, 0.44, segs=10, z0=0.08, at=(-0.43, 0.15, 0)))
+"#;
+    let case_b = r#"
+def egg(cz, rz, ry, n=14) = [(-cz - rz * cos(2 * pi * i / n), ry * sin(2 * pi * i / n)) for i in range(n)]
+_s = loft([(-0.15, egg(0.55, 0.29, 0.26)), (0.08, egg(0.58, 0.32, 0.27)), (0.24, egg(0.60, 0.33, 0.26)), (0.38, egg(0.59, 0.29, 0.23)), (0.48, egg(0.56, 0.20, 0.17))], segs=14) | rot(0, 90, 0) | subsurf(1)
+left = _s | add(cone(0.045, 0.085, 0.40, segs=12, z0=0.08, at=(0.27, -0.13, 0)))
+right = _s | add(cone(0.045, 0.085, 0.40, segs=12, z0=0.08, at=(0.27, 0.13, 0)))
+"#;
+
+    for (label, script) in [("case_a_hole", case_a), ("case_b_flip", case_b)] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, script)
+            .unwrap_or_else(|e| panic!("issue #80 {label} failed in strict mode: {e}"));
+        let left = s.get_part("left").expect("left part");
+        let right = s.get_part("right").expect("right part");
+        let inv_l = MeshInvariants::compute(left);
+        let inv_r = MeshInvariants::compute(right);
+        assert!(inv_l.is_valid_solid() && inv_l.genus == 0 && !has_self_intersections(left), "{label} left: {inv_l:?}");
+        assert!(inv_r.is_valid_solid() && inv_r.genus == 0 && !has_self_intersections(right), "{label} right: {inv_r:?}");
+        assert!(
+            (inv_l.volume - inv_r.volume).abs() < 1e-4,
+            "{label} mirror volumes diverged: left={} right={}",
+            inv_l.volume,
+            inv_r.volume
+        );
+    }
+}
+
+#[test]
+fn issue_116_lattice_mast_crossing_box_and_tube_beams() {
+    use forma_core::boolean::has_self_intersections;
+
+    fn gen_mast(tiers: usize, use_tube: bool) -> String {
+        let t = 0.6_f64;
+        let a = 5.0_f64;
+        let h = 8.0_f64;
+        let fmt = |v: f64| {
+            let s = format!("{v:.4}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        let mut parts: Vec<String> = Vec::with_capacity(4 + 12 * tiers);
+        for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)] {
+            parts.push(format!(
+                "box({}, {}, {}, at=({}, {}, 0), z0=0)",
+                fmt(t),
+                fmt(t),
+                fmt(tiers as f64 * h),
+                fmt(sx * a),
+                fmt(sy * a)
+            ));
+        }
+        let diag_len = (2.0 * a).hypot(h);
+        let ang = h.atan2(2.0 * a).to_degrees();
+        for k in 0..tiers {
+            let zc = (k as f64) * h + h / 2.0;
+            for face in 0..4 {
+                let turn = 90 * face;
+                for s in [1.0, -1.0] {
+                    if use_tube {
+                        parts.push(format!(
+                            "tube([({}, {}, {}), ({}, {}, {})], r={}) | rot(0, 0, {})",
+                            fmt(-a),
+                            fmt(a),
+                            fmt(zc - s * h / 2.0),
+                            fmt(a),
+                            fmt(a),
+                            fmt(zc + s * h / 2.0),
+                            fmt(t / 2.0),
+                            turn
+                        ));
+                    } else {
+                        parts.push(format!(
+                            "box({}, {}, {}, at=(0, 0, 0), rot=(0, {}, 0)) | move(0, {}, {}) | rot(0, 0, {})",
+                            fmt(diag_len),
+                            fmt(t),
+                            fmt(t),
+                            fmt(s * ang),
+                            fmt(a),
+                            fmt(zc),
+                            turn
+                        ));
+                    }
+                }
+                parts.push(format!(
+                    "box({}, {}, {}, at=(0, {}, {})) | rot(0, 0, {})",
+                    fmt(2.0 * a),
+                    fmt(t),
+                    fmt(t),
+                    fmt(a),
+                    fmt((k + 1) as f64 * h),
+                    turn
+                ));
+            }
+        }
+        let mut out: Vec<String> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("_b{i} = {p}"))
+            .collect();
+        let mut chain = String::from("mast = _b0");
+        for i in 1..parts.len() {
+            chain.push_str(&format!(" | add(_b{i})"));
+        }
+        out.push(chain);
+        out.join("\n")
+    }
+
+    // Box-brace lattice masts: 3 tiers (40 beams), 6 tiers (76 beams), 12 tiers (148 beams)
+    let mut prev_vol: Option<(usize, f64)> = None;
+    for (tiers, expected_genus) in [(3usize, 45i64), (6, 93), (12, 189)] {
+        let script = gen_mast(tiers, false);
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, &script)
+            .unwrap_or_else(|e| panic!("box mast tiers={tiers} failed under strict: {e}"));
+        let mast = s.get_part("mast").expect("mast part");
+        let inv = MeshInvariants::compute(mast);
+        assert!(
+            inv.is_valid_solid() && inv.genus == expected_genus && !has_self_intersections(mast),
+            "box mast tiers={tiers} invalid: {inv:?}"
+        );
+        if let Some((prev_t, pv)) = prev_vol {
+            let per_tier = (inv.volume - pv) / ((tiers - prev_t) as f64);
+            assert!(
+                (per_tier - 57.6556).abs() < 0.05,
+                "box mast volume per tier drifted: {per_tier:.4} (tiers {prev_t}->{tiers})"
+            );
+        }
+        prev_vol = Some((tiers, inv.volume));
+    }
+
+    // Tube-brace lattice masts: 3 tiers (40 beams) and 12 tiers (148 beams)
+    for (tiers, expected_genus) in [(3usize, 45i64), (12, 189)] {
+        let script = gen_mast(tiers, true);
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, &script)
+            .unwrap_or_else(|e| panic!("tube mast tiers={tiers} failed under strict: {e}"));
+        let mast = s.get_part("mast").expect("mast part");
+        let inv = MeshInvariants::compute(mast);
+        assert!(
+            inv.is_valid_solid() && inv.genus == expected_genus && !has_self_intersections(mast),
+            "tube mast tiers={tiers} invalid: {inv:?}"
+        );
+    }
+}

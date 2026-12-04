@@ -21,18 +21,19 @@ Connect `forma-mcp` (native binary) or `npx -y -p forma-3d forma-3d-mcp` (zero-i
   }
 }
 ```
-Exposed tools (4 tools, 721 `o200k` tokens total):
-- `eval` — Run transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a ~100-token spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags). Scalar variables persist across `eval` calls (and roll back with `tx`).
-- `inspect` — Read current scene invariants and bounding boxes without mutating state (or pass `topic: "deform"|"curves"|"uv"|"remesh"|"scene"` for on-demand domain specs).
+Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional `--log <path>` JSONL session journal):
+- `eval` — Run transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a delta-first spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags; collapses unchanged healthy parts on >2-part edits and reports `sync:` staleness when prior renders/exports are outdated). Pass `out: ["preview.png", "scene.glb"]` (plus `scene`, `size`, `view`) to build, render, and export in **1 turn**.
+- `inspect` — Read scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic craftsmanship lint + pairwise contact graph (`lint: true`), or load domain specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"`).
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
-- `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (4-view studio), or `.blend` (via local Blender bridge); pass `scene: true` to export/render **all named scene parts together** (`.glb`, `.blend`, `.png`, or `.svg`).
+- `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), or `.blend` (via local Blender bridge); supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad|front|back|right|left|top|iso"`.
 
 ### Option B — CLI (single-shot Unix pipes)
 Use either the compiled native binary (`forma`) or the cross-platform npm CLI (`npx -y forma-3d`):
 ```bash
 forma spec                                       # Print ~485-token language reference
 forma spec --gbnf                                # Print GBNF grammar for constrained decoding
-forma eval --strict --scene \
+forma lint --json script.forma                   # Deterministic Layer A lint + contact graph
+forma eval --strict --critique --scene \
   --out scene.glb \
   --render preview.png \
   --draw blueprint.svg <<'EOF'
