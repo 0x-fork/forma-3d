@@ -253,19 +253,26 @@ impl Scene {
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk,
     /// with an optional explicit `yup` override for `.glb` imports.
     pub fn load_asset_mesh_with_opts(&self, path_or_key: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
-        if let Some(bytes) = self.assets.get(path_or_key) {
-            let ext = Path::new(path_or_key)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("glb");
-            return crate::import::import_mesh_bytes_with_opts(bytes, ext, yup);
-        }
-        if !self.allow_fs_import {
+        let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
+        let mut mesh = if let Some(bytes) = self.assets.get(path_or_key) {
+            crate::import::import_mesh_bytes_with_opts(bytes, ext.unwrap_or("glb"), yup)?
+        } else if !self.allow_fs_import {
             return Err(format!(
                 "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
             ));
+        } else {
+            crate::import::import_mesh_with_opts(Path::new(path_or_key), yup)?
+        };
+        // glTF positions are always metres (and `.glb` export scales to
+        // metres), so convert them back to the scene unit. `.obj`/`.stl`
+        // carry no unit and are read as model units, matching their export.
+        let is_glb = ext.map_or(self.assets.contains_key(path_or_key), |e| e.eq_ignore_ascii_case("glb"));
+        let k = self.unit.meters_per_unit();
+        if is_glb && k != 1.0 {
+            let s = 1.0 / k;
+            mesh.scale(Vec3::new(s, s, s));
         }
-        crate::import::import_mesh_with_opts(Path::new(path_or_key), yup)
+        Ok(mesh)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
