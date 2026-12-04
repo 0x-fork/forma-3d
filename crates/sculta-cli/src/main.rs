@@ -16,6 +16,8 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
 
+mod camera;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
@@ -39,6 +41,8 @@ fn print_help() {
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
+           --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
+                                 and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
@@ -258,6 +262,8 @@ fn main() {
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
+    let mut camera_path = None;
+    let mut preset_option = false;
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -315,7 +321,15 @@ fn main() {
                 draw_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--camera" if is_render_cmd => {
+                camera_path = Some(PathBuf::from(args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("ERR: --camera requires a JSON file");
+                    process::exit(2)
+                })));
+                i += 2;
+            }
             "--size" => {
+                preset_option = true;
                 if i + 1 >= args.len() {
                     eprintln!("ERR: --size requires pixel integer");
                     process::exit(2);
@@ -331,6 +345,7 @@ fn main() {
                 i += 2;
             }
             "--view" => {
+                preset_option = true;
                 if i + 1 >= args.len() {
                     eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso)");
                     process::exit(2);
@@ -426,6 +441,10 @@ fn main() {
         eprintln!("ERR: `sculta render` requires `--out preview.png`");
         process::exit(2);
     }
+    if preset_option && camera_path.is_some() {
+        eprintln!("ERR: --camera supplies both view and image dimensions");
+        process::exit(2)
+    }
     if is_draw_cmd && draw_path.is_none() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
@@ -495,7 +514,9 @@ fn main() {
                 }
             }
             if let Some(ref png) = render_path {
-                let res = if export_scene {
+                let res = if let Some(ref path) = camera_path {
+                    camera::render(&scene, export_scene, path, png)
+                } else if export_scene {
                     scene.render_preview_scene_view(png, render_size, &render_view)
                 } else {
                     scene.render_preview_view(png, None, render_size, &render_view)
