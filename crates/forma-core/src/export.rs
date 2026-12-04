@@ -118,6 +118,13 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
 
     let has_mats = !mesh.materials.is_empty();
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
+    let mut group_has_uvs = vec![false; num_groups];
+    for f in &mesh.faces {
+        if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
+            let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
+            group_has_uvs[gid] = true;
+        }
+    }
     let corner_normals = mesh.compute_corner_normals();
 
     type WeldKey = ([i64; 3], [i64; 3], [u32; 2]);
@@ -146,6 +153,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
         let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
+        let emit_group_uvs = group_has_uvs[gid];
         let grp = &mut groups[gid];
         let has_face_uvs = f.uvs.len() == f.verts.len();
         let cn = &corner_normals[fi];
@@ -174,17 +182,26 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                 let v = mesh.verts[vi] * scale;
                 let p = conv(v);
                 let n = normalize_f32_unit(conv(cn[ci]), fallback_n, yup);
-                let uv = if has_face_uvs {
-                    let u = f.uvs[ci];
-                    [
-                        if u[0].is_finite() { u[0] } else { 0.0 },
-                        if u[1].is_finite() { u[1] } else { 0.0 },
-                    ]
+                let uv_opt = if emit_group_uvs {
+                    let uv = if has_face_uvs {
+                        let u = f.uvs[ci];
+                        [
+                            if u[0].is_finite() { u[0] } else { 0.0 },
+                            if u[1].is_finite() { u[1] } else { 0.0 },
+                        ]
+                    } else {
+                        triplanar_uv(v, proj_n)
+                    };
+                    Some(uv)
                 } else {
-                    triplanar_uv(v, proj_n)
+                    None
                 };
                 let uv_bits = |x: f32| -> u32 {
                     if x == 0.0 { 0 } else { x.to_bits() }
+                };
+                let uv_key = match uv_opt {
+                    Some(uv) => [uv_bits(uv[0]), uv_bits(uv[1])],
+                    None => [0, 0],
                 };
                 let key = (
                     [
@@ -197,7 +214,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                         (n[1] as f64 * 1e4).round() as i64,
                         (n[2] as f64 * 1e4).round() as i64,
                     ],
-                    [uv_bits(uv[0]), uv_bits(uv[1])],
+                    uv_key,
                 );
                 let idx = *grp.cache.entry(key).or_insert_with(|| {
                     let id = grp.positions.len() as u32;
@@ -207,7 +224,9 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     }
                     grp.positions.push(p);
                     grp.normals.push(n);
-                    grp.uvs.push(uv);
+                    if let Some(uv) = uv_opt {
+                        grp.uvs.push(uv);
+                    }
                     id
                 });
                 tri_idx[slot] = idx;
@@ -251,7 +270,7 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Resu
 
     let est_bytes: usize = prims
         .iter()
-        .map(|p| p.positions.len() * 32 + p.indices.len() * 4 + 16)
+        .map(|p| p.positions.len() * if p.uvs.is_empty() { 24 } else { 32 } + p.indices.len() * 4 + 16)
         .sum();
     let mut bin = Vec::with_capacity(est_bytes);
     let mut bviews_json = String::new();
@@ -280,12 +299,17 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Resu
         }
         let nrm_blen = p.normals.len() * 12;
 
-        let uv_off = bin.len();
-        for uv in &p.uvs {
-            bin.extend_from_slice(&uv[0].to_le_bytes());
-            bin.extend_from_slice(&uv[1].to_le_bytes());
-        }
-        let uv_blen = p.uvs.len() * 8;
+        let has_uvs = !p.uvs.is_empty();
+        let uv_slice = if has_uvs {
+            let uv_off = bin.len();
+            for uv in &p.uvs {
+                bin.extend_from_slice(&uv[0].to_le_bytes());
+                bin.extend_from_slice(&uv[1].to_le_bytes());
+            }
+            Some((uv_off, p.uvs.len() * 8))
+        } else {
+            None
+        };
 
         let idx_off = bin.len();
         let use_u16 = p.positions.len() < u16::MAX as usize;
@@ -309,32 +333,65 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Resu
             accs_json.push(',');
             prims_json.push(',');
         }
-        let (pos_bv, nrm_bv, uv_bv, idx_bv) = (bv_idx, bv_idx + 1, bv_idx + 2, bv_idx + 3);
-        let (pos_acc, nrm_acc, uv_acc, idx_acc) = (acc_idx, acc_idx + 1, acc_idx + 2, acc_idx + 3);
-        bv_idx += 4;
-        acc_idx += 4;
+        let pos_bv = bv_idx;
+        let pos_acc = acc_idx;
+        let nrm_bv = bv_idx + 1;
+        let nrm_acc = acc_idx + 1;
+        bv_idx += 2;
+        acc_idx += 2;
 
         bviews_json.push_str(&format!(
-            r#"{{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_blen},"target":34962}},{{"buffer":0,"byteOffset":{nrm_off},"byteLength":{nrm_blen},"target":34962}},{{"buffer":0,"byteOffset":{uv_off},"byteLength":{uv_blen},"target":34962}},{{"buffer":0,"byteOffset":{idx_off},"byteLength":{idx_blen},"target":34963}}"#
+            r#"{{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_blen},"target":34962}},{{"buffer":0,"byteOffset":{nrm_off},"byteLength":{nrm_blen},"target":34962}}"#
         ));
         accs_json.push_str(&format!(
-            r#"{{"bufferView":{pos_bv},"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":{nrm_bv},"componentType":5126,"count":{},"type":"VEC3"}},{{"bufferView":{uv_bv},"componentType":5126,"count":{},"type":"VEC2"}},{{"bufferView":{idx_bv},"componentType":{idx_ctype},"count":{},"type":"SCALAR"}}"#,
+            r#"{{"bufferView":{pos_bv},"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":{nrm_bv},"componentType":5126,"count":{},"type":"VEC3"}}"#,
             p.positions.len(),
             p.bmin[0], p.bmin[1], p.bmin[2],
             p.bmax[0], p.bmax[1], p.bmax[2],
             p.normals.len(),
-            p.uvs.len(),
+        ));
+
+        let uv_acc_opt = if let Some((uv_off, uv_blen)) = uv_slice {
+            let uv_bv = bv_idx;
+            let uv_acc = acc_idx;
+            bv_idx += 1;
+            acc_idx += 1;
+            bviews_json.push_str(&format!(
+                r#",{{"buffer":0,"byteOffset":{uv_off},"byteLength":{uv_blen},"target":34962}}"#
+            ));
+            accs_json.push_str(&format!(
+                r#",{{"bufferView":{uv_bv},"componentType":5126,"count":{},"type":"VEC2"}}"#,
+                p.uvs.len(),
+            ));
+            Some(uv_acc)
+        } else {
+            None
+        };
+
+        let idx_bv = bv_idx;
+        let idx_acc = acc_idx;
+        bv_idx += 1;
+        acc_idx += 1;
+        bviews_json.push_str(&format!(
+            r#",{{"buffer":0,"byteOffset":{idx_off},"byteLength":{idx_blen},"target":34963}}"#
+        ));
+        accs_json.push_str(&format!(
+            r#",{{"bufferView":{idx_bv},"componentType":{idx_ctype},"count":{},"type":"SCALAR"}}"#,
             p.indices.len(),
         ));
 
+        let attrs = match uv_acc_opt {
+            Some(uv_acc) => format!(r#"{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"TEXCOORD_0":{uv_acc}}}"#),
+            None => format!(r#"{{"POSITION":{pos_acc},"NORMAL":{nrm_acc}}}"#),
+        };
         if has_mats {
             prims_json.push_str(&format!(
-                r#"{{"attributes":{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"TEXCOORD_0":{uv_acc}}},"indices":{idx_acc},"material":{},"mode":4}}"#,
+                r#"{{"attributes":{attrs},"indices":{idx_acc},"material":{},"mode":4}}"#,
                 p.gid
             ));
         } else {
             prims_json.push_str(&format!(
-                r#"{{"attributes":{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"TEXCOORD_0":{uv_acc}}},"indices":{idx_acc},"mode":4}}"#,
+                r#"{{"attributes":{attrs},"indices":{idx_acc},"mode":4}}"#,
             ));
         }
     }
@@ -454,12 +511,16 @@ pub fn write_scene_glb_bytes_with_unit(
                 let nrm_acc = accessors.len();
                 accessors.push(serde_json::json!({"bufferView":nrm_bv,"componentType":5126,"count":p.normals.len(),"type":"VEC3"}));
 
-                let uv_off = bin.len();
-                for uv in &p.uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
-                let uv_bv = bviews.len();
-                bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":p.uvs.len()*8,"target":34962}));
-                let uv_acc = accessors.len();
-                accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":p.uvs.len(),"type":"VEC2"}));
+                let mut attrs = serde_json::json!({"POSITION": pos_acc, "NORMAL": nrm_acc});
+                if !p.uvs.is_empty() {
+                    let uv_off = bin.len();
+                    for uv in &p.uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
+                    let uv_bv = bviews.len();
+                    bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":p.uvs.len()*8,"target":34962}));
+                    let uv_acc = accessors.len();
+                    accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":p.uvs.len(),"type":"VEC2"}));
+                    attrs["TEXCOORD_0"] = serde_json::json!(uv_acc);
+                }
 
                 let ioff = bin.len();
                 let use_u16 = p.positions.len() < u16::MAX as usize;
@@ -477,7 +538,7 @@ pub fn write_scene_glb_bytes_with_unit(
                 accessors.push(serde_json::json!({"bufferView":ibv,"componentType":ictype,"count":p.indices.len(),"type":"SCALAR"}));
 
                 let mut prim = serde_json::json!({
-                    "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc},
+                    "attributes": attrs,
                     "indices": iacc,
                     "mode": 4
                 });
@@ -553,7 +614,8 @@ pub fn write_scene_glb_bytes_with_unit(
 }
 
 /// Export a PolyMesh to binary glTF 2.0 (.glb) with flat/smooth normals,
-/// automatic triplanar or unwrapped `TEXCOORD_0` UVs, and optional per-face PBR `materials`.
+/// optional explicit `TEXCOORD_0` UVs (omitted when no UVs exist so smooth `(POSITION, NORMAL)` vertices weld cleanly),
+/// and optional per-face PBR `materials`.
 /// Note: `yup = true` emits glTF 2.0 spec-compliant Y-up coordinates (`(x,y,z) -> (x,z,-y)`).
 pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> {
     write_glb_with_unit(mesh, path, yup, Unit::Meter)
