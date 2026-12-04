@@ -174,11 +174,64 @@ section(flange, 0.0)
     badFlagCode = err.status;
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
-  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict, --unit mm, exit codes, .glb/.png/.svg)");
+
+  // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1)
+  let strictFailCode = 0;
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = torus(0.5, 1)\n", stdio: "pipe" });
+  } catch (err) {
+    strictFailCode = err.status;
+  }
+  assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
+
+  let syntaxErrCode = 0;
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = box(1,\n", stdio: "pipe" });
+  } catch (err) {
+    syntaxErrCode = err.status;
+  }
+  assert.equal(syntaxErrCode, 1, "syntax error must exit with code 1");
+
+  // Issue #58: --scene renders & draws all named parts, and --view selects single-angle camera
+  const twoPartCode = "a = box(1, 1, 1)\nb = sphere(0.5) | move(3, 0, 0)\n";
+  const singlePng = join(tmp, "single.png");
+  const singleSvg = join(tmp, "single.svg");
+  const scenePng = join(tmp, "scene.png");
+  const sceneIsoPng = join(tmp, "scene-iso.png");
+  const sceneSvg = join(tmp, "scene.svg");
+  execFileSync(
+    process.execPath,
+    [cli, "eval", "--strict", "--render", singlePng, "--draw", singleSvg],
+    { input: twoPartCode, encoding: "utf-8" }
+  );
+  execFileSync(
+    process.execPath,
+    [cli, "eval", "--strict", "--scene", "--render", scenePng, "--draw", sceneSvg],
+    { input: twoPartCode, encoding: "utf-8" }
+  );
+  execFileSync(
+    process.execPath,
+    [cli, "render", "--scene", "--size", "256", "--view", "iso", "--out", sceneIsoPng],
+    { input: twoPartCode, encoding: "utf-8" }
+  );
+  const singleSvgText = readFileSync(singleSvg, "utf-8");
+  const sceneSvgText = readFileSync(sceneSvg, "utf-8");
+  assert.ok(singleSvgText.includes("1.000 m"), "single-part SVG should span only sphere (1.000 m)");
+  assert.ok(sceneSvgText.includes("4.000 m"), "scene SVG must span both box and shifted sphere (4.000 m)");
+  const singlePngBytes = readFileSync(singlePng);
+  const scenePngBytes = readFileSync(scenePng);
+  const sceneIsoBytes = readFileSync(sceneIsoPng);
+  assert.ok(!singlePngBytes.equals(scenePngBytes), "--scene --render PNG must differ from single-part PNG");
+  assert.equal(sceneIsoBytes[0], 0x89);
+  assert.equal(sceneIsoBytes[1], 0x50);
+  const topViewBytes = await renderPng(twoPartCode, 128, { scene: true, view: "top", strict: true });
+  assert.equal(topViewBytes[0], 0x89);
+  assert.equal(topViewBytes[1], 0x50);
+  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict, --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
 
   // 3. Test every recipe inside SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103)
   const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
-  const recipes = [...skillMd.matchAll(/```forma\n([\s\S]*?)\n```/g)].map((m) => m[1]);
+  const recipes = [...skillMd.matchAll(/```forma\r?\n([\s\S]*?)\r?\n```/g)].map((m) => m[1]);
   assert.equal(recipes.length, 5, "SKILL.md has 5 recipes");
   const docsReadme = readFileSync(join(ROOT, "docs", "README.md"), "utf-8");
   assert.ok(docsReadme.includes("five smoke-tested `Forma-Pipe` recipes"), "docs/README.md recipe count matches SKILL.md");

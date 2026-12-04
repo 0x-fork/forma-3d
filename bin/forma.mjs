@@ -18,9 +18,9 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--draw blueprint.svg] [file|-]\n` +
-      `  forma-3d render [--size 512] --out preview.png [file|-]\n` +
-      `  forma-3d draw --out blueprint.svg [file|-]\n` +
+      `  forma-3d eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n` +
+      `  forma-3d render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n` +
+      `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
       `  forma-3d spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n` +
       `  forma-3d mcp\n` +
       `  forma-3d version | --version | -V\n\n` +
@@ -114,6 +114,7 @@ async function main() {
   let renderPath = null;
   let drawPath = null;
   let renderSize = 512;
+  let renderView = "quad";
   let inFile = null;
 
   for (let i = 1; i < args.length; i++) {
@@ -138,6 +139,8 @@ async function main() {
         usageErr(`invalid --size '${raw}': expected positive integer`);
       }
       renderSize = parsed;
+    } else if (a === "--view") {
+      renderView = requireVal(args, i++, a, "value (quad|front|back|right|left|top|iso)");
     } else if (a === "--strict") {
       strict = true;
     } else if (a === "--no-strict") {
@@ -191,10 +194,14 @@ async function main() {
       }
     }
     if (renderPath) {
-      await writeFile(renderPath, session.exportBytes("png", { size: renderSize }));
+      const pngBytes = exportScene
+        ? session.exportScenePngBytes(renderSize, renderView)
+        : session.exportBytes("png", { size: renderSize, view: renderView });
+      await writeFile(renderPath, pngBytes);
     }
     if (drawPath) {
-      await writeFile(drawPath, session.exportBytes("svg"));
+      const svgData = exportScene ? session.exportSceneSvg() : session.exportBytes("svg");
+      await writeFile(drawPath, svgData);
     }
 
     if (asJson) {
@@ -211,6 +218,9 @@ async function main() {
       process.stdout.write(JSON.stringify({ ok: false, error: msg }) + "\n");
     } else {
       process.stderr.write(`ERR: ${msg}\n`);
+    }
+    if (strict && msg.includes("invariant violation on '")) {
+      process.exit(3);
     }
     process.exit(1);
   } finally {

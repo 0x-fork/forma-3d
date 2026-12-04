@@ -839,13 +839,21 @@ impl Scene {
     pub fn bevel(&mut self, target: &str, sel: &EdgeSelector, width: f64, segments: usize) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::bevel_edges(&m, sel, width, segments, op).map_err(SceneError::OpFailed)?;
+        let (res, warn) = ops::bevel_edges_with_warning(&m, sel, width, segments, op).map_err(SceneError::OpFailed)?;
+        if let Some(msg) = warn {
+            self.push_warning(msg);
+        }
         self.set_part(target, res)
     }
 
     pub fn subsurf(&mut self, target: &str, levels: usize) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
+        if levels > 4 {
+            self.push_warning(format!(
+                "subsurf: levels={levels} clamped to 4 (supported range 0..=4)"
+            ));
+        }
         let res = ops::subsurf_catmull_clark(&m, levels, op);
         self.set_part(target, res)
     }

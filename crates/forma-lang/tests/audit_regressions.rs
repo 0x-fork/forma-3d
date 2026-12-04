@@ -297,6 +297,79 @@ fn remove_part_keeps_last_modified_on_remaining_part_and_step_triangulates_nonpl
 }
 
 #[test]
+fn issue_83_subsurf_levels_and_bevel_width_emit_clamp_warnings() {
+    // 1. subsurf(levels > 4) warns; levels <= 4 does not
+    let mut s_ok = Scene::new();
+    s_ok.strict_manifold = true;
+    let obs_ok = eval_script(&mut s_ok, Dialect::Pipe, "s4 = box(1, 1, 1) | subsurf(4)").unwrap();
+    assert!(obs_ok.warnings.is_empty(), "subsurf(4) should not warn: {:?}", obs_ok.warnings);
+
+    let mut s_hi = Scene::new();
+    s_hi.strict_manifold = true;
+    let obs_hi = eval_script(&mut s_hi, Dialect::Pipe, "s9 = box(1, 1, 1) | subsurf(9)").unwrap();
+    assert!(
+        obs_hi.warnings.iter().any(|w| w.contains("subsurf: levels=9 clamped to 4")),
+        "expected subsurf clamp warning, got {:?}",
+        obs_hi.warnings
+    );
+
+    // 2. bevel(all, w) oversized width on unit cube warns
+    let mut b_all = Scene::new();
+    b_all.strict_manifold = true;
+    let obs_all = eval_script(&mut b_all, Dialect::Pipe, "b8 = box(1, 1, 1) | bevel(all, 0.8)").unwrap();
+    assert!(
+        obs_all.warnings.iter().any(|w| w.contains("bevel: width=0.8 clamped to")),
+        "expected bevel(all) width clamp warning, got {:?}",
+        obs_all.warnings
+    );
+
+    // 3. bevel(top_rim, w) warns when clamped, clean when within range
+    let mut c_ok = Scene::new();
+    c_ok.strict_manifold = true;
+    let obs_c_ok = eval_script(&mut c_ok, Dialect::Pipe, "c05 = cyl(1, 2) | bevel(top_rim, 0.5, segs=3)").unwrap();
+    assert!(obs_c_ok.warnings.is_empty(), "bevel(top_rim, 0.5) should not warn: {:?}", obs_c_ok.warnings);
+
+    let mut c_hi = Scene::new();
+    c_hi.strict_manifold = true;
+    let obs_c_hi = eval_script(&mut c_hi, Dialect::Pipe, "c15 = cyl(1, 2) | bevel(top_rim, 1.5, segs=3)").unwrap();
+    assert!(
+        obs_c_hi.warnings.iter().any(|w| w.contains("bevel: width=1.5 clamped to")),
+        "expected bevel(top_rim) width clamp warning, got {:?}",
+        obs_c_hi.warnings
+    );
+
+    // 4. bevel(vertical, w) warns when clamped, clean when within range
+    let mut v_ok = Scene::new();
+    v_ok.strict_manifold = true;
+    let obs_v_ok = eval_script(&mut v_ok, Dialect::Pipe, "v = box(1, 1, 1) | bevel(vertical, 0.2, segs=2)").unwrap();
+    assert!(obs_v_ok.warnings.is_empty(), "bevel(vertical, 0.2) should not warn: {:?}", obs_v_ok.warnings);
+
+    let mut v_hi = Scene::new();
+    v_hi.strict_manifold = true;
+    let obs_v_hi = eval_script(&mut v_hi, Dialect::Pipe, "v = box(1, 1, 1) | bevel(vertical, 0.8, segs=2)").unwrap();
+    assert!(
+        obs_v_hi.warnings.iter().any(|w| w.contains("bevel: width=0.8 clamped to")),
+        "expected bevel(vertical) width clamp warning, got {:?}",
+        obs_v_hi.warnings
+    );
+
+    // 5. Compact DSL subdiv & bev propagate warnings too
+    let mut sc = Scene::new();
+    sc.strict_manifold = true;
+    let obs_c = eval_script(&mut sc, Dialect::Compact, "new p box 1 1 1\nbev p all 0.8\nsubdiv p 6").unwrap();
+    assert!(
+        obs_c.warnings.iter().any(|w| w.contains("bevel: width=0.8 clamped to")),
+        "compact bev should warn: {:?}",
+        obs_c.warnings
+    );
+    assert!(
+        obs_c.warnings.iter().any(|w| w.contains("subsurf: levels=6 clamped to 4")),
+        "compact subdiv should warn: {:?}",
+        obs_c.warnings
+    );
+}
+
+#[test]
 fn reserved_constant_assignment_rejected_and_bare_selector_last_assignment_diagnosed() {
     // 1. Assigning to `pi` / `PI` / `true` / `false` must fail cleanly instead of creating an unreferenceable part
     for name in ["pi", "PI", "true", "false"] {

@@ -397,6 +397,43 @@ pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
     })
 }
 
+/// Render a named view (`quad|front|back|right|left|top|iso`) of a part directly to PNG bytes.
+#[no_mangle]
+pub extern "C" fn forma_session_export_png_view(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    view_ptr: *const u8,
+    view_len: usize,
+    size: u32,
+) -> u32 {
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let view = match unsafe { read_utf8(view_ptr, view_len) } {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => "quad".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return s.set_err(e.to_string()),
+        };
+        let sz = if size == 0 { 512 } else { size as usize };
+        match forma_core::render::render_view_png_bytes(&mesh, sz, &view) {
+            Ok(bytes) => s.set_ok_bytes(bytes),
+            Err(e) => s.set_err(e),
+        }
+    })
+}
+
 /// Render a 2x2 studio quad preview PNG of all named scene parts combined.
 #[no_mangle]
 pub extern "C" fn forma_session_export_scene_png(id: u32, size: u32) -> u32 {
@@ -453,6 +490,32 @@ pub extern "C" fn forma_session_export_view_png(
                 scene.mark_rendered();
                 s.set_ok_bytes(bytes)
             }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Render a named view (`quad|front|back|right|left|top|iso`) of all named scene parts combined.
+#[no_mangle]
+pub extern "C" fn forma_session_export_scene_png_view(
+    id: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+    size: u32,
+) -> u32 {
+    let view = match unsafe { read_utf8(view_ptr, view_len) } {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => "quad".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let sz = if size == 0 { 512 } else { size as usize };
+        match scene.render_preview_scene_view_bytes(sz, &view) {
+            Ok(bytes) => s.set_ok_bytes(bytes),
             Err(e) => s.set_err(e.to_string()),
         }
     })
