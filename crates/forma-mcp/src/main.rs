@@ -1,4 +1,4 @@
-//! forma-mcp: Minimal-schema stdio JSON-RPC 2.0 MCP server (<800 o200k tokens across 4 tools).
+//! forma-mcp: Compact stdio JSON-RPC 2.0 MCP server (~1,000 o200k tokens across 4 tools).
 //!
 //! Tools:
 //!   1. `eval`    — Execute transactional Forma-Pipe code; returns compact state & spatial diff
@@ -74,27 +74,27 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "eval",
-            "description": format!("Forma-Pipe; out[] exports.\n{SPEC_PIPE}"),
+            "description": format!("Run Forma-Pipe (strict=true default auto-rolls back; auto-lints; out[] exports + inline PNG).\n{SPEC_PIPE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
                     "strict": { "type": "boolean" },
-                    "out": { "type": "array", "items": { "type": "string" } },
-                    "scene": { "type": "boolean" },
+                    "out": { "type": "array", "items": { "type": "string" }, "description": "Export/render paths (.png returns inline)." },
+                    "part": { "type": "string" },
+                    "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer" },
-                    "view": { "type": "string" }
+                    "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] }
                 },
                 "required": ["code"]
             }
         },
         {
             "name": "inspect",
-            "description": "Invariants, part features, lint, or topic spec.",
+            "description": "Scene invariants, single-part features, full lint/contacts, or topic spec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "part": { "type": "string" },
                     "topic": {
                         "type": "string",
                         "enum": ["deform", "curves", "uv", "remesh", "scene"],
@@ -107,7 +107,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "tx",
-            "description": "CoW snapshot.",
+            "description": "CoW snapshot (eval strict=true already auto-rolls back errors).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -119,7 +119,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png.",
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -207,6 +207,9 @@ fn export_single_path(
     view: &str,
 ) -> Result<(String, Option<Vec<u8>>), String> {
     let path = PathBuf::from(p);
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("ERR: {e}"))?;
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -296,6 +299,20 @@ fn export_single_path(
     }
 }
 
+fn multi_part_single_export_note(scene: &Scene, part: Option<&str>, is_scene: bool) -> Option<String> {
+    if is_scene || part.is_some() {
+        return None;
+    }
+    let count = scene.part_names().len();
+    if count <= 1 {
+        return None;
+    }
+    let last = scene.last_part_name().unwrap_or("last");
+    Some(format!(
+        "NOTE: exported last part '{last}' only (parts={count}); pass scene=true for all parts"
+    ))
+}
+
 fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResult {
     match name {
         "eval" => {
@@ -311,10 +328,18 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 Ok(obs) => obs,
                 Err(e) => return ToolCallResult::err(format!("ERR: {e}")),
             };
-            if out_paths.is_empty() {
-                return ToolCallResult::ok(obs.text);
+            let mut lines = vec![obs.text];
+            if let Some(crit) = scene.lint(forma_core::LintOptions::default()).critique_text() {
+                lines.push(crit);
             }
-            let part = args.get("part").and_then(|v| v.as_str());
+            if out_paths.is_empty() {
+                return ToolCallResult::ok(lines.join("\n"));
+            }
+            let part = args
+                .get("part")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
             let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
             let view = args
@@ -323,7 +348,6 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("quad");
-            let mut lines = vec![obs.text];
             let mut pngs = Vec::new();
             for p in &out_paths {
                 match export_single_path(scene, p, part, is_scene, size, view) {
@@ -333,8 +357,18 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                             pngs.push(bytes);
                         }
                     }
-                    Err(e) => return ToolCallResult::err(e),
+                    Err(e) => {
+                        let detail = e.strip_prefix("ERR: ").unwrap_or(&e);
+                        lines.push(format!(
+                            "ERR: export '{p}' failed after eval succeeded (scene at r{}): {detail}",
+                            scene.revision()
+                        ));
+                        return ToolCallResult::err(lines.join("\n"));
+                    }
                 }
+            }
+            if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
+                lines.push(note);
             }
             ToolCallResult::ok_with_pngs(lines.join("\n"), pngs)
         }
@@ -417,7 +451,11 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 Ok(p) => p,
                 Err(e) => return ToolCallResult::err(e),
             };
-            let part = args.get("part").and_then(|v| v.as_str());
+            let part = args
+                .get("part")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
             let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
             let view = args
@@ -427,7 +465,7 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 .filter(|s| !s.is_empty())
                 .unwrap_or("quad");
 
-            let mut messages = Vec::with_capacity(paths.len());
+            let mut messages = Vec::with_capacity(paths.len() + 1);
             let mut pngs = Vec::new();
             for p in &paths {
                 match export_single_path(scene, p, part, is_scene, size, view) {
@@ -439,6 +477,9 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                     }
                     Err(e) => return ToolCallResult::err(e),
                 }
+            }
+            if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
+                messages.push(note);
             }
             ToolCallResult::ok_with_pngs(messages.join("\n"), pngs)
         }
@@ -1192,5 +1233,90 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         assert!(!bad.is_error, "{}", bad.text);
         assert!(bad.text.contains("PART_INTERSECTION"), "{}", bad.text);
         assert!(bad.text.contains("GRAZING_GAP"), "{}", bad.text);
+    }
+
+    #[test]
+    fn mcp_ax_auto_lint_nested_dirs_partial_out_and_multipart_note() {
+        let schema = tools_schema();
+        let tools = schema.as_array().unwrap();
+        let eval_tool = tools.iter().find(|t| t["name"] == "eval").unwrap();
+        assert_eq!(eval_tool["inputSchema"]["properties"]["part"]["type"], json!("string"));
+        assert!(eval_tool["inputSchema"]["properties"]["out"]["description"].as_str().is_some());
+        assert_eq!(
+            eval_tool["inputSchema"]["properties"]["view"]["enum"],
+            json!(["quad", "front", "back", "right", "left", "top", "iso"])
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!("forma-mcp-ax-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let mut scene = Scene::new();
+        // Clean build emits 0 lint lines
+        let clean = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "base = box(3, 3, 1, z0=0) | bevel(vertical, 0.2)\ntop = cyl(0.6, 1.5, segs=24) | on(base)" }),
+        );
+        assert!(!clean.is_error, "{}", clean.text);
+        assert!(!clean.text.contains("lint["), "clean eval must emit 0 lint tokens:\n{}", clean.text);
+
+        // Multi-part single export without scene=true or part emits NOTE + auto-creates nested parent dirs
+        let nested_png = tmp_dir.join("nested/dir/preview.png");
+        let single_exp = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": nested_png.to_str().unwrap(), "size": 64, "view": "iso" }),
+        );
+        assert!(!single_exp.is_error, "{}", single_exp.text);
+        assert!(nested_png.exists(), "nested parent dirs should be auto-created");
+        assert!(
+            single_exp.text.contains("NOTE: exported last part 'top' only (parts=2); pass scene=true for all parts"),
+            "{}",
+            single_exp.text
+        );
+
+        // Explicit part suppresses the multi-part NOTE
+        let explicit_png = tmp_dir.join("nested/dir/base.png");
+        let explicit_exp = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": explicit_png.to_str().unwrap(), "part": "base", "size": 64 }),
+        );
+        assert!(!explicit_exp.is_error, "{}", explicit_exp.text);
+        assert!(!explicit_exp.text.contains("NOTE: exported last part"), "{}", explicit_exp.text);
+
+        // Defective eval auto-appends compact critique lines directly on eval
+        let dirty = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "clash = box(2, 2, 2, at=(0.5, 0, 0.5))\nfloat = box(1, 1, 1, z0=2.5004)" }),
+        );
+        assert!(!dirty.is_error, "{}", dirty.text);
+        assert!(dirty.text.contains("lint[WARN|PART_INTERSECTION]"), "{}", dirty.text);
+        assert!(dirty.text.contains("lint[WARN|GRAZING_GAP]"), "{}", dirty.text);
+
+        // Partial eval(out=[...]) failure preserves obs.text and reports committed revision
+        let ok_png = tmp_dir.join("partial/ok.png");
+        let bad_ext = tmp_dir.join("partial/bad.xyz");
+        let partial = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "extra = box(1, 1, 1, at=(10, 0, 0))",
+                "out": [ok_png.to_str().unwrap(), bad_ext.to_str().unwrap()],
+                "scene": true,
+                "size": 64
+            }),
+        );
+        assert!(partial.is_error, "{}", partial.text);
+        assert!(ok_png.exists());
+        assert!(partial.text.contains("- extra:"), "obs.text should be preserved:\n{}", partial.text);
+        assert!(
+            partial.text.contains(&format!("failed after eval succeeded (scene at r{})", scene.revision())),
+            "{}",
+            partial.text
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

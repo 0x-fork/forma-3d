@@ -450,6 +450,16 @@ fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     format!("{suggestion}; accepted: {}", known.join(", "))
 }
 
+/// Append a compact 1-line usage signature when a progressive-topic op fails so agents can self-correct without an extra `inspect(topic=...)` turn.
+fn attach_topic_usage_hint(name: &str, err: String) -> String {
+    if let Some(usage) = crate::op_usage_hint(name) {
+        if !err.contains("usage:") {
+            return format!("{err} (usage: {usage})");
+        }
+    }
+    err
+}
+
 fn is_reserved_constant(name: &str) -> bool {
     matches!(name, "true" | "True" | "false" | "False" | "pi" | "PI")
 }
@@ -1307,6 +1317,18 @@ impl<'a> Parser<'a> {
         arg_names: &ArgNames,
         line: usize,
     ) -> Result<Val, String> {
+        self.eval_call_inner(name, pos, kw, arg_names, line)
+            .map_err(|err| attach_topic_usage_hint(name, err))
+    }
+
+    fn eval_call_inner(
+        &mut self,
+        name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        arg_names: &ArgNames,
+        line: usize,
+    ) -> Result<Val, String> {
         if let Some(mdef) = self.macros.get(name).cloned() {
             return self.eval_macro_call(name, mdef, pos, kw, line);
         }
@@ -1979,6 +2001,18 @@ impl<'a> Parser<'a> {
     }
 
     fn apply_pipe_op(
+        &mut self,
+        mesh: PolyMesh,
+        op_name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+    ) -> Result<PolyMesh, String> {
+        self.apply_pipe_op_inner(mesh, op_name, pos, kw, line)
+            .map_err(|err| attach_topic_usage_hint(op_name, err))
+    }
+
+    fn apply_pipe_op_inner(
         &mut self,
         mut mesh: PolyMesh,
         op_name: &str,

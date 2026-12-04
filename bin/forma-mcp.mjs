@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * forma-3d-mcp — Minimal-schema stdio JSON-RPC 2.0 MCP server (4 tools, <800 o200k tokens).
+ * forma-3d-mcp — Compact stdio JSON-RPC 2.0 MCP server (4 tools, ~1,000 o200k tokens).
  * Powered by Forma's bundled pure-Rust WebAssembly engine (zero external dependencies).
  * Full parity with native `forma-mcp`: fused `eval(out=[...])`, batched `export(paths=[...])`,
  * named `view`, single-part `inspect(part=...)`, staleness tracking, and `--log`/`FORMA_MCP_LOG`.
  */
 
 import { readFileSync } from "node:fs";
-import { appendFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, extname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
@@ -22,27 +22,34 @@ function buildToolsSchema(specPipe) {
   return [
     {
       name: "eval",
-      description: `Forma-Pipe; out[] exports.\n${specPipe}`,
+      description: `Run Forma-Pipe (strict=true default auto-rolls back; auto-lints; out[] exports + inline PNG).\n${specPipe}`,
       inputSchema: {
         type: "object",
         properties: {
           code: { type: "string" },
           strict: { type: "boolean" },
-          out: { type: "array", items: { type: "string" } },
-          scene: { type: "boolean" },
+          out: {
+            type: "array",
+            items: { type: "string" },
+            description: "Export/render paths (.png returns inline).",
+          },
+          part: { type: "string" },
+          scene: { type: "boolean", description: "All parts." },
           size: { type: "integer" },
-          view: { type: "string" },
+          view: {
+            type: "string",
+            enum: ["quad", "front", "back", "right", "left", "top", "iso"],
+          },
         },
         required: ["code"],
       },
     },
     {
       name: "inspect",
-      description: "Invariants, part features, lint, or topic spec.",
+      description: "Scene invariants, single-part features, full lint/contacts, or topic spec.",
       inputSchema: {
         type: "object",
         properties: {
-          part: { type: "string" },
           topic: {
             type: "string",
             enum: ["deform", "curves", "uv", "remesh", "scene"],
@@ -55,7 +62,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "tx",
-      description: "CoW snapshot.",
+      description: "CoW snapshot (eval strict=true already auto-rolls back errors).",
       inputSchema: {
         type: "object",
         properties: {
@@ -67,7 +74,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png.",
+      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
       inputSchema: {
         type: "object",
         properties: {
@@ -145,6 +152,10 @@ function collectExportPaths(args) {
 }
 
 async function exportSinglePath(session, p, { part, isScene, size, view }) {
+  const parent = dirname(p);
+  if (parent && parent !== ".") {
+    await mkdir(parent, { recursive: true });
+  }
   const ext = extname(p).replace(/^\./, "").toLowerCase();
   if (isScene) {
     const partsCount = Object.keys(session.inspect().parts ?? {}).length;
@@ -202,6 +213,31 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
   ];
 }
 
+function multiPartSingleExportNote(session, part, isScene) {
+  if (isScene || part) return null;
+  const sync = session.syncStatus();
+  const count = Number(sync.parts ?? 0);
+  if (count <= 1) return null;
+  const last = sync.last_part || "last";
+  return `NOTE: exported last part '${last}' only (parts=${count}); pass scene=true for all parts`;
+}
+
+async function preloadLocalAssets(session, code) {
+  const re = /\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
+  const seen = new Set();
+  for (const m of code.matchAll(re)) {
+    const key = m[1].trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const bytes = await readFile(key);
+      session.insertAsset(key, bytes);
+    } catch {
+      // Let Forma's own load() report missing/invalid files cleanly
+    }
+  }
+}
+
 async function handleToolCall(engine, session, name, args) {
   try {
     if (name === "eval") {
@@ -210,22 +246,36 @@ async function handleToolCall(engine, session, name, args) {
       }
       const outPaths = collectEvalOutPaths(args);
       const strict = args.strict == null ? true : Boolean(args.strict);
+      await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
-      if (outPaths.length === 0) {
-        return [false, obs.text, []];
+      const lines = [obs.text];
+      const critique = session.lint().critique;
+      if (typeof critique === "string" && critique.length > 0) {
+        lines.push(critique);
       }
-      const part = typeof args.part === "string" ? args.part : "";
+      if (outPaths.length === 0) {
+        return [false, lines.join("\n"), []];
+      }
+      const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
       const size = Number.isInteger(args.size) ? args.size : 512;
       const view =
         typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
-      const lines = [obs.text];
       const pngs = [];
       for (const p of outPaths) {
-        const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view });
-        lines.push(msg);
-        if (pngBytes) pngs.push(pngBytes);
+        try {
+          const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view });
+          lines.push(msg);
+          if (pngBytes) pngs.push(pngBytes);
+        } catch (exportErr) {
+          const detail = exportErr instanceof Error ? exportErr.message : String(exportErr);
+          const rev = session.syncStatus().rev;
+          lines.push(`ERR: export '${p}' failed after eval succeeded (scene at r${rev}): ${detail}`);
+          return [true, lines.join("\n"), []];
+        }
       }
+      const note = multiPartSingleExportNote(session, part, isScene);
+      if (note) lines.push(note);
       return [false, lines.join("\n"), pngs];
     }
     if (name === "inspect") {
@@ -252,7 +302,7 @@ async function handleToolCall(engine, session, name, args) {
     }
     if (name === "export") {
       const paths = collectExportPaths(args);
-      const part = typeof args.part === "string" ? args.part : "";
+      const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
       const size = Number.isInteger(args.size) ? args.size : 512;
       const view =
@@ -264,6 +314,8 @@ async function handleToolCall(engine, session, name, args) {
         lines.push(msg);
         if (pngBytes) pngs.push(pngBytes);
       }
+      const note = multiPartSingleExportNote(session, part, isScene);
+      if (note) lines.push(note);
       return [false, lines.join("\n"), pngs];
     }
     return [true, `ERR: unknown tool '${name}' (valid: eval, inspect, tx, export)`, []];

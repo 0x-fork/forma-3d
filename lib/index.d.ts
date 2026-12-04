@@ -28,6 +28,8 @@ export interface FormaSyncStatus {
   rev: number;
   stale_render: boolean;
   stale_export: boolean;
+  parts: number;
+  last_part: string | null;
   text: string;
 }
 
@@ -50,6 +52,7 @@ export interface FormaLintReport {
   findings: FormaLintFinding[];
   contacts: FormaPartContact[];
   text: string;
+  critique: string | null;
 }
 
 export interface FormaInvariants {
@@ -182,6 +185,8 @@ export interface TopicOptions {
 export class FormaSession {
   /** Set the session model unit (`m`, `cm`, `mm`, `um`, `in`, `ft`). */
   setUnit(unit: FormaUnit | string): string;
+  /** Attach an in-memory binary asset (`.glb`, `.obj`, `.stl`) for `load("name")` calls in WASM. */
+  insertAsset(name: string, bytes: Uint8Array): string;
   /** Evaluate a modeling script transactionally and return invariants + diff. */
   eval(code: string, opts?: SessionEvalOptions): FormaObservation;
   /** Inspect current scene invariants without mutating state. */

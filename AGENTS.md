@@ -6,7 +6,7 @@ Forma is a ~1.7 MB native (~0.8 MB WASM) pure-Rust headless 3D polyhedral modeli
 
 ## 1. Connect via MCP (`forma-mcp`) — Recommended
 
-`forma-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** totaling **900 `o200k` tokens** (including the full 485-token `Forma-Pipe` syntax spec), with full Native ↔ WASM (`forma-3d-mcp`) parity and optional `--log <path>` / `FORMA_MCP_LOG` JSONL session journaling.
+`forma-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** totaling **~1,000 `o200k` tokens** (including the compact `Forma-Pipe` syntax spec and advertised topic ops), with full Native ↔ WASM (`forma-3d-mcp`) parity, automatic zero-token-when-clean lint on `eval`, and optional `--log <path>` / `FORMA_MCP_LOG` JSONL session journaling.
 
 Build the binary once:
 ```bash

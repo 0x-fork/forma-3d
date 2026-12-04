@@ -301,7 +301,7 @@ section(flange, 0.0)
   // 4. MCP stdio server bin/forma-mcp.mjs (full native parity: fused eval+out, batch paths[], view, inspect(part), delta-first, staleness, --log)
   const mcpGlb = join(tmp, "mcp.glb");
   const mcpSceneGlb = join(tmp, "mcp-scene.glb");
-  const mcpPng = join(tmp, "mcp.png");
+  const mcpPng = join(tmp, "nested", "mcp.png");
   const mcpIsoPng = join(tmp, "mcp-iso.png");
   const mcpSvg = join(tmp, "mcp-scene.svg");
   const mcpLog = join(tmp, "mcp-session.jsonl");
@@ -330,6 +330,9 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "eval", arguments: { code: "p1 = p1 | bevel(vertical, 0.1)", strict: true } } },
     { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "export", arguments: { paths: [mcpGlb, mcpPng], size: 256, view: "front" } } },
     { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "inspect", arguments: { lint: true } } },
+    { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "eval", arguments: { code: "clash = box(2,2,2, at=(0.5,0,0))" } } },
+    { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "eval", arguments: { code: "bad = box(1,1,1) | solidify()" } } },
+    { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "eval", arguments: { code: "extra = box(1,1,1, at=(12,0,0))", out: [join(tmp, "bad.xyz")], scene: true } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", mcpLog], {
@@ -348,17 +351,19 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 9);
+  assert.equal(mcpResponses.length, 12);
   assert.equal(mcpResponses[1].result.tools.length, 4);
-  for (let i = 2; i < mcpResponses.length; i++) {
+  assert.equal(mcpResponses[1].result.tools[0].inputSchema.properties.part.type, "string");
+  for (let i = 2; i <= 9; i++) {
     assert.equal(
       mcpResponses[i].result.isError,
       false,
       `MCP tool call ${i} unexpectedly errored: ${JSON.stringify(mcpResponses[i])}`
     );
   }
-  // Fused eval + out[] returned text + inline iso PNG
+  // Fused eval + out[] returned text + inline iso PNG (and 0 lint tokens on clean scene)
   assert.ok(mcpResponses[2].result.content[0].text.includes("WT=ok"));
+  assert.ok(!mcpResponses[2].result.content[0].text.includes("lint["));
   assert.ok(mcpResponses[2].result.content[0].text.includes("scene iso preview"));
   assert.equal(mcpResponses[2].result.content.length, 2);
   assert.equal(mcpResponses[2].result.content[1].type, "image");
@@ -371,9 +376,10 @@ section(flange, 0.0)
   const incText = mcpResponses[6].result.content[0].text;
   assert.ok(incText.includes("unchanged(2): p0, p2 (all WT=ok)"), incText);
   assert.ok(incText.includes("sync: rev=r2 render=r1(stale) export=r1(stale)"), incText);
-  // Batched export(paths[]) returns inline front PNG and writes GLB
+  // Batched export(paths[]) auto-creates nested dirs, returns inline front PNG, and warns about single-part multi-part export
   const pngContent = mcpResponses[7].result.content;
   assert.equal(pngContent.length, 2, "PNG export must return text + inline MCP image block");
+  assert.ok(pngContent[0].text.includes("NOTE: exported last part 'p1' only (parts=3); pass scene=true for all parts"), pngContent[0].text);
   assert.equal(pngContent[1].type, "image");
   assert.equal(pngContent[1].mimeType, "image/png");
   assert.ok(Buffer.from(pngContent[1].data, "base64").subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])));
@@ -381,13 +387,23 @@ section(flange, 0.0)
   // Verify MCP inspect({ lint: true }) reports clean lint
   const lintText = mcpResponses[8].result.content[0].text;
   assert.ok(lintText.includes("OK lint: 0 findings"), lintText);
+  // Verify auto-critique piggybacks onto MCP eval when an intersection is introduced
+  const clashText = mcpResponses[9].result.content[0].text;
+  assert.ok(clashText.includes("lint[WARN|PART_INTERSECTION]"), clashText);
+  // Verify progressive-topic op error includes inline usage hint
+  assert.equal(mcpResponses[10].result.isError, true);
+  assert.ok(mcpResponses[10].result.content[0].text.includes("(usage: solidify(t, offset=-1.0, open_top=false))"), mcpResponses[10].result.content[0].text);
+  // Verify partial eval(out=[...]) export failure preserves obs.text and reports committed revision
+  assert.equal(mcpResponses[11].result.isError, true);
+  const partialText = mcpResponses[11].result.content[0].text;
+  assert.ok(partialText.includes("- extra:") && partialText.includes("failed after eval succeeded (scene at r"), partialText);
   // Verify JSONL session journal
   const journal = readFileSync(mcpLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.equal(journal.length, 7);
+  assert.equal(journal.length, 10);
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
-  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
+  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

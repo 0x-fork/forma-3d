@@ -745,10 +745,13 @@ impl Scene {
                 });
             }
             if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
+                let diag = crate::boolean::diagnose_bad_edges(&mesh)
+                    .map(|d| format!("; {d}"))
+                    .unwrap_or_default();
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
-                        "non-manifold result (WT={}, CW={}, NM={}, B={}, NaN={})",
+                        "non-manifold result (WT={}, CW={}, NM={}, B={}, NaN={}){diag}",
                         inv.watertight,
                         inv.consistent_winding,
                         inv.non_manifold_edges,
@@ -792,17 +795,26 @@ impl Scene {
                 });
             }
             cached_overlap = Some(overlap);
-            match crate::boolean::check_self_intersections(&mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
-                OverlapCheck::Clear => {
+            match crate::boolean::check_self_intersections_with_witness(&mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
+                (OverlapCheck::Clear, _) => {
                     cached_self_ix = Some(OverlapCheck::Clear);
                 }
-                OverlapCheck::Overlap => {
+                (OverlapCheck::Overlap, witness) => {
+                    let loc = witness
+                        .filter(|p| p.is_finite())
+                        .map(|p| {
+                            format!(
+                                " near ({:.3}, {:.3}, {:.3}); reduce bevel/shell/solidify thickness or widen overlap/clearance",
+                                p.x, p.y, p.z
+                            )
+                        })
+                        .unwrap_or_default();
                     return Err(SceneError::InvariantViolation {
                         part: name,
-                        reason: "self-intersecting surface (faces of one shell pass through each other)".into(),
+                        reason: format!("self-intersecting surface (faces of one shell pass through each other){loc}"),
                     });
                 }
-                OverlapCheck::Unverified => {
+                (OverlapCheck::Unverified, _) => {
                     return Err(SceneError::InvariantViolation {
                         part: name,
                         reason: "self-intersection check exceeded its work budget (mesh too dense to verify; simplify or run without --strict)".into(),

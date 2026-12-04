@@ -79,7 +79,26 @@ add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics: deform|curves|uv|remesh|scene"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate) remesh(remesh,bisect,load) scene(group,inst)"#;
+
+/// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
+pub fn op_usage_hint(name: &str) -> Option<&'static str> {
+    match name {
+        "solidify" => Some("solidify(t, offset=-1.0, open_top=false)"),
+        "deform" => Some("deform(\"bend\"|\"twist\"|\"taper\", axis=x|y|z, angle=45, factor=0.5, subdivs=0) | deform(\"curve\", path=[(x,y,z),...], axis=x|y|z) | deform(\"lattice\", corners=[8 pts])"),
+        "bezier" => Some("bezier([(x,y,z),...], segs=24)"),
+        "nurbs" | "bspline" => Some("nurbs([(x,y,z),...], degree=3, segs=32, weights=)"),
+        "sweep" => Some("sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)"),
+        "unwrap" | "uv" => Some("unwrap(angle=45, margin=0.01)"),
+        "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
+        "remesh" => Some("remesh(voxel_size=0.0)"),
+        "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
+        "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),
+        "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
+        "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),
+        _ => None,
+    }
+}
 
 /// Progressive on-demand domain specs (loaded only when requested).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
@@ -257,5 +276,29 @@ mod tests {
         assert!(obs.text.contains("bore axis=+z r=5.000"), "{}", obs.text);
         assert!(obs.text.contains("unit=mm"), "{}", obs.text);
         assert_eq!(s.get_scalar("n"), Some(7.0));
+    }
+
+    #[test]
+    fn test_topic_usage_hints_on_error_and_spec_discovery() {
+        for op in ["solidify", "deform", "bezier", "nurbs", "sweep", "unwrap", "decimate", "remesh", "bisect", "load"] {
+            assert!(SPEC_PIPE.contains(op), "SPEC_PIPE should advertise topic op '{op}'");
+        }
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+
+        let e_solidify = eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1) | solidify()").unwrap_err();
+        assert!(e_solidify.contains("(usage: solidify(t, offset=-1.0, open_top=false))"), "{e_solidify}");
+
+        let e_deform = eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1) | deform()").unwrap_err();
+        assert!(e_deform.contains("(usage: deform("), "{e_deform}");
+
+        let e_sweep = eval_script(&mut s, Dialect::Pipe, "a = sweep()").unwrap_err();
+        assert!(e_sweep.contains("(usage: sweep(profile2d, path3d"), "{e_sweep}");
+
+        let e_bisect = eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1) | bisect(normal=123)").unwrap_err();
+        assert!(e_bisect.contains("(usage: bisect(normal=(0,0,1), offset=0.0, clear_inner=false))"), "{e_bisect}");
+
+        let e_load = eval_script(&mut s, Dialect::Pipe, "a = load()").unwrap_err();
+        assert!(e_load.contains("(usage: load(\"path.glb|obj|stl\", yup=))"), "{e_load}");
     }
 }
