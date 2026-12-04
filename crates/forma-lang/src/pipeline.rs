@@ -361,7 +361,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "tube" => 3,
         "extrude2d" => 3,
         "pipe" | "hollow_cyl" => 5,
-        "loft" => 2,
+        "loft" => 3,
+        "sheet" => 3,
         "thread" | "helix" => 5,
         "sweep" => 2,
         "text3d" | "text" => 3,
@@ -385,7 +386,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "mat" | "material" => 4,
         "mirror" => 2,
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
-        "decimate" | "lod" | "remesh" => 1,
+        "decimate" | "lod" | "remesh" | "group" => 1,
         "flat" => 0,
         "smooth" | "unwrap" | "uv" => 2,
         "solidify" | "deform" | "bisect" => 3,
@@ -407,8 +408,8 @@ fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&st
 
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
-    "pipe", "hollow_cyl", "loft", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
-    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
+    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
+    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
 ];
 
@@ -416,7 +417,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
-    "solidify", "deform", "unwrap", "uv", "remesh", "bisect",
+    "solidify", "deform", "unwrap", "uv", "remesh", "bisect", "group",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -480,6 +481,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "clearance" => &["a", "b"],
         "section" => &["part", "p", "z"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
+        "group" => &["path", "name", "parts", "children"],
+        "inst" | "instance" => &["part", "mesh", "proto", "at", "pos", "rot", "rotate", "scale", "group", "parent", "name"],
         "units" | "unit" => &["name", "unit"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
@@ -492,7 +495,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
-        "loft" => &["sections", "profiles", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "rot", "rotate", "at", "center", "z0"],
+        "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
@@ -524,6 +528,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "unwrap" | "uv" => &["angle", "margin"],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
+        "group" => &["path", "name"],
         _ => return None,
     })
 }
@@ -553,6 +558,7 @@ struct Parser<'a> {
     vars: HashMap<String, Val>,
     macros: HashMap<String, MacroDef>,
     last_stmt_bare_selector: Option<(usize, String, String)>,
+    pending_group: Option<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -623,6 +629,7 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self) -> Result<(), String> {
         let stmt_line = self.line();
         self.last_stmt_bare_selector = None;
+        self.pending_group = None;
         // Check `def name(p1, p2=default) = expr`
         if matches!(self.peek(), Tok::Ident(s) if s == "def")
             && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
@@ -658,6 +665,11 @@ impl<'a> Parser<'a> {
                             self.scene
                                 .set_part(name.clone(), m)
                                 .map_err(|e| format!("line {stmt_line}: {e}"))?;
+                            if let Some(grp) = self.pending_group.take() {
+                                self.scene
+                                    .set_part_group(&name, grp)
+                                    .map_err(|e| format!("line {stmt_line}: {e}"))?;
+                            }
                             // Keep Parser::vars synced with the winding-corrected mesh stored in Scene.
                             Val::Mesh(
                                 (**self
@@ -1394,6 +1406,144 @@ impl<'a> Parser<'a> {
                 self.vars.remove(target);
                 return Ok(Val::Bool(true));
             }
+            "group" => {
+                let path = pos
+                    .first()
+                    .or_else(|| kw.get("path"))
+                    .or_else(|| kw.get("name"))
+                    .ok_or(format!("{ctx}: missing group path (e.g. group(\"pavilion/drum\", [\"a\", \"b\"]))"))?
+                    .as_str(&ctx)?
+                    .to_string();
+                let parts_val = kw
+                    .get("parts")
+                    .or_else(|| kw.get("children"))
+                    .or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing parts list (e.g. [\"a\", \"b\"])"))?;
+                let mut count = 0usize;
+                match parts_val {
+                    Val::Str(s) => {
+                        self.scene.set_part_group(s, &path).map_err(|e| format!("{ctx}: {e}"))?;
+                        count += 1;
+                    }
+                    Val::List(items) => {
+                        for it in items {
+                            let pname = it.as_str(&ctx)?;
+                            self.scene.set_part_group(pname, &path).map_err(|e| format!("{ctx}: {e}"))?;
+                            count += 1;
+                        }
+                    }
+                    _ => return Err(format!("{ctx}: parts must be a part name string or list of part name strings")),
+                }
+                return Ok(Val::Num(count as f64));
+            }
+            "inst" | "instance" => {
+                let proto = kw
+                    .get("part")
+                    .or_else(|| kw.get("mesh"))
+                    .or_else(|| kw.get("proto"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing prototype mesh"))?
+                    .as_mesh(&ctx)?;
+                let at_val = kw
+                    .get("at")
+                    .or_else(|| kw.get("pos"))
+                    .or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing at=(x,y,z) or at=[(x,y,z), ...]"))?;
+                let positions: Vec<Vec3> = if let Ok(v) = at_val.as_vec3(&ctx) {
+                    vec![v]
+                } else {
+                    at_val.as_vec3_list(&ctx)?
+                };
+                let n = positions.len();
+                if n == 0 {
+                    return Err(format!("{ctx}: at list must not be empty"));
+                }
+                let rots: Vec<Vec3> = if let Some(rv) = kw.get("rot").or_else(|| kw.get("rotate")).or_else(|| pos.get(2)) {
+                    if let Ok(v) = rv.as_vec3(&ctx) {
+                        vec![v; n]
+                    } else {
+                        let list = rv.as_vec3_list(&ctx)?;
+                        if list.len() == 1 {
+                            vec![list[0]; n]
+                        } else if list.len() == n {
+                            list
+                        } else {
+                            return Err(format!("{ctx}: rot list length ({}) must match at length ({n})", list.len()));
+                        }
+                    }
+                } else {
+                    vec![Vec3::ZERO; n]
+                };
+                let parse_scale_item = |v: &Val| -> Result<Vec3, String> {
+                    if let Ok(s) = v.as_num(&ctx) {
+                        if !s.is_finite() || s <= 1e-9 {
+                            return Err(format!("{ctx}: scale must be positive (got {s})"));
+                        }
+                        Ok(Vec3::splat(s))
+                    } else {
+                        let sv = v.as_vec3(&ctx)?;
+                        if sv.x <= 1e-9 || sv.y <= 1e-9 || sv.z <= 1e-9 {
+                            return Err(format!("{ctx}: scale components must be positive"));
+                        }
+                        Ok(sv)
+                    }
+                };
+                let scales: Vec<Vec3> = if let Some(sv) = kw.get("scale").or_else(|| pos.get(3)) {
+                    if let Ok(one) = parse_scale_item(sv) {
+                        vec![one; n]
+                    } else if let Val::List(items) = sv {
+                        let mut out = Vec::with_capacity(items.len());
+                        for it in items {
+                            out.push(parse_scale_item(it)?);
+                        }
+                        if out.len() == 1 {
+                            vec![out[0]; n]
+                        } else if out.len() == n {
+                            out
+                        } else {
+                            return Err(format!("{ctx}: scale list length ({}) must match at length ({n})", out.len()));
+                        }
+                    } else {
+                        return Err(format!("{ctx}: invalid scale value"));
+                    }
+                } else {
+                    vec![Vec3::new(1.0, 1.0, 1.0); n]
+                };
+                let grp = kw
+                    .get("group")
+                    .or_else(|| kw.get("parent"))
+                    .map(|v| v.as_str(&ctx).map(str::to_string))
+                    .transpose()?;
+                let default_name = arg_names
+                    .pos
+                    .first()
+                    .and_then(|o| o.as_deref())
+                    .or_else(|| arg_names.kw.get("part").map(String::as_str))
+                    .or_else(|| arg_names.kw.get("proto").map(String::as_str))
+                    .map(|s| s.trim_start_matches('_'))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("inst");
+                let inst_name = kw
+                    .get("name")
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or(default_name)
+                    .to_string();
+                let transforms: Vec<forma_core::instancing::Trs> = (0..n)
+                    .map(|i| {
+                        forma_core::instancing::Trs::from_translation_rot_deg_scale(
+                            positions[i],
+                            rots[i],
+                            scales[i],
+                        )
+                    })
+                    .collect();
+                let added = self
+                    .scene
+                    .add_instances(inst_name, proto, transforms, grp)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Num(added as f64));
+            }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), bevel(nut, top_rim, 0.1)
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "bevel" | "shell"
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
@@ -1592,8 +1742,42 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: sections must be a list"));
                 }
                 let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, &ctx)?;
+                let thickness = get_num_any(2, &["thickness", "t", "wall"], Some(0.0))?;
+                let align = kw
+                    .get("align")
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(true);
                 warn_if_clamped(self.scene, "loft", "segs", segs, 8, 128);
-                forma_core::primitives::make_loft(&sections, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
+                forma_core::primitives::make_loft_ext(&sections, segs, thickness, align, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "sheet" => {
+                let rows_val = kw
+                    .get("rows")
+                    .or_else(|| kw.get("grid"))
+                    .or_else(|| kw.get("points"))
+                    .or_else(|| kw.get("pts"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing 3D point grid [[(x,y,z),...], ...]"))?;
+                let mut grid: Vec<Vec<Vec3>> = Vec::new();
+                if let Val::List(row_vals) = rows_val {
+                    for rv in row_vals {
+                        grid.push(rv.as_vec3_list(&ctx)?);
+                    }
+                } else {
+                    return Err(format!("{ctx}: rows must be a list of 3D point lists"));
+                }
+                let thickness = get_num_any(1, &["thickness", "t", "wall"], Some(0.02))?;
+                let wrap_u = kw
+                    .get("wrap_u")
+                    .or_else(|| kw.get("closed"))
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                forma_core::primitives::make_sheet(&grid, thickness, wrap_u, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
             }
             "thread" | "helix" => {
                 let r_min = get_num_any(0, &["r_minor", "r_min", "r_in", "r0", "r"], None)?;
@@ -2070,6 +2254,12 @@ impl<'a> Parser<'a> {
                 let clear_inner = kw.get("clear_inner").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
+            "group" => {
+                let path = kw.get("path").or_else(|| kw.get("name")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing group path (e.g. | group(\"pavilion/drum\"))"))?.as_str(&ctx)?;
+                self.pending_group = Some(path.to_string());
+                Ok(mesh)
+            }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'{}", unknown_name_hint(op_name, PIPE_OP_NAMES))),
         }
     }
@@ -2093,6 +2283,7 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         vars,
         macros: HashMap::new(),
         last_stmt_bare_selector: None,
+        pending_group: None,
     };
     p.run()
 }

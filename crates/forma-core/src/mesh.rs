@@ -105,14 +105,18 @@ impl Default for PolyMesh {
     }
 }
 
+/// Default auto-smooth dihedral threshold in degrees (keeps 45°/60°/90° hard edges crisp
+/// while smoothly shading curved primitives, multi-segment bevels, and organic surfaces).
+pub const DEFAULT_SMOOTH_ANGLE_DEG: f64 = 35.0;
+
 impl PolyMesh {
     pub fn new() -> Self {
         Self {
             verts: Vec::new(),
             faces: Vec::new(),
             materials: Vec::new(),
-            smooth_angle_deg: None,
-            weighted_normals: false,
+            smooth_angle_deg: Some(DEFAULT_SMOOTH_ANGLE_DEG),
+            weighted_normals: true,
             next_lineage: 1,
         }
     }

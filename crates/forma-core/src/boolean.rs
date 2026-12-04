@@ -1168,6 +1168,8 @@ impl<'a> PreparedCsgA<'a> {
 
         let (mut m, bad) = assemble_clean_mesh(out_tris, &self.tag_table, op_id);
         m.materials = self.merged_mats.clone();
+        m.smooth_angle_deg = self.a.smooth_angle_deg;
+        m.weighted_normals = self.a.weighted_normals;
         (m, bad)
     }
 }
