@@ -788,7 +788,16 @@ fn point_in_tri_3d(p: Vec3, t: &Tri) -> bool {
     let c0 = e0.cross(p - t.v[0]).dot(t.normal);
     let c1 = e1.cross(p - t.v[1]).dot(t.normal);
     let c2 = e2.cross(p - t.v[2]).dot(t.normal);
-    c0 >= -1e-7 && c1 >= -1e-7 && c2 >= -1e-7
+    if c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0 {
+        return true;
+    }
+    // Outside, `p` is in when within 1e-7 of an edge, the edge itself and not its line: past a
+    // needle's sharp corner both long edges' lines stay that close for far longer than the needle.
+    let q = p - t.normal * (t.normal.dot(p) - t.w);
+    [(t.v[0], e0), (t.v[1], e1), (t.v[2], e2)].into_iter().any(|(a, e)| {
+        let s = (q - a).dot(e) / e.len_sq().max(1e-300);
+        (q - (a + e * s.clamp(0.0, 1.0))).len_sq() <= 1e-14
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -806,11 +815,13 @@ fn classify_point_vs_mesh(
     other_bvh: &TriBvh,
     local_cands: &[u32],
 ) -> Loc {
-    // Check if `p` lies on a coplanar triangle of `other`
+    // Check if `p` lies on a coplanar triangle of `other`, by the normal test `subdivide_tri_local`
+    // splits with: a nearly parallel pair it cut along their crossing line is classified by winding
+    // on both sides of it, never as coplanar on the fragments that happen to lie within 1e-5 of it.
     for &ci in local_cands {
         let tb = &other_tris[ci as usize];
         let dn = n_p.dot(tb.normal);
-        if dn.abs() > 1.0 - 1e-5 && (tb.normal.dot(p) - tb.w).abs() < 1e-5 {
+        if dn.abs() > 1.0 - 1e-6 && (tb.normal.dot(p) - tb.w).abs() < 1e-5 {
             if point_in_tri_3d(p, tb) {
                 return if dn > 0.0 {
                     Loc::CoplanarSame
@@ -3612,4 +3623,22 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
         }
     }
     OverlapCheck::Clear
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_in_tri_tolerance_is_a_distance_even_past_a_short_edge() {
+        // A long sliver whose short edge, 1e-4 long, closes it at x = 1.
+        let t = Tri::from_verts(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1e-4, 0.0), 0, 0, 0).unwrap();
+        assert!(point_in_tri_3d(Vec3::new(0.999, 0.5e-4, 0.0), &t));
+        // 1e-4 past the short edge, within the wedge of the long ones: outside.
+        assert!(!point_in_tri_3d(Vec3::new(1.0001, 0.5e-4, 0.0), &t));
+        // 1e-3 past its sharp corner, within 1e-7 of both long edges' lines: outside.
+        assert!(!point_in_tri_3d(Vec3::new(-1e-3, -0.5e-7, 0.0), &t));
+        // Within 1e-7 of an edge: in.
+        assert!(point_in_tri_3d(Vec3::new(0.5, -0.5e-7, 0.0), &t) && point_in_tri_3d(Vec3::new(-0.5e-7, 0.0, 0.0), &t));
+    }
 }
