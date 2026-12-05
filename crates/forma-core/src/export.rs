@@ -337,6 +337,15 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes. glTF positions are defined in metres,
 /// so vertex positions are scaled from `unit` to metres (normals are unaffected).
 pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Result<Vec<u8>, String> {
+    write_named_glb_bytes(mesh, yup, unit, "forma_mesh")
+}
+
+pub(crate) fn write_named_glb_bytes(
+    mesh: &PolyMesh,
+    yup: bool,
+    unit: Unit,
+    name: &str,
+) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
     let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit());
     if prims.is_empty() {
@@ -490,8 +499,9 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: Unit) -> Resu
     };
 
     let yup_flag = if yup { "true" } else { "false" };
+    let name_json = serde_json::json!(name);
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{name_json}}}],"meshes":[{{"name":{name_json},"primitives":[{}]}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
         yup_flag,
         prims_json,
         mats_json,
@@ -1024,7 +1034,17 @@ pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> 
 
 /// Write a `.glb` file, scaling positions from `unit` to glTF metres.
 pub fn write_glb_with_unit(mesh: &PolyMesh, path: &Path, yup: bool, unit: Unit) -> Result<(), String> {
-    let bytes = write_glb_bytes_with_unit(mesh, yup, unit)?;
+    write_named_glb(mesh, path, yup, unit, "forma_mesh")
+}
+
+fn write_named_glb(
+    mesh: &PolyMesh,
+    path: &Path,
+    yup: bool,
+    unit: Unit,
+    name: &str,
+) -> Result<(), String> {
+    let bytes = write_named_glb_bytes(mesh, yup, unit, name)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -1786,13 +1806,22 @@ pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 /// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native)
 /// for a model authored in `unit` (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
 pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
+    export_mesh_with_name(mesh, path, unit, "forma_mesh")
+}
+
+pub(crate) fn export_mesh_with_name(
+    mesh: &PolyMesh,
+    path: &Path,
+    unit: Unit,
+    name: &str,
+) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "glb" => write_glb_with_unit(mesh, path, true, unit),
+        "glb" => write_named_glb(mesh, path, true, unit, name),
         "obj" => write_obj(mesh, path),
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf_with_unit(mesh, path, unit),
