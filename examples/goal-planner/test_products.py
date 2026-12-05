@@ -120,5 +120,46 @@ class NativeGoals(unittest.TestCase):
         self.assertIn("eval", [t["name"] for t in self.achieve(catalog="hullyeah")["tools"]])
 
 
+    def test_typed_alternatives_and_changed_receipt(self):
+        result = self.achieve(goals=["poster", "mesh"], products={
+            "mesh": [dict(BOX, kind="skinned"), dict(BOX, kind="cad")],
+            "poster": dict(STILL, requires={"mesh": "cad"}),
+        })
+        mesh = result["products"]["mesh"]
+        with self.assertRaisesRegex(ValueError, "requires kind"):
+            self.achieve(goals=["poster"], products={"mesh": dict(BOX, kind="skinned")})
+        updated = self.achieve(goals=["poster", "mesh"], receipt="changed",
+                                products={"poster": dict(STILL, code=STILL["code"].replace("az=32", "az=78"),
+                                                         requires={"mesh": "cad"})})
+        self.assertEqual(updated["ran"], ["poster"])
+        self.assertEqual(set(updated["products"]), {"poster"})
+        self.assertEqual(self.achieve(goals=["poster", "mesh"])["products"]["mesh"], mesh)
+
+    def test_scene_import_preserves_rig_parts_and_excludes_hulls(self):
+        base = dict(BOX, code="base = box(1,0.8,0.2) | cut(cyl(0.09,1))\n"
+                             "arm = box(0.31,0.2,0.11,at=(0.12,0,0.30))")
+        r = self.achieve(goals=["cad"], products={
+            "source": base,
+            "baked": {"engine": "hullyeah", "code": 'asset = load("${source}") | fix_normals()'
+                                                  ' | uv_pack() | decompose(max_hulls=3,per_part=true)',
+                      "output": "baked.glb"},
+            "cad": dict(BOX, code='load_scene("${baked}")'),
+        })
+        raw = self.artifact(r, "cad").read_bytes()
+        size = int.from_bytes(raw[12:16], "little")
+        nodes = json.loads(raw[20:20 + size])["nodes"]
+        self.assertEqual({n["name"] for n in nodes if "mesh" in n}, {"base", "arm"})
+
+    def test_explicit_solid_conversion(self):
+        r = self.achieve(goals=["solid"], products={
+            "tree": TREE,
+            "solid": dict(BOX, code='tree = load_solid("${tree}")', output="static.glb"),
+        })
+        static = self.artifact(r, "solid")
+        checked = self.achieve(goals=["check"], inputs={"static": str(static)},
+                              products={"check": dict(BOX, code='part = load("${static}")')})
+        self.artifact(checked, "check")
+
+
 if __name__ == "__main__":
     unittest.main()

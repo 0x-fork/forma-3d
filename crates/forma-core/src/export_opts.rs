@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::export::{
-    export_mesh_bytes_with_unit, export_mesh_with_unit, write_glb_bytes_with_unit, write_scene_glb_bytes_with_options,
+    export_mesh_bytes_with_unit, export_mesh_with_unit, write_named_glb_bytes, write_scene_glb_bytes_with_options,
 };
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::math::Vec3;
@@ -190,11 +190,17 @@ pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, 
 /// Serialize one PolyMesh to `.glb` bytes as a single `forma_mesh` node, honouring export settings
 /// (pivot, smoothing default).
 pub fn write_glb_bytes_opts(mesh: &PolyMesh, opts: &GlbOptions) -> Result<Vec<u8>, String> {
+    write_glb_bytes_opts_named(mesh, opts, "forma_mesh")
+}
+
+/// [`write_glb_bytes_opts`] with the node (and mesh) named `name`, so a single exported part keeps
+/// its scene name.
+pub fn write_glb_bytes_opts_named(mesh: &PolyMesh, opts: &GlbOptions, name: &str) -> Result<Vec<u8>, String> {
     let glb = match prepare_mesh(mesh, &opts.settings) {
-        None => write_glb_bytes_with_unit(mesh, opts.yup, opts.unit)?,
-        Some((m, pivot)) if pivot == Vec3::ZERO => write_glb_bytes_with_unit(&m, opts.yup, opts.unit)?,
+        None => write_named_glb_bytes(mesh, opts.yup, opts.unit, name)?,
+        Some((m, pivot)) if pivot == Vec3::ZERO => write_named_glb_bytes(&m, opts.yup, opts.unit, name)?,
         Some(_) => {
-            let node = GlbNode { name: "forma_mesh", mesh, translation: [0.0, 0.0, 0.0], extras: None };
+            let node = GlbNode { name, mesh, translation: [0.0, 0.0, 0.0], extras: None };
             return write_glb_nodes(std::slice::from_ref(&node), opts).map_err(|e| {
                 if e.starts_with("scene had no") { "cannot export empty mesh to GLB".to_string() } else { e }
             });
@@ -213,10 +219,15 @@ pub fn export_mesh_bytes_opts(mesh: &PolyMesh, ext: &str, opts: &GlbOptions) -> 
 
 /// Export by extension to `path`; `.glb` and `.blend` honour `opts.settings` (pivot, smoothing).
 pub fn export_mesh_with_options(mesh: &PolyMesh, path: &Path, opts: &GlbOptions) -> Result<(), String> {
+    export_mesh_with_options_named(mesh, path, opts, "forma_mesh")
+}
+
+/// [`export_mesh_with_options`] with the `.glb` node named `name`.
+pub fn export_mesh_with_options_named(mesh: &PolyMesh, path: &Path, opts: &GlbOptions, name: &str) -> Result<(), String> {
     let ext = path.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "glb" => {
-            let bytes = write_glb_bytes_opts(mesh, opts)?;
+            let bytes = write_glb_bytes_opts_named(mesh, opts, name)?;
             std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
         }
         #[cfg(not(target_arch = "wasm32"))]

@@ -477,6 +477,15 @@ pub unsafe extern "C" fn forma_session_export(
         let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
+        if ext == "glb" {
+            return match scene.export_part_glb_bytes(part_opt.as_deref()) {
+                Ok(bytes) => {
+                    scene.mark_exported();
+                    s.set_ok_bytes(bytes)
+                }
+                Err(e) => s.set_err(e.to_string()),
+            };
+        }
         let mesh = match scene.merged_mesh(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),

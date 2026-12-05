@@ -56,6 +56,18 @@ section(flange, 0.0)
   assert.ok(s.tx("checkpoint", "v1").includes("OK checkpoint"));
   s.eval("b = cyl(0.5, 4)", { strict: true });
   assert.ok(s.inspect().text.includes("parts=2"));
+  for (const [options, name] of [[{}, "b"], [{ part: "a" }, "a"]]) {
+    const bytes = Buffer.from(s.exportBytes("glb", options));
+    const gltf = JSON.parse(bytes.toString("utf8", 20, 20 + bytes.readUInt32LE(12)));
+    assert.equal(gltf.nodes[0].name, name, "GLB node uses the exported part name");
+    assert.equal(gltf.meshes[0].name, name, "GLB mesh uses the exported part name");
+  }
+  assert.throws(() => s.exportSceneBytes("blend"), (error) => {
+    const [message, supported] = error.message.split("(supported: ");
+    assert.match(message, /unsupported scene export extension '\.blend'/);
+    assert.equal(supported, ".glb, .obj, .stl, .3mf, .step, .stp, .png, .svg)");
+    return true;
+  });
   assert.ok(s.tx("rollback", "v1").includes("parts=1"));
   s.free();
   console.log("PASS 1/5: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");

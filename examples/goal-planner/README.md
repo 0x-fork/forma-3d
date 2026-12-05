@@ -47,6 +47,14 @@ Add `"plan_only":true` to inspect the selected producers and dependencies before
 
 The calling agent translates a brief into named goals and native producers. New product names and engine combinations can be supplied with a request. The native engines determine which operations, file formats and transformations are possible.
 
+## Preserve artifact types across handoffs
+
+Declare a producer's `kind` (for example `cad`, `conditioned`, or `skinned`). A consumer can declare `requires: {"source":"cad"}` for its reference to `${source}`. The planner checks declarations when selecting producers. Use `{"path":"/data/fixture.glb","kind":"cad"}` for typed external inputs. The native operations still verify geometry.
+
+Forma's `load_scene("assembly.glb")` imports named static visual meshes in world coordinates and skips `UCX_*` collision nodes and lower-detail LODs. Export with `scene: true` to keep the separate parts. Use `solid = load_solid("tree.glb")` when the goal requires an explicit static Boolean conversion of an overlapping mesh. Both operations retain the source asset on disk. Use the original for skinned animation or baked shading, then rebake or rebind after CAD edits when the goal needs those attributes.
+
+For updates, send `"receipt":"changed"` once the caller has the earlier receipts. The response includes requested products rebuilt in that call and any requested external inputs. An omitted cached product keeps its existing receipt. Default requests return receipts for all requested products.
+
 ## Optional rigid assembly recipe
 
 For a textured mechanism, the planner also includes `cad`, `visual`, `animated` and `preview` goals. This recipe binds sampled rigid motion to the conditioned mesh and checks maps, hulls, poses and strict renders. A custom producer can consume the recipe's animated GLB with `${animated}`. [Hinge example and receipt fields](../rigid-stack/README.md)
