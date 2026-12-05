@@ -22,7 +22,11 @@ To change only the camera, send the previous revision and the new azimuth.
 
 This reuses the same animated GLB and frame selection. Start with the default conditioning. If an optional `preferred_condition` pipe fails or produces an animated asset with missing maps or hulls, the planner retries with the default recipe and reports the repair. Failed requests leave the last successful revision available.
 
+### RootCause environments
+
 For a mixed scene, also build the sibling `rootcause` release binary or put it on PATH. Supply `world_source` assigning an asset named `world`, request `scene_preview`, and use `world_offset` for placement in Jolteon's Z-up metres. A `world` goal can also generate the environment on its own.
+
+### Rigid clip and asset requirements
 
 The adapter consumes one baked rigid clip and flat, uniquely named, unquantized Hullyeah mesh nodes in the identity bind frame. Part names must be identifiers. It copies only animation accessors into the visual GLB, attaches hull and LOD nodes to their visual owner, and retains the original binary geometry and textures. It sets baked ambient occlusion strength to zero because the rest assembly contains occlusion from moving neighbours. Packed metallic and roughness channels remain active. Jolteon reuses the loaded model, restores its rest pose, then applies BoneDry's sampled transforms to the named objects. Skeletal deformation requires a separate skinning path.
 

@@ -73,12 +73,17 @@ Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, 
   ```text
   Run `curl -fsSL https://raw.githubusercontent.com/wrong-nebula/forma/main/docs/agent-setup.md`, read all of it, and set up Forma for me.
   ```
-- [Rigid assembly gateway](examples/rigid-stack/README.md) for textured, animated mechanisms and optional RootCause environments.
 - **Agent setup runbook:** [`docs/agent-setup.md`](docs/agent-setup.md)
 - **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
+
+### Rigid assembly goal planner
+
+Use Forma on its own for a CAD part. For a textured mechanism, ask the planner for a product such as `animated` or `preview`. It sends named parts to [Hullyeah](https://github.com/wrong-nebula/hullyeah) for baked maps and hulls, binds motion from [BoneDry](https://github.com/wrong-nebula/bonedry), and renders the requested frames with [Jolteon](https://github.com/wrong-nebula/jolteon). To place the mechanism in a generated environment, use the optional [RootCause integration](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md#rootcause-environments).
+
+The planner runs the stages needed for each goal and returns file paths with checks for baked maps, attached hulls and sampled poses when an animated asset is present. [Goal planner setup and example](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
 
 ### MCP Server Setup (`forma-mcp` / `npx -p forma-3d forma-3d-mcp`)
 

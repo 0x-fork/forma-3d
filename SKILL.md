@@ -7,6 +7,10 @@ description: Create, modify, inspect, render, and export watertight 3D polyhedra
 
 Forma is a lightweight pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM) built for AI agents. It evaluates a compact declarative pipe language (`Forma-Pipe`) into strict, watertight polyhedral solid geometry in ~5–17 ms with zero GPU required.
 
+## Rigid assembly goal planner
+
+Use Forma directly for geometry. For a textured rigid assembly with motion or rendered frames, send the Forma and BoneDry sources to the gateway’s `achieve` tool. Use its verified receipt to locate the animated GLB and previews. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+
 ## 1. Choose Your Interface
 
 ### Option A — MCP Server (preferred for iterative modeling)
