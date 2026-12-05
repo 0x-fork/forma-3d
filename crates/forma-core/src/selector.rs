@@ -187,6 +187,10 @@ impl EdgeSelector {
         out
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal edge-selector predicate receiving precomputed mesh bounds"
+    )]
     fn matches(
         &self,
         mesh: &PolyMesh,
@@ -231,13 +235,11 @@ impl EdgeSelector {
             }
             Self::Boundary => faces.len() == 1,
             Self::OnFaces(fs) => {
-                let sel = fs.select(mesh);
-                faces.iter().any(|fi| sel.contains(fi))
+                faces.iter().any(|&fi| fs.matches(mesh, fi, bmin, bmax, 1e-4))
             }
             Self::Between(a, b) => {
-                let sa = a.select(mesh);
-                let sb = b.select(mesh);
-                faces.iter().any(|fi| sa.contains(fi)) && faces.iter().any(|fi| sb.contains(fi))
+                faces.iter().any(|&fi| a.matches(mesh, fi, bmin, bmax, 1e-4))
+                    && faces.iter().any(|&fi| b.matches(mesh, fi, bmin, bmax, 1e-4))
             }
             Self::And(a, b) => {
                 a.matches(mesh, u, v, faces, bmin, bmax, eps)

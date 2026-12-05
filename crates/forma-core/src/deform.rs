@@ -1,4 +1,4 @@
-//! Tier 1 Pure-Rust Modifiers:
+//! Pure-Rust Mesh Modifiers:
 //! - True normal-offset `solidify_mesh` (angle-weighted vertex pseudonormals + miter clamping)
 //! - Non-linear deformers: `deform_simple` (bend, twist, taper), `deform_curve`, `deform_lattice`
 //!   with automatic edge pre-subdivision so coarse primitives deform smoothly!
@@ -99,16 +99,21 @@ pub fn solidify_mesh(
     let bb = mesh.aabb();
     let z_tol = (1e-4 * bb.size().z).max(1e-9);
     let mut keep_faces: Vec<usize> = Vec::with_capacity(mesh.faces.len());
+    let mut skipped_top = 0usize;
     for (fi, f) in mesh.faces.iter().enumerate() {
         if open_top {
             let n = mesh.face_normal(fi);
             let z_avg = f.verts.iter().map(|&vi| mesh.verts[vi].z).sum::<f64>() / (f.verts.len().max(1) as f64);
             let all_at_top = f.verts.iter().all(|&vi| (mesh.verts[vi].z - bb.max.z).abs() < z_tol);
             if (n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol) || (n.len_sq() < 1e-12 && all_at_top) {
+                skipped_top += 1;
                 continue;
             }
         }
         keep_faces.push(fi);
+    }
+    if open_top && skipped_top == 0 {
+        return Err("open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)".into());
     }
     if keep_faces.is_empty() {
         return Err("solidify: no faces left after removing top".into());
@@ -189,8 +194,8 @@ pub fn solidify_mesh(
         let mut ov: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
         let mut iv: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
         for &vi in &f.verts {
-            ov.push(outer_map[vi].unwrap());
-            iv.push(inner_map[vi].unwrap());
+            ov.push(outer_map[vi].expect("kept-face vertex mapped to outer shell"));
+            iv.push(inner_map[vi].expect("kept-face vertex mapped to inner shell"));
         }
         let ofi = out.add_face(ov, op_id, Some("outer"));
         out.faces[ofi].mat_id = f.mat_id;
@@ -214,6 +219,25 @@ pub fn solidify_mesh(
             if in_n.len_sq() < 1e-12 {
                 has_pinched_face = true;
             } else if (-in_n).dot(orig_n) <= 1e-4 {
+                // On densely sampled solids with flat Z caps (e.g. smooth lofts/revolves where
+                // vertical ring spacing <= wall thickness), 1-to-1 vertex-miter offset pushes the
+                // bottom/top cap rim past the adjacent side ring even though the surface curvature
+                // easily accommodates `thickness`. Fall back to offsetting the side walls with
+                // side-only normals and trimming/capping the inner cavity at the exact offset Z plane(s).
+                if thickness > 0.0 && inner_fac < -1e-9 {
+                    if let Some(trimmed) = solidify_trimmed_z_caps(
+                        mesh,
+                        &keep_faces,
+                        &v_disp,
+                        thickness,
+                        outer_fac,
+                        inner_fac,
+                        open_top,
+                        op_id,
+                    ) {
+                        return Ok(trimmed);
+                    }
+                }
                 return Err(format!(
                     "solidify thickness ({thickness}) inverts offset faces / self-intersects; reduce thickness"
                 ));
@@ -230,10 +254,10 @@ pub fn solidify_mesh(
     // Bridge every naked boundary half-edge (a -> b where (b -> a) is absent) with a rim quad
     for (&(a, b), &cnt) in &dir_count {
         if cnt == 1 && !dir_count.contains_key(&(b, a)) {
-            let oa = outer_map[a].unwrap();
-            let ob = outer_map[b].unwrap();
-            let ib = inner_map[b].unwrap();
-            let ia = inner_map[a].unwrap();
+            let oa = outer_map[a].expect("boundary vertex mapped to outer shell");
+            let ob = outer_map[b].expect("boundary vertex mapped to outer shell");
+            let ib = inner_map[b].expect("boundary vertex mapped to inner shell");
+            let ia = inner_map[a].expect("boundary vertex mapped to inner shell");
             // Outer face uses (oa -> ob), inner reversed face uses (ib -> ia), so rim uses (ob -> oa -> ia -> ib)
             out.add_face(smallvec![ob, oa, ia, ib], op_id, Some("rim"));
         }
@@ -251,6 +275,535 @@ pub fn solidify_mesh(
         ));
     }
     Ok(out)
+}
+
+/// Check whether two 2D segments `(a, b)` and `(c, d)` properly cross.
+#[inline]
+fn segs_intersect_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let orient = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| -> f64 {
+        (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+}
+
+/// Returns `true` if a closed 2D polygon loop has any non-adjacent self-intersecting edges.
+fn loop_self_intersects_2d(pts: &[(f64, f64)]) -> bool {
+    let n = pts.len();
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let c = pts[j];
+            let d = pts[(j + 1) % n];
+            if segs_intersect_2d(a, b, c, d) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Clip an open triangle mesh (with original face normals) against half-space `dir · p <= d_plane`
+/// (with `dir = ±Z`), cap the resulting open loop(s) on `z = z_plane` with outward normal `+dir`,
+/// and preserve the vertex-index map for untouched vertices (e.g. open-top rim vertices).
+fn clip_and_cap_wall_z(
+    wall: &PolyMesh,
+    orig_normals: &[Vec3],
+    orig_to_wall: &mut [Option<usize>],
+    z_plane: f64,
+    keep_above: bool,
+    cap_mat_id: u16,
+    op_id: u32,
+) -> Option<(PolyMesh, Vec<Vec3>)> {
+    let bb = wall.aabb();
+    if !bb.is_valid() {
+        return None;
+    }
+    let eps = (1e-6 * bb.size().len()).max(1e-10);
+    let dir = if keep_above { -Vec3::Z } else { Vec3::Z };
+    let sd: Vec<f64> = wall
+        .verts
+        .iter()
+        .map(|v| if keep_above { z_plane - v.z } else { v.z - z_plane })
+        .collect();
+
+    let mut out = PolyMesh::new();
+    out.materials = wall.materials.clone();
+    let mut out_normals: Vec<Vec3> = Vec::with_capacity(wall.faces.len());
+    let mut vert_map: Vec<Option<usize>> = vec![None; wall.verts.len()];
+    let mut edge_cut: std::collections::BTreeMap<(usize, usize), usize> = std::collections::BTreeMap::new();
+
+    let get_kept_v = |vi: usize, vert_map: &mut [Option<usize>], out: &mut PolyMesh| -> usize {
+        if let Some(id) = vert_map[vi] {
+            return id;
+        }
+        let mut p = wall.verts[vi];
+        if sd[vi].abs() <= eps {
+            p.z = z_plane;
+        }
+        let id = out.add_vert(p);
+        vert_map[vi] = Some(id);
+        id
+    };
+    let get_cut_v = |u: usize,
+                     v: usize,
+                     edge_cut: &mut std::collections::BTreeMap<(usize, usize), usize>,
+                     vert_map: &mut [Option<usize>],
+                     out: &mut PolyMesh| -> usize {
+        if sd[u].abs() <= eps {
+            return get_kept_v(u, vert_map, out);
+        }
+        if sd[v].abs() <= eps {
+            return get_kept_v(v, vert_map, out);
+        }
+        let key = edge_key(u, v);
+        if let Some(&id) = edge_cut.get(&key) {
+            return id;
+        }
+        let (a, b) = if u < v { (u, v) } else { (v, u) };
+        let t = (sd[a] / (sd[a] - sd[b])).clamp(0.0, 1.0);
+        let mut p = wall.verts[a].lerp(wall.verts[b], t);
+        p.z = z_plane;
+        let id = out.add_vert(p);
+        edge_cut.insert(key, id);
+        id
+    };
+
+    for (fi, f) in wall.faces.iter().enumerate() {
+        if f.verts.len() != 3 {
+            continue;
+        }
+        let tri = [f.verts[0], f.verts[1], f.verts[2]];
+        let orig_n = orig_normals[fi];
+        let mat_id = f.mat_id;
+        let emit = |out: &mut PolyMesh, out_normals: &mut Vec<Vec3>, a: usize, b: usize, c: usize| -> bool {
+            if a == b || b == c || c == a {
+                return true;
+            }
+            let n = (out.verts[b] - out.verts[a]).cross(out.verts[c] - out.verts[a]);
+            let nl = n.len();
+            if nl > 1e-14 && orig_n.len_sq() > 1e-12 && (n / nl).dot(orig_n) <= 1e-4 {
+                return false;
+            }
+            let id = out.add_face(smallvec![a, b, c], op_id, None);
+            out.faces[id].mat_id = mat_id;
+            out_normals.push(orig_n);
+            true
+        };
+
+        let kept = [sd[tri[0]] <= eps, sd[tri[1]] <= eps, sd[tri[2]] <= eps];
+        let n_kept = kept.iter().filter(|&&k| k).count();
+        match n_kept {
+            0 => {}
+            3 => {
+                if sd[tri[0]] < -eps || sd[tri[1]] < -eps || sd[tri[2]] < -eps {
+                    let a = get_kept_v(tri[0], &mut vert_map, &mut out);
+                    let b = get_kept_v(tri[1], &mut vert_map, &mut out);
+                    let c = get_kept_v(tri[2], &mut vert_map, &mut out);
+                    if !emit(&mut out, &mut out_normals, a, b, c) {
+                        return None;
+                    }
+                }
+            }
+            1 => {
+                let k = if kept[0] { 0 } else if kept[1] { 1 } else { 2 };
+                let a_orig = tri[k];
+                let b_orig = tri[(k + 1) % 3];
+                let c_orig = tri[(k + 2) % 3];
+                if sd[a_orig] < -eps {
+                    let a = get_kept_v(a_orig, &mut vert_map, &mut out);
+                    let p_ab = get_cut_v(a_orig, b_orig, &mut edge_cut, &mut vert_map, &mut out);
+                    let p_ac = get_cut_v(a_orig, c_orig, &mut edge_cut, &mut vert_map, &mut out);
+                    if !emit(&mut out, &mut out_normals, a, p_ab, p_ac) {
+                        return None;
+                    }
+                }
+            }
+            2 => {
+                let c_pos = if !kept[0] { 0 } else if !kept[1] { 1 } else { 2 };
+                let a_orig = tri[(c_pos + 1) % 3];
+                let b_orig = tri[(c_pos + 2) % 3];
+                let c_orig = tri[c_pos];
+                if sd[a_orig].abs() <= eps && sd[b_orig].abs() <= eps {
+                    continue;
+                }
+                let a = get_kept_v(a_orig, &mut vert_map, &mut out);
+                let b = get_kept_v(b_orig, &mut vert_map, &mut out);
+                let p_bc = get_cut_v(b_orig, c_orig, &mut edge_cut, &mut vert_map, &mut out);
+                let p_ac = get_cut_v(a_orig, c_orig, &mut edge_cut, &mut vert_map, &mut out);
+                if !emit(&mut out, &mut out_normals, a, b, p_bc) {
+                    return None;
+                }
+                if !emit(&mut out, &mut out_normals, a, p_bc, p_ac) {
+                    return None;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if out.faces.is_empty() {
+        return None;
+    }
+
+    for slot in orig_to_wall.iter_mut() {
+        *slot = slot.and_then(|old_vi| vert_map[old_vi]);
+    }
+
+    let plane_tol = (2.0 * eps).max(1e-9);
+    let mut directed: std::collections::BTreeMap<(usize, usize), usize> = std::collections::BTreeMap::new();
+    for f in &out.faces {
+        let n = f.verts.len();
+        for i in 0..n {
+            let u = f.verts[i];
+            let v = f.verts[(i + 1) % n];
+            *directed.entry((u, v)).or_insert(0) += 1;
+        }
+    }
+    let mut next_map: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut boundary_count = 0usize;
+    for (&(u, v), &cnt) in &directed {
+        let rev_cnt = directed.get(&(v, u)).copied().unwrap_or(0);
+        if cnt > rev_cnt
+            && (out.verts[u].z - z_plane).abs() <= plane_tol
+            && (out.verts[v].z - z_plane).abs() <= plane_tol
+        {
+            if cnt - rev_cnt != 1 {
+                return None;
+            }
+            next_map.entry(v).or_default().push(u);
+            boundary_count += 1;
+        }
+    }
+    if boundary_count < 3 {
+        return None;
+    }
+
+    let bu = Vec3::X;
+    let bv = dir.cross(bu);
+    let proj2d = |vi: usize| -> (f64, f64) { (out.verts[vi].dot(bu), out.verts[vi].dot(bv)) };
+
+    let mut loops: Vec<Vec<usize>> = Vec::new();
+    while let Some((&start, nexts)) = next_map.iter().find(|(_, vs)| !vs.is_empty()) {
+        let first_next = nexts[0];
+        let mut loop_v = vec![start];
+        if let Some(vs) = next_map.get_mut(&start) {
+            vs.remove(0);
+        }
+        let mut prev = start;
+        let mut cur = first_next;
+        let mut guard = boundary_count + 2;
+        while cur != start && guard > 0 {
+            guard -= 1;
+            loop_v.push(cur);
+            let cands = next_map.get_mut(&cur)?;
+            if cands.is_empty() {
+                return None;
+            }
+            let pick = if cands.len() == 1 {
+                0
+            } else {
+                let p_prev = proj2d(prev);
+                let p_cur = proj2d(cur);
+                let in_ang = (p_prev.1 - p_cur.1).atan2(p_prev.0 - p_cur.0);
+                let mut best_i = 0usize;
+                let mut best_ang = f64::INFINITY;
+                for (ci, &nv) in cands.iter().enumerate() {
+                    let pn = proj2d(nv);
+                    let ang = (pn.1 - p_cur.1).atan2(pn.0 - p_cur.0);
+                    let mut diff = ang - in_ang;
+                    while diff <= 0.0 {
+                        diff += std::f64::consts::TAU;
+                    }
+                    if diff < best_ang {
+                        best_ang = diff;
+                        best_i = ci;
+                    }
+                }
+                best_i
+            };
+            let nxt = cands.remove(pick);
+            prev = cur;
+            cur = nxt;
+        }
+        if cur != start || loop_v.len() < 3 {
+            return None;
+        }
+        loops.push(loop_v);
+    }
+
+    type OuterLoop2d = (Vec<(f64, f64)>, Vec<usize>, f64);
+    let mut outers: Vec<OuterLoop2d> = Vec::new();
+    let mut holes: Vec<crate::curves::HoleLoop2d> = Vec::new();
+    for lv in loops {
+        let pts: Vec<(f64, f64)> = lv.iter().map(|&vi| proj2d(vi)).collect();
+        if loop_self_intersects_2d(&pts) {
+            return None;
+        }
+        let area = crate::curves::poly_area_2d(&pts);
+        if area > 1e-12 {
+            outers.push((pts, lv, area));
+        } else if area < -1e-12 {
+            holes.push((pts, lv));
+        }
+    }
+    if outers.is_empty() {
+        return None;
+    }
+
+    let mut assigned_holes: Vec<Vec<crate::curves::HoleLoop2d>> = vec![Vec::new(); outers.len()];
+    for (h_pts, h_idx) in holes {
+        let probe = h_pts[0];
+        let mut best_outer: Option<(usize, f64)> = None;
+        for (oi, (o_pts, _, o_area)) in outers.iter().enumerate() {
+            if crate::curves::pt_in_poly_2d(probe, o_pts)
+                && best_outer.is_none_or(|(_, ba)| *o_area < ba)
+            {
+                best_outer = Some((oi, *o_area));
+            }
+        }
+        let oi = best_outer?.0;
+        assigned_holes[oi].push((h_pts, h_idx));
+    }
+
+    for ((o_pts, o_idx, _), o_holes) in outers.into_iter().zip(assigned_holes) {
+        let cap_tris = crate::curves::triangulate_polygon_with_holes_2d(&o_pts, &o_idx, &o_holes);
+        if cap_tris.is_empty() {
+            return None;
+        }
+        for [a, b, c] in cap_tris {
+            let fi = out.add_face(smallvec![a, b, c], op_id, None);
+            out.faces[fi].mat_id = cap_mat_id;
+            out_normals.push(dir);
+        }
+    }
+
+    Some((out, out_normals))
+}
+
+/// Planar-trimmed cavity fallback for `solidify_mesh` on solids with flat Z bottom/top caps
+/// meeting densely spaced side rings (where 1-to-1 vertex-miter offset folds the cap rim past
+/// the adjacent side ring). Offsets side faces along side-only pseudonormals and trims/caps the
+/// inner cavity at exact offset Z planes (`z_min + inward` / `z_max - inward`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal solidify cap-trimming helper taking precomputed shell offsets"
+)]
+fn solidify_trimmed_z_caps(
+    mesh: &PolyMesh,
+    keep_faces: &[usize],
+    outer_v_disp: &[Vec3],
+    thickness: f64,
+    outer_fac: f64,
+    inner_fac: f64,
+    open_top: bool,
+    op_id: u32,
+) -> Option<PolyMesh> {
+    let bb = mesh.aabb();
+    let z_tol = (1e-4 * bb.size().z).max(1e-9);
+    let inward = thickness * (-inner_fac);
+    if inward <= 1e-12 || inward >= bb.size().z - 2.0 * z_tol {
+        return None;
+    }
+
+    let mut bot_faces: Vec<usize> = Vec::new();
+    let mut top_faces: Vec<usize> = Vec::new();
+    let mut side_faces: Vec<usize> = Vec::with_capacity(keep_faces.len());
+    for &fi in keep_faces {
+        let f = &mesh.faces[fi];
+        let n = mesh.face_normal(fi);
+        let z_avg = f.verts.iter().map(|&vi| mesh.verts[vi].z).sum::<f64>() / (f.verts.len().max(1) as f64);
+        let all_bot = f.verts.iter().all(|&vi| (mesh.verts[vi].z - bb.min.z).abs() < z_tol);
+        let all_top = f.verts.iter().all(|&vi| (mesh.verts[vi].z - bb.max.z).abs() < z_tol);
+        if (n.z < -0.85 && (z_avg - bb.min.z).abs() < z_tol) || (n.len_sq() < 1e-12 && all_bot) {
+            bot_faces.push(fi);
+        } else if !open_top
+            && ((n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol) || (n.len_sq() < 1e-12 && all_top))
+        {
+            top_faces.push(fi);
+        } else {
+            side_faces.push(fi);
+        }
+    }
+    if side_faces.is_empty() || (bot_faces.is_empty() && top_faces.is_empty()) {
+        return None;
+    }
+
+    let z_floor = if !bot_faces.is_empty() { Some(bb.min.z + inward) } else { None };
+    let z_ceil = if !top_faces.is_empty() { Some(bb.max.z - inward) } else { None };
+    if let (Some(zf), Some(zc)) = (z_floor, z_ceil) {
+        if zf >= zc - 2.0 * z_tol {
+            return None;
+        }
+    }
+
+    let nv = mesh.verts.len();
+    let mut v_norm = vec![Vec3::ZERO; nv];
+    let mut v_face_normals: Vec<Vec<Vec3>> = vec![Vec::new(); nv];
+    for &fi in &side_faces {
+        let f = &mesh.faces[fi];
+        let fnrm = mesh.face_normal(fi);
+        if fnrm.len_sq() < 1e-12 {
+            continue;
+        }
+        let k = f.verts.len();
+        for ci in 0..k {
+            let vi = f.verts[ci];
+            let p = mesh.verts[vi];
+            let prev = mesh.verts[f.verts[(ci + k - 1) % k]];
+            let next = mesh.verts[f.verts[(ci + 1) % k]];
+            let e1 = (prev - p).normalized();
+            let e2 = (next - p).normalized();
+            let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+            v_norm[vi] += fnrm * ang;
+            v_face_normals[vi].push(fnrm);
+        }
+    }
+    let mut v_disp_side = vec![Vec3::ZERO; nv];
+    for vi in 0..nv {
+        let n = v_norm[vi].normalized();
+        if n.len_sq() < 1e-12 {
+            continue;
+        }
+        let mut min_dot = 1.0f64;
+        for &fnrm in &v_face_normals[vi] {
+            let d = n.dot(fnrm);
+            if d > 0.1 {
+                min_dot = min_dot.min(d);
+            }
+        }
+        let miter = (1.0 / min_dot.max(0.45)).clamp(1.0, 2.2);
+        v_disp_side[vi] = n * (thickness * miter);
+    }
+
+    let mut wall = PolyMesh::new();
+    wall.materials = mesh.materials.clone();
+    let mut orig_to_wall: Vec<Option<usize>> = vec![None; nv];
+    let mut wall_orig_normals: Vec<Vec3> = Vec::with_capacity(side_faces.len() * 2);
+    for &fi in &side_faces {
+        let f = &mesh.faces[fi];
+        let mat_id = f.mat_id;
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            let orig_n = (mesh.verts[b] - mesh.verts[a])
+                .cross(mesh.verts[c] - mesh.verts[a])
+                .normalized();
+            let mut tv = [0usize; 3];
+            for (slot, &vi) in [a, b, c].iter().enumerate() {
+                tv[slot] = match orig_to_wall[vi] {
+                    Some(id) => id,
+                    None => {
+                        let p_in = mesh.verts[vi] + v_disp_side[vi] * inner_fac;
+                        let id = wall.add_vert(p_in);
+                        orig_to_wall[vi] = Some(id);
+                        id
+                    }
+                };
+            }
+            let nfi = wall.add_face(smallvec![tv[0], tv[1], tv[2]], op_id, None);
+            wall.faces[nfi].mat_id = mat_id;
+            wall_orig_normals.push(orig_n);
+        }
+    }
+
+    if let Some(zf) = z_floor {
+        let bot_mat = mesh.faces[bot_faces[0]].mat_id;
+        let (clipped, normals) =
+            clip_and_cap_wall_z(&wall, &wall_orig_normals, &mut orig_to_wall, zf, true, bot_mat, op_id)?;
+        wall = clipped;
+        wall_orig_normals = normals;
+    }
+    if let Some(zc) = z_ceil {
+        let top_mat = mesh.faces[top_faces[0]].mat_id;
+        let (clipped, normals) =
+            clip_and_cap_wall_z(&wall, &wall_orig_normals, &mut orig_to_wall, zc, false, top_mat, op_id)?;
+        wall = clipped;
+        let _ = normals;
+    }
+
+    let mut out = PolyMesh::new();
+    out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
+
+    let mut outer_map: Vec<Option<usize>> = vec![None; nv];
+    let mut dir_count: std::collections::BTreeMap<(usize, usize), usize> = std::collections::BTreeMap::new();
+    for &fi in keep_faces {
+        let f = &mesh.faces[fi];
+        let k = f.verts.len();
+        let mut ov: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
+        for &vi in &f.verts {
+            let oid = match outer_map[vi] {
+                Some(id) => id,
+                None => {
+                    let p_out = mesh.verts[vi] + outer_v_disp[vi] * outer_fac;
+                    let id = out.add_vert(p_out);
+                    outer_map[vi] = Some(id);
+                    id
+                }
+            };
+            ov.push(oid);
+        }
+        let ofi = out.add_face(ov, op_id, Some("outer"));
+        out.faces[ofi].mat_id = f.mat_id;
+        for t in &f.tags {
+            out.faces[ofi].add_tag(t.clone());
+        }
+        let orig_n = mesh.face_normal(fi);
+        if orig_n.len_sq() > 1e-12 && out.face_normal(ofi).dot(orig_n) <= 1e-4 {
+            return None;
+        }
+        for ci in 0..k {
+            let a = f.verts[ci];
+            let b = f.verts[(ci + 1) % k];
+            *dir_count.entry((a, b)).or_insert(0) += 1;
+        }
+    }
+
+    let inner_base = out.verts.len();
+    for &v in &wall.verts {
+        out.add_vert(v);
+    }
+    for f in &wall.faces {
+        let mut iv: SmallVec<[usize; 4]> = f.verts.iter().map(|&vi| inner_base + vi).collect();
+        iv.reverse();
+        let ifi = out.add_face(iv, op_id, Some("cavity"));
+        out.faces[ifi].mat_id = f.mat_id;
+    }
+
+    for (&(a, b), &cnt) in &dir_count {
+        if cnt == 1 && !dir_count.contains_key(&(b, a)) {
+            let oa = outer_map[a]?;
+            let ob = outer_map[b]?;
+            let ia = inner_base + orig_to_wall[a]?;
+            let ib = inner_base + orig_to_wall[b]?;
+            out.add_face(smallvec![ob, oa, ia, ib], op_id, Some("rim"));
+        }
+    }
+
+    out.ensure_outward_winding();
+    let inv = crate::MeshInvariants::compute(&out);
+    if !inv.watertight
+        || !inv.consistent_winding
+        || inv.non_manifold_edges != 0
+        || inv.boundary_edges != 0
+        || inv.signed_volume <= 0.0
+    {
+        return None;
+    }
+    if crate::boolean::check_self_intersections(&out, 4_000_000) == crate::boolean::OverlapCheck::Overlap {
+        return None;
+    }
+    Some(out)
 }
 
 /// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`) matching Blender's SimpleDeform math.
@@ -355,7 +908,7 @@ pub fn deform_simple(
                 }
             }
         }
-        other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper)")),
+        other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper|curve|lattice)")),
     }
 
     out.ensure_outward_winding();

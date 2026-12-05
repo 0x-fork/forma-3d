@@ -10,6 +10,7 @@ Each task defines:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-BLENDER_BIN = "/Applications/Blender.app/Contents/MacOS/Blender"
+BLENDER_BIN = (
+    os.environ.get("BLENDER_BIN")
+    or shutil.which("blender")
+    or "/Applications/Blender.app/Contents/MacOS/Blender"
+)
 REF_DIR = Path(__file__).resolve().parent / "ref_meshes"
 
 

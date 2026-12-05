@@ -65,7 +65,7 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 let vi = if raw_idx > 0 {
                     (raw_idx - 1) as usize
                 } else if raw_idx < 0 {
-                    let abs = (-raw_idx) as usize;
+                    let abs = raw_idx.unsigned_abs();
                     if abs > raw_verts.len() {
                         return Err(format!("OBJ negative vertex index {raw_idx} out of range"));
                     }
@@ -111,7 +111,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             for i in 0..n_tris {
                 let base = 84 + i * 50 + 12; // skip normal (12 bytes)
                 let mut tri = [0usize; 3];
-                for k in 0..3 {
+                for (k, slot) in tri.iter_mut().enumerate() {
                     let off = base + k * 12;
                     let x = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as f64;
                     let y = f32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as f64;
@@ -120,7 +120,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                         return Err("STL contains non-finite vertex".into());
                     }
                     let p = Vec3::new(x, y, z);
-                    tri[k] = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+                    *slot = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
                 }
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
                     mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
@@ -283,20 +283,21 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
     let mut off = 12usize;
     let mut json_slice: Option<&[u8]> = None;
     let mut bin_slice: Option<&[u8]> = None;
-    while off + 8 <= bytes.len() {
+    while bytes.len().saturating_sub(off) >= 8 {
         let clen = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
         let ctype = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
         off += 8;
-        if off + clen > bytes.len() {
+        let end = off.checked_add(clen).ok_or("GLB chunk length overflow")?;
+        if end > bytes.len() {
             return Err("GLB chunk length out of bounds".into());
         }
-        let chunk = &bytes[off..off + clen];
+        let chunk = &bytes[off..end];
         if ctype == 0x4E4F_534A {
             json_slice = Some(chunk);
         } else if ctype == 0x004E_4942 {
             bin_slice = Some(chunk);
         }
-        off += clen;
+        off = end;
     }
     let json_bytes = json_slice.ok_or("GLB missing JSON chunk")?;
     let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
@@ -367,19 +368,35 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                 }
             }
         }
+        const MAX_GLB_NODE_VISITS: usize = 16_384;
+        const MAX_GLB_MESH_INSTANCES: usize = 4_096;
+        let mut visits = 0usize;
         while let Some((ni, parent_m, depth)) = stack.pop() {
             if depth > 64 || ni >= nodes.len() {
                 continue;
             }
+            visits += 1;
+            if visits > MAX_GLB_NODE_VISITS {
+                return Err(format!(
+                    "GLB node hierarchy exceeds max traversal budget ({MAX_GLB_NODE_VISITS}; possible cycle or DAG blowup)"
+                ));
+            }
             let local = node_local_matrix(&nodes[ni]);
             let world = mat4_mul(&parent_m, &local);
             if let Some(mi) = nodes[ni].get("mesh").and_then(|v| v.as_u64()) {
+                if mesh_instances.len() >= MAX_GLB_MESH_INSTANCES {
+                    return Err(format!(
+                        "GLB exceeds max mesh instance budget ({MAX_GLB_MESH_INSTANCES})"
+                    ));
+                }
                 mesh_instances.push((mi as usize, world));
             }
             if let Some(ch) = nodes[ni].get("children").and_then(|v| v.as_array()) {
                 for c in ch {
                     if let Some(ci) = c.as_u64() {
-                        stack.push((ci as usize, world, depth + 1));
+                        if let Ok(ci_usize) = usize::try_from(ci) {
+                            stack.push((ci_usize, world, depth + 1));
+                        }
                     }
                 }
             }
@@ -411,12 +428,25 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
             let pos_acc = accessors.get(pos_acc_i as usize).ok_or("GLB POSITION accessor OOB")?;
             let pos_bv_i = pos_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB POSITION missing bufferView")? as usize;
             let pos_bv = buffer_views.get(pos_bv_i).ok_or("GLB POSITION bufferView OOB")?;
-            let pos_count = pos_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let pos_off = pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-                + pos_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let pos_stride = pos_bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
-            if pos_stride < 12 || pos_count == 0 || pos_off + (pos_count - 1) * pos_stride + 12 > bin.len() {
+            let pos_count = usize::try_from(pos_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+                .map_err(|_| "GLB POSITION count overflow")?;
+            let pos_bv_off = usize::try_from(pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+                .map_err(|_| "GLB POSITION bufferView offset overflow")?;
+            let pos_acc_off = usize::try_from(pos_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+                .map_err(|_| "GLB POSITION accessor offset overflow")?;
+            let pos_off = pos_bv_off.checked_add(pos_acc_off).ok_or("GLB POSITION offset overflow")?;
+            let pos_stride = usize::try_from(pos_bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(12))
+                .map_err(|_| "GLB POSITION stride overflow")?;
+            let pos_end = pos_count
+                .checked_sub(1)
+                .and_then(|last| last.checked_mul(pos_stride))
+                .and_then(|span| pos_off.checked_add(span))
+                .and_then(|end| end.checked_add(12));
+            if pos_stride < 12 || pos_count == 0 || pos_end.is_none_or(|end| end > bin.len()) {
                 return Err("GLB POSITION buffer slice out of bounds".into());
+            }
+            if pos_count > MAX_IMPORT_FACES * 3 {
+                return Err(format!("GLB POSITION vertex count ({pos_count}) exceeds budget"));
             }
 
             let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
@@ -453,18 +483,60 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                         .and_then(|p| p.get("baseColorFactor"))
                         .and_then(|v| v.as_array())
                         .filter(|a| a.len() >= 3)
-                        .map(|a| [
-                            a[0].as_f64().unwrap_or(0.7) as f32,
-                            a[1].as_f64().unwrap_or(0.7) as f32,
-                            a[2].as_f64().unwrap_or(0.7) as f32,
-                            a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
-                        ])
+                        .map(|a| {
+                            crate::export::linear_rgba_to_srgb([
+                                a[0].as_f64().unwrap_or(0.7) as f32,
+                                a[1].as_f64().unwrap_or(0.7) as f32,
+                                a[2].as_f64().unwrap_or(0.7) as f32,
+                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ])
+                        })
                         .unwrap_or([0.72, 0.75, 0.80, 1.0]);
-                    let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.1) as f32;
+                    let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                     let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                    let emissive = mval
+                        .get("emissiveFactor")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| a.len() >= 3)
+                        .map(|a| [
+                            crate::export::linear_to_srgb(a[0].as_f64().unwrap_or(0.0) as f32),
+                            crate::export::linear_to_srgb(a[1].as_f64().unwrap_or(0.0) as f32),
+                            crate::export::linear_to_srgb(a[2].as_f64().unwrap_or(0.0) as f32),
+                        ])
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    let exts = mval.get("extensions");
+                    let emissive_strength = exts
+                        .and_then(|e| e.get("KHR_materials_emissive_strength"))
+                        .and_then(|e| e.get("emissiveStrength"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.0) as f32;
+                    let transmission = exts
+                        .and_then(|e| e.get("KHR_materials_transmission"))
+                        .and_then(|e| e.get("transmissionFactor"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0) as f32;
+                    let ior = exts
+                        .and_then(|e| e.get("KHR_materials_ior"))
+                        .and_then(|e| e.get("ior"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.5) as f32;
+                    let double_sided = mval
+                        .get("doubleSided")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
                     let slot = out.materials.len() as u16;
-                    out.materials.push(Material { name, color: col, metallic, roughness });
+                    out.materials.push(Material {
+                        name,
+                        color: col,
+                        metallic,
+                        roughness,
+                        emissive,
+                        emissive_strength,
+                        transmission,
+                        ior,
+                        double_sided,
+                    });
                     mat_map.insert(mi, slot);
                     Some(slot)
                 });
@@ -474,18 +546,26 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                 let idx_acc = accessors.get(idx_acc_i as usize).ok_or("GLB indices accessor OOB")?;
                 let idx_bv_i = idx_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB indices missing bufferView")? as usize;
                 let idx_bv = buffer_views.get(idx_bv_i).ok_or("GLB indices bufferView OOB")?;
-                let count = idx_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let count = usize::try_from(idx_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .map_err(|_| "GLB indices count overflow")?;
                 let ctype = idx_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5123);
-                let ioff = idx_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-                    + idx_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let idx_bv_off = usize::try_from(idx_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .map_err(|_| "GLB indices bufferView offset overflow")?;
+                let idx_acc_off = usize::try_from(idx_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .map_err(|_| "GLB indices accessor offset overflow")?;
+                let ioff = idx_bv_off.checked_add(idx_acc_off).ok_or("GLB indices offset overflow")?;
                 let elem_sz = match ctype {
                     5121 => 1usize,
                     5123 => 2usize,
                     5125 => 4usize,
                     other => return Err(format!("GLB unsupported index componentType {other}")),
                 };
-                if ioff + count * elem_sz > bin.len() {
+                let iend = count.checked_mul(elem_sz).and_then(|n| ioff.checked_add(n));
+                if iend.is_none_or(|end| end > bin.len()) {
                     return Err("GLB indices buffer out of bounds".into());
+                }
+                if count > MAX_IMPORT_FACES * 3 + 3 {
+                    return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
                 }
                 let mut v = Vec::with_capacity(count);
                 for i in 0..count {

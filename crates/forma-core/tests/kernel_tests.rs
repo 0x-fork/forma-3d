@@ -7,7 +7,7 @@ use std::time::Instant;
 
 #[test]
 fn test_coplanar_union_exact_watertight() {
-    // Classic failure case where Blender 5.3 FLOAT boolean fails (vol=8, NM=22)
+    // Coplanar-face union of two touching cubes must merge cleanly with zero non-manifold edges.
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
@@ -242,7 +242,7 @@ fn test_all_12_benchmark_geometries_and_export() {
 
 #[test]
 fn test_chained_top_and_bottom_rim_bevel_matches_outer_rim() {
-    // Regression test for the #1 empirical LLM Pass@1 failure (hex_nut bevel shrinkage bug)
+    // Chaining bevel(top_rim) then bevel(bottom_rim) must preserve rim dimensions identically to bevel(outer_rim).
     let build = |mode: u8| -> MeshInvariants {
         let mut s = Scene::new();
         s.strict_manifold = true;
@@ -293,6 +293,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
             color: [0.72, 0.76, 0.82, 1.0],
             metallic: 0.9,
             roughness: 0.25,
+            ..Default::default()
         },
         None,
     );
@@ -324,13 +325,19 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
     forma_core::spatial::place_on_mesh(&mut cap_placed, s.get_part("flange").unwrap(), 0.0);
     assert!((cap_placed.aabb().min.z - 0.2).abs() < 1e-6);
 
-    // Verify GLB contains PBR materials & TEXCOORD_0
+    // Verify GLB contains PBR materials, omits unused TEXCOORD_0 when un-unwrapped, and emits TEXCOORD_0 after unwrap
     let glb_path = std::env::temp_dir().join("forma_pbr_test.glb");
     s.export(&glb_path, Some("flange")).unwrap();
     let glb_bytes = std::fs::read(&glb_path).unwrap();
     let glb_str = String::from_utf8_lossy(&glb_bytes);
     assert!(glb_str.contains("brushed_steel"), "GLB missing PBR material name");
-    assert!(glb_str.contains("TEXCOORD_0"), "GLB missing triplanar UVs");
+    assert!(!glb_str.contains("TEXCOORD_0"), "untextured GLB without UVs should omit unused TEXCOORD_0");
+
+    let mut unwrapped_flange = (**s.get_part("flange").unwrap()).clone();
+    forma_core::uv::unwrap_lscm(&mut unwrapped_flange, 45.0, 0.01).unwrap();
+    let unwrapped_glb = forma_core::export::write_glb_bytes(&unwrapped_flange, true).unwrap();
+    let unwrapped_str = String::from_utf8_lossy(&unwrapped_glb);
+    assert!(unwrapped_str.contains("TEXCOORD_0"), "unwrapped GLB missing TEXCOORD_0 UVs");
 
     // Verify pure-Rust <5ms headless PNG software renderer
     let png_path = std::env::temp_dir().join("forma_preview_test.png");
@@ -348,7 +355,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
 }
 
 #[test]
-fn test_v03_pipe_loft_thread_creased_subsurf_and_3mf_export() {
+fn test_pipe_loft_thread_creased_subsurf_and_3mf_export() {
     // 1. Pipe primitive: exact genus=1, watertight, 0 non-manifold edges
     let pipe = forma_core::primitives::make_pipe(0.6, 0.4, 2.0, 32, 1).unwrap();
     let pinv = MeshInvariants::compute(&pipe);
@@ -388,7 +395,7 @@ fn test_v03_pipe_loft_thread_creased_subsurf_and_3mf_export() {
 }
 
 #[test]
-fn test_v04_step_blueprint_svg_sweep_and_text3d() {
+fn test_step_blueprint_svg_sweep_and_text3d() {
     // 1. Arbitrary 2D profile sweep along 3D L-rail
     let prof = [(-0.1, -0.05), (0.1, -0.05), (0.1, 0.05), (-0.1, 0.05)];
     let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)];
@@ -416,7 +423,7 @@ fn test_v04_step_blueprint_svg_sweep_and_text3d() {
 }
 
 #[test]
-fn test_issue_1_strict_patterns_zero_vol_and_scale_invariant_csg() {
+fn test_strict_patterns_zero_vol_and_scale_invariant_csg() {
     // 1. Overlapping linear pattern: union=true merges cleanly; union=false rejected under strict
     let mut s = Scene::new();
     s.strict_manifold = true;
@@ -533,9 +540,7 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
     assert!((rt_zup.aabb().min - orig_bb.min).len() < 1e-4);
     assert!((rt_zup.aabb().max - orig_bb.max).len() < 1e-4);
 
-    // Legacy forma-core 0.2 GLB (without extras.forma_yup) stays Z-up by default
-    let mut legacy_json = gltf.clone();
-    legacy_json["asset"] = serde_json::json!({"version": "2.0", "generator": "forma-core 0.2"});
+    // Older forma-core GLBs without extras.forma_yup stay Z-up on import
     let glb_raw_z = write_glb_bytes(&orig, false).unwrap();
     let ljlen = u32::from_le_bytes([glb_raw_z[12], glb_raw_z[13], glb_raw_z[14], glb_raw_z[15]]) as usize;
     let bin_part = &glb_raw_z[20 + ljlen..];
@@ -600,7 +605,7 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
 
 #[test]
 fn test_ergonomics_radial_axis_disjoint_array_caps_and_high_segs() {
-    // 1. High-resolution wheel rim (segs=96, previously clamped at 48)
+    // 1. High-resolution wheel rim (segs=96)
     let rim = forma_core::primitives::make_pipe(1.0, 0.88, 0.14, 96, 1).unwrap();
     let rinv = MeshInvariants::compute(&rim);
     assert!(rinv.is_valid_solid() && rinv.genus == 1 && rinv.faces == 96 * 4, "rim={rinv:?}");
@@ -619,7 +624,7 @@ fn test_ergonomics_radial_axis_disjoint_array_caps_and_high_segs() {
     let ybb = ring_y.aabb();
     assert!((ybb.size().y - 0.04).abs() < 1e-4 && ybb.size().x > 1.8 && ybb.size().z > 1.8, "axis=y ring should lie in XZ plane: {ybb:?}");
 
-    // 3. 100-instance disjoint linear array passes via O(1) AABB fast-path (previously capped at 32)
+    // 3. 100-instance disjoint linear array passes via O(1) AABB fast-path
     let plank = forma_core::primitives::make_box(0.05, 1.0, 0.02, 5);
     let deck = forma_core::ops::array_linear(&plank, 100, Vec3::new(0.1, 0.0, 0.0), true, 6).unwrap();
     let dinv = MeshInvariants::compute(&deck);
@@ -680,11 +685,11 @@ fn test_bevel_xy_clamping_solidify_guard_and_bvh_self_intersection() {
 }
 
 #[test]
-fn test_issue_5_rim_breaking_scallop_cuts() {
+fn test_rim_breaking_scallop_cuts() {
     use forma_core::boolean::boolean_batch;
     use forma_core::primitives::make_cylinder;
 
-    // Exact Issue #5 base: cyl(0.6, 0.5, segs=48) | cut(cyl(0.25, 1))
+    // Hollow ring base: cyl(0.6, 0.5, segs=48) | cut(cyl(0.25, 1))
     let mut base_s = Scene::new();
     base_s.strict_manifold = true;
     base_s.add_cyl("ring", 0.6, 0.5, 48, Vec3::ZERO, 'z').unwrap();
@@ -706,7 +711,7 @@ fn test_issue_5_rim_breaking_scallop_cuts() {
     c120.translate(pts[2]);
     let single = forma_core::boolean::boolean_op(&base, &c120, BoolOp::Difference, None, 11).unwrap();
     let sinv = MeshInvariants::compute(&single);
-    assert!(sinv.is_valid_solid() && sinv.genus == 1, "Issue #5 single 120-deg cut failed: {sinv:?}");
+    assert!(sinv.is_valid_solid() && sinv.genus == 1, "single 120-deg scallop cut failed: {sinv:?}");
 
     // 2. All 6 batched cuts
     let tools: Vec<_> = pts
@@ -719,15 +724,15 @@ fn test_issue_5_rim_breaking_scallop_cuts() {
         .collect();
     let batched = boolean_batch(&base, &tools, BoolOp::Difference, None, 13).unwrap();
     let binv = MeshInvariants::compute(&batched);
-    assert!(binv.is_valid_solid() && binv.genus == 1, "Issue #5 batched 6 cuts failed: {binv:?}");
+    assert!(binv.is_valid_solid() && binv.genus == 1, "batched 6 scallop cuts failed: {binv:?}");
 
     // 3. All 6 sequential cuts
-    let mut seq = base.clone();
+    let mut seq = base;
     for (i, t) in tools.iter().enumerate() {
         seq = forma_core::boolean::boolean_op(&seq, t, BoolOp::Difference, None, 20 + i as u32).unwrap();
     }
     let qinv = MeshInvariants::compute(&seq);
-    assert!(qinv.is_valid_solid() && qinv.genus == 1, "Issue #5 sequential 6 cuts failed: {qinv:?}");
+    assert!(qinv.is_valid_solid() && qinv.genus == 1, "sequential 6 scallop cuts failed: {qinv:?}");
 }
 
 #[test]
@@ -777,7 +782,7 @@ fn test_batch_hole_rows_8_to_20_holes_all_scales() {
 }
 
 #[test]
-fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
+fn test_twisted_loft_shell_cut_and_scale_invariant_vol() {
     use std::f64::consts::PI;
 
     // 1. Scale-invariant negligible-volume check: tiny 1e-4 cube passes, giant pancake fails
@@ -840,25 +845,25 @@ fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
             .collect()
     };
 
-    // Issue #10: shell(0.01, open_top=true) and solidify on SUB=1, 2 twisted loft -> g=0
+    // shell(0.01, open_top=true) and solidify on twisted loft at SUB=1, 2 -> g=0
     for sub in [1usize, 2] {
         let outer = forma_core::primitives::make_loft(&build_sections(0.065, 0.0, 0.30, sub), n, 10).unwrap();
         let shelled = forma_core::ops::shell_solid(&outer, 0.01, true, 11).unwrap();
         let sh_inv = MeshInvariants::compute(&shelled);
-        assert!(sh_inv.is_valid_solid() && sh_inv.genus == 0, "Issue #10 shell SUB={sub}: {sh_inv:?}");
+        assert!(sh_inv.is_valid_solid() && sh_inv.genus == 0, "twisted loft shell SUB={sub}: {sh_inv:?}");
 
         let solidified = forma_core::deform::solidify_mesh(&outer, 0.01, -1.0, true, 12).unwrap();
         let so_inv = MeshInvariants::compute(&solidified);
-        assert!(so_inv.is_valid_solid() && so_inv.genus == 0, "Issue #10 solidify SUB={sub}: {so_inv:?}");
+        assert!(so_inv.is_valid_solid() && so_inv.genus == 0, "twisted loft solidify SUB={sub}: {so_inv:?}");
     }
 
-    // Issue #11: outer_loft | cut(inner_loft) at SUB=7, 8 -> WT=ok NM=0 g=0
+    // outer_loft | cut(inner_loft) at SUB=7, 8 -> WT=ok NM=0 g=0
     for sub in [7usize, 8] {
         let outer = forma_core::primitives::make_loft(&build_sections(0.065, 0.0, 0.30, sub), n, 20).unwrap();
         let inner = forma_core::primitives::make_loft(&build_sections(0.055, 0.01, 0.32, sub), n, 21).unwrap();
         let cut = forma_core::boolean::boolean_op(&outer, &inner, BoolOp::Difference, None, 22).unwrap();
         let cinv = MeshInvariants::compute(&cut);
-        assert!(cinv.is_valid_solid() && cinv.genus == 0, "Issue #11 loft cut SUB={sub}: {cinv:?}");
+        assert!(cinv.is_valid_solid() && cinv.genus == 0, "twisted loft cut SUB={sub}: {cinv:?}");
     }
 }
 
@@ -930,7 +935,7 @@ fn test_strict_volume_floor_is_relative_to_the_part() {
 }
 
 #[test]
-fn test_issue_34_shell_preserves_walls_on_notches_and_holes() {
+fn test_shell_preserves_walls_on_notches_and_holes() {
     // 1. L-shaped tray: outline area=5, inward 0.1 offset area=3.84 -> wall section=1.16, vol=1.544
     let mut s = Scene::new();
     s.strict_manifold = true;
@@ -948,8 +953,7 @@ fn test_issue_34_shell_preserves_walls_on_notches_and_holes() {
     assert_eq!(l_sec.loops, 2, "l_tray section at z=0.5 should have outer+inner loop, got {:?}", l_sec);
     assert!((l_sec.area - 1.16).abs() < 1e-3, "l_tray section area={}, expected 1.16", l_sec.area);
 
-    // 2. U-shaped tray: outline area=8, inward 0.1 offset area=5.8 -> wall section=2.2, vol=2.384 (Wait: 8*0.1 + (8-5.8)*0.9 = 2.78? Let's verify U-tray area!)
-    // U-shape [(0,0),(4,0),(4,3),(3,3),(3,1),(1,1),(1,3),(0,3)] has area = 4*3 - 2*2 = 8; inward 0.1 offset has exact volume 2.384!
+    // 2. U-shaped tray: outline area = 8 (4*3 - 2*2); inward 0.1 shell has exact volume 2.384.
     s.add_extrude_2d(
         "u_tray",
         &[
@@ -988,7 +992,7 @@ fn test_issue_34_shell_preserves_walls_on_notches_and_holes() {
 }
 
 #[test]
-fn test_issue_35_bevel_vertical_after_hole_cut_and_curved_wall_guard() {
+fn test_bevel_vertical_after_hole_cut_and_curved_wall_guard() {
     // 1. Cut hole first, then bevel(vertical, 0.2, segs=3) -> must match bevel-first cut-second
     let mut s_after = Scene::new();
     s_after.strict_manifold = true;
@@ -1059,6 +1063,7 @@ fn test_snapshot_restores_last_modified_and_mesh_materials() {
             color: [1.0, 0.0, 0.0, 1.0],
             metallic: 0.0,
             roughness: 0.5,
+            ..Default::default()
         },
         None,
     );
@@ -1094,7 +1099,7 @@ fn test_snapshot_restores_last_modified_and_mesh_materials() {
 }
 
 #[test]
-fn test_audit_hardening_unit_scale_tiny_hole_and_close_shell_holes() {
+fn test_unit_scale_tiny_hole_and_close_shell_holes() {
     // 1. Unit-scale box (scale=5.0 inside 0.25..8.0) with a 0.0005 radius cutter must normalize to feature scale
     let mut s = Scene::new();
     s.strict_manifold = true;
@@ -1117,4 +1122,302 @@ fn test_audit_hardening_unit_scale_tiny_hole_and_close_shell_holes() {
         format!("{err}").contains("between adjacent holes"),
         "expected adjacent-hole clearance error, got {err}"
     );
+}
+
+#[test]
+fn test_sweep_and_sweep_advanced_share_initial_frame() {
+    // Non-square profile along +X so a 90-degree frame flip would swap Y and Z extents.
+    let prof = [(-0.4, -0.1), (0.4, -0.1), (0.4, 0.1), (-0.4, 0.1)];
+    let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
+    let plain = forma_core::primitives::make_sweep(&prof, &path, false, 1).unwrap();
+    let adv = forma_core::curves::make_sweep_advanced(&prof, &path, 1.0, 0.0, false, 2).unwrap();
+    let sz_plain = plain.aabb().size();
+    let sz_adv = adv.aabb().size();
+    assert!(
+        (sz_plain - sz_adv).len() < 1e-9,
+        "make_sweep ({sz_plain:?}) and make_sweep_advanced ({sz_adv:?}) must agree on frame orientation"
+    );
+}
+
+#[test]
+fn test_deform_curve_on_3d_bezier_has_no_false_self_intersection() {
+    let path = forma_core::curves::eval_bezier_3d(
+        &[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.2),
+            Vec3::new(2.5, 0.8, 1.2),
+            Vec3::new(3.5, 0.0, 0.0),
+        ],
+        24,
+    )
+    .unwrap();
+    let beam = forma_core::primitives::make_box(3.5, 0.3, 0.3, 1);
+    let curved = forma_core::deform::deform_curve(&beam, &path, 'x', 2).unwrap();
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    let inv = s.set_part("curved", curved).expect("smooth curved beam must pass strict manifold check");
+    assert!(inv.is_valid_solid());
+}
+
+#[test]
+fn test_issue_82_glb_base_color_srgb_to_linear_roundtrip() {
+    let mut b = forma_core::primitives::make_box(1.0, 1.0, 1.0, 1);
+    let srgb = [0.5_f32, 0.2, 0.8, 0.75];
+    b.assign_material(
+        forma_core::Material {
+            name: "swatch".into(),
+            color: srgb,
+            metallic: 0.2,
+            roughness: 0.7,
+            ..Default::default()
+        },
+        None,
+    );
+
+    let parse_glb_base_color = |glb: &[u8]| -> [f64; 4] {
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let v: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let arr = v["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
+        [
+            arr[0].as_f64().unwrap(),
+            arr[1].as_f64().unwrap(),
+            arr[2].as_f64().unwrap(),
+            arr[3].as_f64().unwrap(),
+        ]
+    };
+
+    // Expected IEC 61966-2-1 linear RGB values (alpha stays linear)
+    let expected_lin = [0.21404114_f64, 0.03310477, 0.60382734, 0.75];
+
+    // Single-mesh GLB export
+    let single_glb = forma_core::export::write_glb_bytes(&b, true).unwrap();
+    let single_bc = parse_glb_base_color(&single_glb);
+    for i in 0..4 {
+        assert!(
+            (single_bc[i] - expected_lin[i]).abs() < 1e-4,
+            "single GLB baseColorFactor[{i}]={} != expected {}",
+            single_bc[i],
+            expected_lin[i]
+        );
+    }
+
+    // Multi-part scene GLB export
+    let mut scene = Scene::new();
+    scene.set_part("swatch", b).unwrap();
+    let scene_glb = scene.export_scene_glb_bytes(true).unwrap();
+    let scene_bc = parse_glb_base_color(&scene_glb);
+    for i in 0..4 {
+        assert!(
+            (scene_bc[i] - expected_lin[i]).abs() < 1e-4,
+            "scene GLB baseColorFactor[{i}]={} != expected {}",
+            scene_bc[i],
+            expected_lin[i]
+        );
+    }
+
+    // Importing the GLB back converts linear -> sRGB losslessly
+    let reimported = forma_core::import::read_glb_bytes_with_opts(&single_glb, None).unwrap();
+    assert_eq!(reimported.materials.len(), 1);
+    for (i, &expected) in srgb.iter().enumerate() {
+        assert!(
+            (reimported.materials[0].color[i] - expected).abs() < 1e-4,
+            "round-trip sRGB color[{i}]={} != {expected}",
+            reimported.materials[0].color[i],
+        );
+    }
+}
+
+#[test]
+fn test_issue_93_open_top_requires_flat_top_face() {
+    let sph = forma_core::primitives::make_sphere(1.0, 24, 16, 1);
+    let err = forma_core::ops::shell_solid(&sph, 0.1, true, 2).unwrap_err();
+    assert!(err.contains("open_top=true"), "expected open_top error on sphere, got {err}");
+    let err2 = forma_core::deform::solidify_mesh(&sph, 0.1, -1.0, true, 3).unwrap_err();
+    assert!(err2.contains("open_top=true"), "expected open_top error on solidify sphere, got {err2}");
+
+    let mut hcyl = forma_core::primitives::make_cylinder(1.0, 3.0, 24, 4);
+    hcyl.rotate_deg(0.0, 90.0, 0.0);
+    assert!(forma_core::ops::shell_solid(&hcyl, 0.1, true, 5).is_err());
+
+    // Closed shell (open_top=false) on sphere still works cleanly
+    let closed = forma_core::ops::shell_solid(&sph, 0.1, false, 6).unwrap();
+    let cinv = MeshInvariants::compute(&closed);
+    assert!(cinv.is_valid_solid() && cinv.components == 2);
+}
+
+#[test]
+fn test_issue_94_bevel_general_polyhedron_is_deterministic() {
+    let build = || -> Vec<u8> {
+        let mut m = forma_core::primitives::make_box(2.0, 1.0, 1.0, 1);
+        m = forma_core::ops::bevel_edges(&m, &EdgeSelector::All, 0.1, 1, 2).unwrap();
+        let stats = forma_core::uv::unwrap_lscm(&mut m, 45.0, 0.01).unwrap();
+        assert_eq!(stats.inverted_tris, 0);
+        forma_core::export::write_glb_bytes(&m, true).unwrap()
+    };
+    let first = build();
+    for _ in 0..8 {
+        assert_eq!(build(), first, "bevel(all) + unwrap() must produce byte-identical GLB");
+    }
+}
+
+#[test]
+fn test_issue_81_remesh_voxel_preserves_center_all_axes() {
+    for &vs in &[0.03, 0.05, 0.1] {
+        let b = forma_core::primitives::make_box(1.0, 1.0, 1.0, 1);
+        let r = forma_core::remesh::remesh_voxel(&b, vs, 2).unwrap();
+        let c = r.aabb().center();
+        assert!(
+            c.len() < 1e-3,
+            "voxel_size={vs}: expected center near (0,0,0), got {c:?}"
+        );
+    }
+    let mut b_off = forma_core::primitives::make_box(1.0, 1.0, 1.0, 3);
+    b_off.translate(Vec3::new(10.0, 10.0, 10.0));
+    let r_off = forma_core::remesh::remesh_voxel(&b_off, 0.1, 4).unwrap();
+    let c_off = r_off.aabb().center();
+    assert!(
+        (c_off - Vec3::new(10.0, 10.0, 10.0)).len() < 1e-3,
+        "translated box center shifted to {c_off:?}"
+    );
+}
+
+#[test]
+fn test_issue_78_high_res_twisted_loft_shell_and_cut() {
+    use forma_core::boolean::has_self_intersections;
+    use std::f64::consts::PI;
+
+    let side = 0.20_f64;
+    let r_corner = 0.03_f64;
+    let inr = side / (2.0 * 3.0_f64.sqrt());
+    let cd = 2.0 * (inr - r_corner);
+    let levels = [0.0_f64, 0.10, 0.20, 0.30];
+
+    // Exact rounded-equilateral-triangle polar radius sampler from issue #78
+    let polar_radii = |n: usize, flip: bool, rr: f64| -> Vec<f64> {
+        let samples = 240usize;
+        let mut boundary: Vec<(f64, f64)> = Vec::with_capacity(3 * samples);
+        for k in 0..3 {
+            let t = (90.0 + 120.0 * (k as f64) + if flip { 180.0 } else { 0.0 }).to_radians();
+            let (cx, cy) = (cd * t.cos(), cd * t.sin());
+            for j in 0..samples {
+                let a = t - 60.0_f64.to_radians() + 120.0_f64.to_radians() * (j as f64) / (samples as f64);
+                boundary.push((cx + rr * a.cos(), cy + rr * a.sin()));
+            }
+        }
+        let m = boundary.len();
+        (0..n)
+            .map(|i| {
+                let phi = 2.0 * PI * (i as f64) / (n as f64);
+                let (dx, dy) = (phi.cos(), phi.sin());
+                let mut best = f64::INFINITY;
+                for j in 0..m {
+                    let (x1, y1) = boundary[j];
+                    let (x2, y2) = boundary[(j + 1) % m];
+                    let (ex, ey) = (x2 - x1, y2 - y1);
+                    let den = dx * ey - dy * ex;
+                    if den.abs() < 1e-15 {
+                        continue;
+                    }
+                    let t = (x1 * ey - y1 * ex) / den;
+                    let u = (x1 * dy - y1 * dx) / den;
+                    if t > 0.0 && (-1e-9..=1.0 + 1e-9).contains(&u) && t < best {
+                        best = t;
+                    }
+                }
+                best
+            })
+            .collect()
+    };
+
+    let build_sections = |n: usize, sub: usize, rr: f64, z0: f64, ztop: f64| -> Vec<(f64, Vec<(f64, f64)>)> {
+        let ra = polar_radii(n, false, rr);
+        let rb = polar_radii(n, true, rr);
+        let mut raw: Vec<(f64, Vec<f64>)> = Vec::new();
+        for l in 0..3 {
+            let (a, b) = if l % 2 == 0 { (&ra, &rb) } else { (&rb, &ra) };
+            for s in 0..sub {
+                let f = (s as f64) / (sub as f64);
+                let w = 0.5 - 0.5 * (PI * f).cos();
+                let zl = (levels[l] + f * (levels[l + 1] - levels[l])).max(z0);
+                let rs: Vec<f64> = (0..n).map(|i| a[i] * (1.0 - w) + b[i] * w).collect();
+                raw.push((zl, rs));
+            }
+        }
+        raw.push((if ztop > levels[3] { ztop } else { levels[3] }, rb));
+        let mut dedup: Vec<(f64, Vec<f64>)> = Vec::new();
+        for (z, r) in raw {
+            if let Some(prev) = dedup.last_mut() {
+                if (prev.0 - z).abs() < 1e-9 {
+                    *prev = (z, r);
+                    continue;
+                }
+            }
+            dedup.push((z, r));
+        }
+        dedup
+            .into_iter()
+            .map(|(z, rs)| {
+                let z_r = (z * 1e5).round() * 1e-5;
+                let poly: Vec<(f64, f64)> = (0..n)
+                    .map(|i| {
+                        let phi = 2.0 * PI * (i as f64) / (n as f64);
+                        let x = (rs[i] * phi.cos() * 1e5).round() * 1e-5;
+                        let y = (rs[i] * phi.sin() * 1e5).round() * 1e-5;
+                        (x, y)
+                    })
+                    .collect();
+                (z_r, poly)
+            })
+            .collect()
+    };
+
+    // Part 1: shell(0.01) must succeed even when vertical section spacing dz <= thickness (SUB >= 9..15)
+    for (n, sub) in [(48usize, 9usize), (48, 10), (48, 12), (48, 15), (96, 12)] {
+        let outer = forma_core::primitives::make_loft(&build_sections(n, sub, r_corner, 0.0, 0.30), n, 1).unwrap();
+        for open_top in [true, false] {
+            let shelled = forma_core::ops::shell_solid(&outer, 0.01, open_top, 2)
+                .unwrap_or_else(|e| panic!("shell(0.01, open_top={open_top}) failed at N={n} SUB={sub}: {e}"));
+            let inv = MeshInvariants::compute(&shelled);
+            assert!(
+                inv.is_valid_solid() && inv.genus == 0 && !has_self_intersections(&shelled),
+                "invalid shell(0.01, open_top={open_top}) at N={n} SUB={sub}: {inv:?}"
+            );
+        }
+    }
+    // Excessive thickness (> 30 mm corner radius) must still be cleanly rejected
+    let outer_48 = forma_core::primitives::make_loft(&build_sections(48, 12, r_corner, 0.0, 0.30), 48, 3).unwrap();
+    assert!(
+        forma_core::ops::shell_solid(&outer_48, 0.045, true, 4).is_err(),
+        "shell exceeding corner radius must still return Err"
+    );
+
+    // Part 2: outer_loft | cut(inner_loft) across previously failing (N, SUB) combinations
+    for (n, sub) in [
+        (32usize, 8usize),
+        (32, 12),
+        (48, 12),
+        (64, 6),
+        (64, 10),
+        (64, 12),
+        (96, 6),
+        (96, 8),
+        (96, 10),
+        (96, 11),
+        (96, 12),
+        (128, 6),
+        (128, 10),
+        (128, 12),
+    ] {
+        let outer = forma_core::primitives::make_loft(&build_sections(n, sub, r_corner, 0.0, 0.30), n, 10).unwrap();
+        let inner = forma_core::primitives::make_loft(&build_sections(n, sub, r_corner - 0.01, 0.01, 0.32), n, 11).unwrap();
+        let vase = forma_core::boolean::boolean_op(&outer, &inner, BoolOp::Difference, None, 12)
+            .unwrap_or_else(|e| panic!("loft cut failed at N={n} SUB={sub}: {e}"));
+        let inv = MeshInvariants::compute(&vase);
+        assert!(
+            inv.is_valid_solid() && inv.genus == 0 && !has_self_intersections(&vase),
+            "invalid loft cut at N={n} SUB={sub}: {inv:?}"
+        );
+    }
 }

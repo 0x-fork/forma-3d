@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "forma-cli"
-version = "0.4.2"
+version = "0.4.5"
 dependencies = [
  "forma-core",
  "forma-lang",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "forma-core"
-version = "0.4.2"
+version = "0.4.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -23,26 +23,34 @@ dependencies = [
 
 [[package]]
 name = "forma-lang"
-version = "0.4.2"
+version = "0.4.5"
 dependencies = [
  "forma-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "forma-mcp"
+version = "0.4.5"
+dependencies = [
+ "forma-core",
+ "forma-lang",
+ "serde_json",
+]
+
+[[package]]
+name = "forma-print"
 version = "0.4.2"
 dependencies = [
  "forma-core",
  "forma-lang",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "forma-server"
-version = "0.4.2"
+version = "0.4.5"
 dependencies = [
  "forma-core",
  "forma-lang",
@@ -51,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "forma-wasm"
-version = "0.4.2"
+version = "0.4.5"
 dependencies = [
  "forma-core",
  "forma-lang",

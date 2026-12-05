@@ -46,7 +46,7 @@ fn pipe_rejects_extra_positional_arguments() {
 }
 
 #[test]
-fn pipe_valid_forms_from_the_spec_still_evaluate() {
+fn pipe_valid_forms_from_the_spec_evaluate() {
     for src in [
         "p = box(1,2,3)",
         "p = box(2)",
@@ -153,4 +153,32 @@ fn pipe_count_arguments_must_be_whole_and_non_negative() {
         let e = pipe_err(src);
         assert!(e.contains("whole numbers"), "{src} -> {e}");
     }
+}
+
+#[test]
+fn pipe_spec_kwargs_extrude2d_z0_and_readable_syntax_errors() {
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    // SPEC_PIPE short kwarg aliases must evaluate cleanly.
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "b = thread(r0=0.3, r1=0.4, pitch=0.15, turns=4)\nsection(p=b, z=0.0)\ndel(tag=\"b\")",
+    )
+    .unwrap();
+    assert!(s.part_names().is_empty());
+
+    // extrude2d(z0=..., z1=...) respects extrusion bounds without double-shifting Z.
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "e = extrude2d([(0,0),(1,0),(1,1),(0,1)], z0=5, z1=2)",
+    )
+    .unwrap();
+    let bb = s.get_part("e").unwrap().aabb();
+    assert!((bb.min.z - 2.0).abs() < 1e-9 && (bb.max.z - 5.0).abs() < 1e-9, "bbox={bb:?}");
+
+    // Parser syntax errors use readable token descriptions, not internal enum names.
+    let err = pipe_err("a = box(1, 1");
+    assert!(err.contains("expected ')'") && err.contains("end of input"), "err={err}");
 }

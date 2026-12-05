@@ -8,12 +8,39 @@ use std::collections::{BTreeMap, HashMap};
 
 pub type LineageId = u64;
 
+#[inline]
+fn default_emissive_strength() -> f32 {
+    1.0
+}
+
+#[inline]
+fn default_ior() -> f32 {
+    1.5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Material {
     pub name: String,
+    /// Display sRGB `[r, g, b]` plus linear `alpha` in `0.0..=1.0`.
+    /// Converted to linear RGB on glTF 2.0 `baseColorFactor` export.
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// Display sRGB emissive color `[r, g, b]` in `0.0..=1.0` (all zeros = non-emissive).
+    #[serde(default)]
+    pub emissive: [f32; 3],
+    /// Emissive intensity multiplier (`>= 0.0`, default `1.0`; emits `KHR_materials_emissive_strength` when `!= 1.0`).
+    #[serde(default = "default_emissive_strength")]
+    pub emissive_strength: f32,
+    /// Optical transmission factor `0.0..=1.0` (`KHR_materials_transmission`) for glass/water.
+    #[serde(default)]
+    pub transmission: f32,
+    /// Index of refraction (`1.0..=3.0`, default `1.5`; emits `KHR_materials_ior` when `!= 1.5`).
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+    /// Render both sides of faces (emits glTF `doubleSided: true`).
+    #[serde(default)]
+    pub double_sided: bool,
 }
 
 impl Default for Material {
@@ -21,9 +48,29 @@ impl Default for Material {
         Self {
             name: "default".into(),
             color: [0.78, 0.80, 0.84, 1.0],
-            metallic: 0.1,
+            metallic: 0.0,
             roughness: 0.55,
+            emissive: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
+            transmission: 0.0,
+            ior: 1.5,
+            double_sided: false,
         }
+    }
+}
+
+impl Material {
+    /// True when the material uses alpha blending (`color[3] < 1.0`).
+    #[inline]
+    pub fn is_alpha_blended(&self) -> bool {
+        self.color[3] < 1.0 - 1e-4
+    }
+
+    /// True when any emissive channel is non-zero with positive strength.
+    #[inline]
+    pub fn has_emissive(&self) -> bool {
+        self.emissive_strength > 1e-4
+            && (self.emissive[0] > 1e-6 || self.emissive[1] > 1e-6 || self.emissive[2] > 1e-6)
     }
 }
 
@@ -105,14 +152,18 @@ impl Default for PolyMesh {
     }
 }
 
+/// Default auto-smooth dihedral threshold in degrees (keeps 45°/60°/90° hard edges crisp
+/// while smoothly shading curved primitives, multi-segment bevels, and organic surfaces).
+pub const DEFAULT_SMOOTH_ANGLE_DEG: f64 = 35.0;
+
 impl PolyMesh {
     pub fn new() -> Self {
         Self {
             verts: Vec::new(),
             faces: Vec::new(),
             materials: Vec::new(),
-            smooth_angle_deg: None,
-            weighted_normals: false,
+            smooth_angle_deg: Some(DEFAULT_SMOOTH_ANGLE_DEG),
+            weighted_normals: true,
             next_lineage: 1,
         }
     }
@@ -263,7 +314,7 @@ impl PolyMesh {
         }
         let id = self.add_material(mat);
         for f in &mut self.faces {
-            if tag_filter.map_or(true, |t| f.has_tag(t)) {
+            if tag_filter.is_none_or(|t| f.has_tag(t)) {
                 f.mat_id = id;
             }
         }
@@ -357,7 +408,7 @@ impl PolyMesh {
         for i in 1..(fv.len() - 1) {
             let e1 = self.verts[fv[i]] - v0;
             let e2 = self.verts[fv[i + 1]] - v0;
-            area_vec = area_vec + e1.cross(e2);
+            area_vec += e1.cross(e2);
         }
         0.5 * area_vec.len()
     }
@@ -369,7 +420,7 @@ impl PolyMesh {
         }
         let mut sum = Vec3::ZERO;
         for &vi in fv {
-            sum = sum + self.verts[vi];
+            sum += self.verts[vi];
         }
         sum / (fv.len() as f64)
     }
@@ -465,8 +516,7 @@ impl PolyMesh {
                     continue;
                 }
                 let mut any_inside = false;
-                for j in 0..m {
-                    let vj = poly[j];
+                for &vj in &poly[..m] {
                     if vj == prev || vj == curr || vj == next {
                         continue;
                     }
@@ -529,7 +579,7 @@ impl PolyMesh {
 
     pub fn translate(&mut self, delta: Vec3) {
         for v in &mut self.verts {
-            *v = *v + delta;
+            *v += delta;
         }
     }
 
@@ -546,14 +596,18 @@ impl PolyMesh {
     }
 
     pub fn rotate_deg(&mut self, rx: f64, ry: f64, rz: f64) {
+        let m = Vec3::euler_xyz_deg_matrix(rx, ry, rz);
         for v in &mut self.verts {
-            *v = v.rotate_euler_xyz_deg(rx, ry, rz);
+            *v = v.mul_mat3(&m);
         }
     }
 
     pub fn flip_winding(&mut self) {
         for f in &mut self.faces {
             f.verts.reverse();
+            if f.uvs.len() == f.verts.len() {
+                f.uvs.reverse();
+            }
         }
     }
 
@@ -587,21 +641,29 @@ impl PolyMesh {
             return;
         }
         let tol_sq = tol * tol;
-        let mut order: Vec<usize> = (0..nv).collect();
+        // Inline `x` into sort key so 99% of sort comparisons avoid indirect `verts[idx]` cache misses.
+        let mut order: Vec<(f64, u32)> = self
+            .verts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.x, i as u32))
+            .collect();
         let verts = &self.verts;
-        order.sort_unstable_by(|&a, &b| {
-            verts[a]
-                .x
-                .total_cmp(&verts[b].x)
-                .then_with(|| verts[a].y.total_cmp(&verts[b].y))
-                .then_with(|| verts[a].z.total_cmp(&verts[b].z))
-                .then_with(|| a.cmp(&b))
+        order.sort_unstable_by(|&(ax, ai), &(bx, bi)| {
+            ax.total_cmp(&bx).then_with(|| {
+                let va = verts[ai as usize];
+                let vb = verts[bi as usize];
+                va.y.total_cmp(&vb.y)
+                    .then_with(|| va.z.total_cmp(&vb.z))
+                    .then_with(|| ai.cmp(&bi))
+            })
         });
 
         let mut remap: Vec<usize> = vec![0; nv];
         let mut new_verts: Vec<Vec3> = Vec::with_capacity(nv);
         // `new_verts` is emitted in non-decreasing X order, so scanning backwards stops as soon as `p.x - q.x > tol`.
-        for &orig_i in &order {
+        for &(_, orig_u32) in &order {
+            let orig_i = orig_u32 as usize;
             let p = verts[orig_i];
             let mut found = None;
             let mut k = new_verts.len();
@@ -628,24 +690,35 @@ impl PolyMesh {
         self.verts = new_verts;
         let mut clean_faces: Vec<Face> = Vec::with_capacity(self.faces.len());
         for mut f in self.faces.drain(..) {
+            let has_uvs = f.uvs.len() == f.verts.len();
             let mut dedup: SmallVec<[usize; 4]> = SmallVec::new();
-            for &vi in &f.verts {
+            let mut dedup_uvs: Vec<[f32; 2]> = Vec::with_capacity(f.uvs.len());
+            for (idx, &vi) in f.verts.iter().enumerate() {
                 let nvi = remap[vi];
                 if dedup.last().copied() != Some(nvi) {
                     dedup.push(nvi);
+                    if has_uvs {
+                        dedup_uvs.push(f.uvs[idx]);
+                    }
                 }
             }
             if dedup.len() > 1 && dedup.first() == dedup.last() {
                 dedup.pop();
+                if has_uvs {
+                    dedup_uvs.pop();
+                }
             }
             if dedup.len() < 3 {
                 continue;
             }
             f.verts = dedup;
+            if has_uvs {
+                f.uvs = dedup_uvs;
+            }
             let v0 = self.verts[f.verts[0]];
             let mut area2 = Vec3::ZERO;
             for k in 1..(f.verts.len() - 1) {
-                area2 = area2 + (self.verts[f.verts[k]] - v0).cross(self.verts[f.verts[k + 1]] - v0);
+                area2 += (self.verts[f.verts[k]] - v0).cross(self.verts[f.verts[k + 1]] - v0);
             }
             if area2.len_sq() > 1e-24 {
                 clean_faces.push(f);

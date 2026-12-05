@@ -20,8 +20,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Build wasm/forma.wasm from source
-        run: npm run build:wasm
+      - name: Install Binaryen (wasm-opt)
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Build and optimize wasm/forma.wasm from source
+        run: npm run build:wasm && ls -lh wasm/forma.wasm
       - run: npm test
       - run: npm publish --access public
         env:

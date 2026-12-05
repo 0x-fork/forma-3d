@@ -419,7 +419,7 @@ fn chain_op(s: &mut Scene, rng: &mut Rng) -> Result<MeshInvariants, String> {
         eprintln!("  op kind {kind} on {}", s.get_part("p").map(|m| MeshInvariants::compute(m).summary_line("p")).unwrap_or_default());
     }
     let r = match kind {
-        0 | 1 | 2 => {
+        0..=2 => {
             if chain_primitive(s, "tool", rng).is_err() {
                 return Err("tool rejected".into());
             }
@@ -435,7 +435,7 @@ fn chain_op(s: &mut Scene, rng: &mut Rng) -> Result<MeshInvariants, String> {
         9 => s.array_linear("p", count(rng, &[1, 2, 3]), vec3(rng, -2.0, 2.0), rng.usize(2) == 0),
         10 => s.array_radial("p", count(rng, &[2, 3, 5]), rng.usize(2) == 0),
         11 => {
-            let src = s.get_part("p").map_err(|e| e.to_string())?.clone();
+            let src = std::sync::Arc::clone(s.get_part("p").map_err(|e| e.to_string())?);
             let op = s.next_op();
             let target = if rng.usize(2) == 0 { Some(count(rng, &[8, 40, 200])) } else { None };
             return forma_core::ops::decimate_mesh(&src, val(rng, 0.1, 0.9), target, op).and_then(|m| s.set_part("p", m).map_err(|e| e.to_string()));
@@ -457,7 +457,7 @@ fn chain_audit(s: &Scene) -> Option<String> {
             return Some(format!("part '{name}' has a non-finite vertex {v:?}"));
         }
         let inv = MeshInvariants::compute(m);
-        if !inv.is_valid_solid() || !(inv.signed_volume > 0.0) || !inv.signed_volume.is_finite() {
+        if !inv.is_valid_solid() || !inv.signed_volume.is_finite() || inv.signed_volume <= 0.0 {
             return Some(format!("part '{name}' is not a valid solid: {}", inv.summary_line(&name)));
         }
         if m.faces.len() <= 20_000 {
@@ -511,11 +511,21 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     use std::time::Duration;
     let chains: u64 = std::env::var("FORMA_FUZZ_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let first: u64 = std::env::var("FORMA_FUZZ_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+    struct PanicHookGuard(Option<PanicHook>);
+    impl Drop for PanicHookGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                std::panic::set_hook(prev);
+            }
+        }
+    }
+    let _hook_guard = PanicHookGuard(Some(std::panic::take_hook()));
+    std::panic::set_hook(Box::new(|_| {}));
+
     // Chains run on a worker so a hang is reported with its seed instead of stalling the suite.
     let (tx, rx) = mpsc::channel::<(u64, Option<Result<(), String>>)>();
     std::thread::spawn(move || {
-        let quiet = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
         for seed in first..first + chains {
             let _ = tx.send((seed, None));
             let res = std::panic::catch_unwind(|| run_chain(seed)).unwrap_or_else(|p| {
@@ -524,7 +534,6 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
             });
             let _ = tx.send((seed, Some(res)));
         }
-        std::panic::set_hook(quiet);
     });
     let mut failures: Vec<String> = Vec::new();
     let mut finished = 0u64;
@@ -550,8 +559,8 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
             }
             Err(_) => {
                 // The worker silences the panic hook, so print before panicking.
-                eprintln!("chain seed {current} did not finish within 20 s (hang); failures so far: {failures:#?}");
-                panic!("chain seed {current} did not finish within 20 s (hang)");
+                eprintln!("chain seed {current} did not finish within {limit} s (hang); failures so far: {failures:#?}");
+                panic!("chain seed {current} did not finish within {limit} s (hang)");
             }
         }
     }
@@ -560,7 +569,8 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
         eprintln!("FUZZ FAILURE: {f}");
     }
     assert!(failures.is_empty(), "{} of {chains} chains failed:\n{}", failures.len(), failures.join("\n"));
-    assert!(slowest.0 < 10.0, "chain seed {} took {:.1}s", slowest.1, slowest.0);
+    let max_chain_s = if cfg!(debug_assertions) { 25.0 } else { 10.0 };
+    assert!(slowest.0 < max_chain_s, "chain seed {} took {:.1}s (limit {max_chain_s:.0}s)", slowest.1, slowest.0);
 }
 
 /// Same script, byte-identical exports in every format: across repeated runs (every HashMap gets
@@ -591,7 +601,7 @@ fn test_exports_are_byte_identical_across_runs_and_threads() {
         s.add_torus("ball", 1.0, 0.3, 96, 48, Vec3::ZERO).unwrap();
         s.add_box("bite", 1.0, 1.1, 1.2, Vec3::new(1.0, 0.13, 0.07)).unwrap();
         s.boolean_parts("ball", "bite", BoolOp::Difference, false).unwrap();
-        let ball = s.get_part("ball").unwrap().clone();
+        let ball = std::sync::Arc::clone(s.get_part("ball").unwrap());
         let op = s.next_op();
         let lod = forma_core::ops::decimate_mesh(&ball, 0.4, None, op).unwrap();
         s.set_part("lod", lod).unwrap();

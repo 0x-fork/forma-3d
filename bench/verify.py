@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -25,7 +27,11 @@ import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
-BLENDER_BIN = "/Applications/Blender.app/Contents/MacOS/Blender"
+BLENDER_BIN = (
+    os.environ.get("BLENDER_BIN")
+    or shutil.which("blender")
+    or "/Applications/Blender.app/Contents/MacOS/Blender"
+)
 
 
 @dataclass
@@ -54,6 +60,20 @@ class VerifyResult:
     blender_import_ok: Optional[bool] = None
 
 
+def _glb_is_forma_yup(path: Path) -> bool:
+    if path.suffix.lower() != ".glb":
+        return False
+    try:
+        data = path.read_bytes()
+        if len(data) < 20 or data[:4] != b"glTF":
+            return False
+        jlen = int.from_bytes(data[12:16], "little")
+        meta = json.loads(data[20 : 20 + jlen].decode("utf-8"))
+        return bool(meta.get("asset", {}).get("extras", {}).get("forma_yup"))
+    except Exception:
+        return False
+
+
 def load_unified_mesh(path: Path) -> trimesh.Trimesh:
     loaded = trimesh.load(str(path), force=None)
     if isinstance(loaded, trimesh.Scene):
@@ -65,6 +85,13 @@ def load_unified_mesh(path: Path) -> trimesh.Trimesh:
         mesh = loaded
     else:
         raise ValueError(f"Unsupported loaded type: {type(loaded)}")
+    # Convert spec-compliant Y-up glTF exports (x, z, -y) back to Z-up for comparison against Z-up references
+    if _glb_is_forma_yup(path):
+        yup_to_zup = np.array(
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        mesh.apply_transform(yup_to_zup)
     # Merge exact duplicate vertices (glTF splits vertices at hard normal creases)
     mesh.merge_vertices(merge_tex=True, merge_norm=True)
     return mesh

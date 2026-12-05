@@ -5,13 +5,13 @@
 //! asset processing (import .glb/.obj/.stl -> decimate/transform/boolean -> export).
 //!
 //! Endpoints:
-//!   GET  /health          -> {"status":"ok","version":"0.4.2","workers":N}
-//!   GET  /spec[?gbnf=1]   -> Forma-Pipe language spec or GBNF grammar
-//!   POST /v1/eval         -> Evaluate Forma-Pipe with optional base64 in-memory `assets` and model `unit` (default m)
-//!   POST /v1/process      -> Direct asset processor (import -> decimate/scale/center_z0 -> export; optional `unit`)
+//!   GET  /health                              -> {"status":"ok","version":"...","workers":N}
+//!   GET  /spec[?dialect=compact|gbnf=1|topic=] -> Forma-Pipe/DSL spec, topic spec, or GBNF grammar
+//!   POST /v1/eval                             -> Evaluate Forma-Pipe with optional base64 `assets` and `unit` (default m)
+//!   POST /v1/process                          -> Direct asset processor (import -> scale/center_z0/decimate -> export; optional `unit`)
 
 use forma_core::{MeshInvariants, Scene};
-use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,34 +21,69 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.4.2";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB request cap
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024; // 16 KB per HTTP request/header line
+const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(15);
 
-fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut String, max_bytes: usize) -> Result<usize, &'static str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadLineError {
+    TooLong,
+    InvalidUtf8,
+    TimedOut,
+    Io,
+}
+
+impl ReadLineError {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::TooLong => "header line exceeds limit",
+            Self::InvalidUtf8 => "invalid utf-8 in header",
+            Self::TimedOut => "request read timeout",
+            Self::Io => "read error",
+        }
+    }
+}
+
+fn read_line_limited<R: BufRead>(reader: &mut R, buf: &mut String, max_bytes: usize) -> Result<usize, ReadLineError> {
     buf.clear();
-    let mut total = 0usize;
+    let mut raw: Vec<u8> = Vec::new();
     loop {
         let avail = match reader.fill_buf() {
             Ok(b) => b,
-            Err(_) => return Err("read error"),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err(ReadLineError::TimedOut);
+            }
+            Err(_) => return Err(ReadLineError::Io),
         };
         if avail.is_empty() {
-            return Ok(total);
+            break;
         }
         let nl_pos = avail.iter().position(|&b| b == b'\n');
         let take = nl_pos.map_or(avail.len(), |p| p + 1);
-        if total + take > max_bytes {
-            return Err("line too long");
+        if raw.len() + take > max_bytes {
+            return Err(ReadLineError::TooLong);
         }
-        let s = std::str::from_utf8(&avail[..take]).map_err(|_| "invalid utf-8 in header")?;
-        buf.push_str(s);
+        raw.extend_from_slice(&avail[..take]);
         reader.consume(take);
-        total += take;
         if nl_pos.is_some() {
-            return Ok(total);
+            break;
         }
     }
+    let total = raw.len();
+    let s = String::from_utf8(raw).map_err(|_| ReadLineError::InvalidUtf8)?;
+    *buf = s;
+    Ok(total)
+}
+
+fn parse_worker_count(raw: Option<&str>, default_workers: usize) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_workers)
+        .clamp(1, 64)
 }
 
 struct Config {
@@ -62,10 +97,8 @@ fn parse_args() -> Config {
     let default_workers = thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4);
-    let mut workers = std::env::var("FORMA_WORKERS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_workers);
+    let env_workers = std::env::var("FORMA_WORKERS").ok();
+    let mut workers = parse_worker_count(env_workers.as_deref(), default_workers);
 
     let mut i = 0;
     while i < args.len() {
@@ -84,7 +117,7 @@ fn parse_args() -> Config {
                      USAGE: forma-server [--bind 127.0.0.1:8080] [--workers 4]\n\
                      ENDPOINTS:\n\
                        GET  /health\n\
-                       GET  /spec[?gbnf=1]\n\
+                       GET  /spec[?dialect=compact|gbnf=1|topic=deform|curves|uv|remesh|scene]\n\
                        POST /v1/eval\n\
                        POST /v1/process"
                 );
@@ -245,12 +278,19 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     };
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    if format == "json" || format == "text" {
+    if format == "text" {
+        let mut resp = HttpResponse::text(200, "OK", obs.text);
+        resp.headers.push(("X-Forma-Exec-Ms".into(), format!("{ms:.2}")));
+        return resp;
+    }
+    if format == "json" {
         let mut resp = HttpResponse::json(200, "OK", json!({
             "ok": obs.ok,
             "elapsed_ms": (ms * 100.0).round() / 100.0,
             "text": obs.text,
             "parts": obs.parts,
+            "diff": obs.diff,
+            "warnings": obs.warnings,
         }));
         resp.headers.push(("X-Forma-Exec-Ms".into(), format!("{ms:.2}")));
         return resp;
@@ -263,7 +303,8 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match format.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
-        "svg" => forma_core::render::render_blueprint_svg_string(&mesh, part.unwrap_or("FORMA PART")).map(|s| s.into_bytes()),
+        "svg" => forma_core::render::render_blueprint_svg_string_with_unit(&mesh, part.unwrap_or("FORMA PART"), scene.unit)
+            .map(|s| s.into_bytes()),
         other => scene.export_mesh_bytes(&mesh, other),
     };
     match out_bytes {
@@ -312,21 +353,42 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
     };
 
-    if let Some(arr) = req.get("scale").and_then(|v| v.as_array()).filter(|a| a.len() == 3) {
-        let sx = arr[0].as_f64().unwrap_or(1.0);
-        let sy = arr[1].as_f64().unwrap_or(1.0);
-        let sz = arr[2].as_f64().unwrap_or(1.0);
-        if sx.is_finite() && sy.is_finite() && sz.is_finite() && sx.abs() > 1e-6 && sy.abs() > 1e-6 && sz.abs() > 1e-6 {
-            mesh.scale(forma_core::math::Vec3::new(sx, sy, sz));
+    if let Some(scale_val) = req.get("scale") {
+        let scale_vec = if let Some(s) = scale_val.as_f64() {
+            Some((s, s, s))
+        } else if let Some(arr) = scale_val.as_array().filter(|a| a.len() == 3) {
+            match (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64()) {
+                (Some(sx), Some(sy), Some(sz)) => Some((sx, sy, sz)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some((sx, sy, sz)) = scale_vec else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                json!({ "ok": false, "error": "'scale' must be a non-zero number or 3-element array [sx, sy, sz]" }),
+            );
+        };
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx.abs() <= 1e-6 || sy.abs() <= 1e-6 || sz.abs() <= 1e-6 {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                json!({ "ok": false, "error": "'scale' values must be finite and non-zero" }),
+            );
         }
+        mesh.scale(forma_core::math::Vec3::new(sx, sy, sz));
     }
     if req.get("center_z0").and_then(|v| v.as_bool()).unwrap_or(false) {
         let bb = mesh.aabb();
         let c = bb.center();
         mesh.translate(forma_core::math::Vec3::new(-c.x, -c.y, -bb.min.z));
     }
-    if let Some(ratio) = req.get("decimate").and_then(|v| v.as_f64()) {
-        let target_faces = req.get("target_faces").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let decimate_ratio = req.get("decimate").and_then(|v| v.as_f64());
+    let target_faces = req.get("target_faces").and_then(|v| v.as_u64()).map(|n| n as usize);
+    if decimate_ratio.is_some() || target_faces.is_some() {
+        let ratio = decimate_ratio.unwrap_or(1.0);
         mesh = match forma_core::ops::decimate_mesh(&mesh, ratio, target_faces, 1) {
             Ok(m) => m,
             Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
@@ -343,7 +405,8 @@ fn handle_process(body: &[u8]) -> HttpResponse {
     let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match out_fmt.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
-        "svg" => forma_core::render::render_blueprint_svg_string(&mesh, "PROCESSED ITEM").map(|s| s.into_bytes()),
+        "svg" => forma_core::render::render_blueprint_svg_string_with_unit(&mesh, "PROCESSED ITEM", out_unit)
+            .map(|s| s.into_bytes()),
         other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, out_unit),
     };
     match out_bytes {
@@ -364,8 +427,34 @@ fn handle_process(body: &[u8]) -> HttpResponse {
     }
 }
 
+fn send_read_line_error(err: ReadLineError, is_header: bool, stream: &mut TcpStream) {
+    match err {
+        ReadLineError::TimedOut => {
+            HttpResponse::json(408, "Request Timeout", json!({ "error": err.as_str() })).write_to(stream);
+        }
+        ReadLineError::TooLong if is_header => {
+            HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": err.as_str() }))
+                .write_to(stream);
+        }
+        _ => {
+            HttpResponse::json(400, "Bad Request", json!({ "error": err.as_str() })).write_to(stream);
+        }
+    }
+}
+
+fn apply_remaining_deadline(reader: &mut BufReader<TcpStream>, deadline: Instant) -> bool {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => {
+            let _ = reader.get_ref().set_read_timeout(Some(rem));
+            true
+        }
+        _ => false,
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, workers: usize) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let deadline = Instant::now() + REQUEST_READ_DEADLINE;
+    let _ = stream.set_read_timeout(Some(REQUEST_READ_DEADLINE));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -377,8 +466,8 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     match read_line_limited(&mut reader, &mut req_line, MAX_HEADER_LINE_BYTES) {
         Ok(0) => return,
         Ok(_) => {}
-        Err(reason) => {
-            HttpResponse::json(400, "Bad Request", json!({ "error": reason })).write_to(&mut stream);
+        Err(err) => {
+            send_read_line_error(err, false, &mut stream);
             return;
         }
     }
@@ -394,12 +483,16 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut header_lines = 0usize;
     loop {
+        if !apply_remaining_deadline(&mut reader, deadline) {
+            send_read_line_error(ReadLineError::TimedOut, true, &mut stream);
+            return;
+        }
         let mut line = String::new();
         match read_line_limited(&mut reader, &mut line, MAX_HEADER_LINE_BYTES) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(_) => {
-                HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "header line exceeds limit" })).write_to(&mut stream);
+            Err(err) => {
+                send_read_line_error(err, true, &mut stream);
                 return;
             }
         }
@@ -429,18 +522,61 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
         return;
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let content_len: usize = match headers.get("content-length") {
+        None => 0,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                HttpResponse::json(400, "Bad Request", json!({ "error": "invalid Content-Length header" }))
+                    .write_to(&mut stream);
+                return;
+            }
+        },
+    };
     if content_len > MAX_BODY_BYTES {
         HttpResponse::json(413, "Payload Too Large", json!({ "error": format!("payload exceeds {MAX_BODY_BYTES} bytes") })).write_to(&mut stream);
         return;
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
-        HttpResponse::json(400, "Bad Request", json!({ "error": "incomplete request body" })).write_to(&mut stream);
+    if content_len > 0
+        && headers
+            .get("expect")
+            .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
+        && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err())
+    {
         return;
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        let mut read_total = 0usize;
+        while read_total < content_len {
+            if !apply_remaining_deadline(&mut reader, deadline) {
+                HttpResponse::json(408, "Request Timeout", json!({ "error": "request body read timeout" }))
+                    .write_to(&mut stream);
+                return;
+            }
+            match reader.read(&mut body[read_total..]) {
+                Ok(0) => {
+                    HttpResponse::json(400, "Bad Request", json!({ "error": "incomplete request body" }))
+                        .write_to(&mut stream);
+                    return;
+                }
+                Ok(n) => read_total += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    HttpResponse::json(408, "Request Timeout", json!({ "error": "request body read timeout" }))
+                        .write_to(&mut stream);
+                    return;
+                }
+                Err(_) => {
+                    HttpResponse::json(400, "Bad Request", json!({ "error": "incomplete request body" }))
+                        .write_to(&mut stream);
+                    return;
+                }
+            }
+        }
     }
 
     let resp = catch_unwind(AssertUnwindSafe(|| match (method, path) {
@@ -450,9 +586,16 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             "workers": workers,
         })),
         ("GET", "/spec") => {
-            if target.contains("gbnf=1") {
+            let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let topic_val = query.split('&').find_map(|kv| kv.strip_prefix("topic="));
+            if let Some(topic) = topic_val.filter(|s| !s.is_empty()) {
+                match spec_topic(topic) {
+                    Ok(s) => HttpResponse::text(200, "OK", s.to_string()),
+                    Err(e) => HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
+                }
+            } else if query.split('&').any(|kv| kv == "gbnf=1") {
                 HttpResponse::text(200, "OK", SPEC_PIPE_GBNF.to_string())
-            } else if target.contains("dialect=compact") {
+            } else if query.split('&').any(|kv| kv == "dialect=compact") {
                 HttpResponse::text(200, "OK", SPEC_COMPACT.to_string())
             } else {
                 HttpResponse::text(200, "OK", SPEC_PIPE.to_string())
@@ -460,11 +603,33 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
         }
         ("POST", "/v1/eval") => handle_eval(&body),
         ("POST", "/v1/process") => handle_process(&body),
-        _ => HttpResponse::json(404, "Not Found", json!({ "error": format!("unknown route {method} {target}") })),
+        _ => HttpResponse::json(
+            404,
+            "Not Found",
+            json!({
+                "ok": false,
+                "error": format!("unknown route {method} {target}; valid endpoints: GET /health, GET /spec, POST /v1/eval, POST /v1/process")
+            }),
+        ),
     }))
-    .unwrap_or_else(|_| HttpResponse::json(500, "Internal Server Error", json!({ "ok": false, "error": "internal worker panic recovered" })));
+    .unwrap_or_else(|payload| {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("unknown panic");
+        eprintln!("ERR: worker panic recovered on {method} {path}: {msg}");
+        HttpResponse::json(500, "Internal Server Error", json!({ "ok": false, "error": "internal worker panic recovered" }))
+    });
 
     resp.write_to(&mut stream);
+}
+
+fn send_503(mut s: TcpStream, reason: &'static str) {
+    let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+    let mut resp = HttpResponse::json(503, "Service Unavailable", json!({ "ok": false, "error": reason }));
+    resp.headers.push(("Retry-After".to_string(), "1".to_string()));
+    resp.write_to(&mut s);
 }
 
 fn main() {
@@ -492,19 +657,101 @@ fn main() {
                     Err(_) => break,
                 }
             };
-            handle_connection(conn, n_workers);
+            let _ = catch_unwind(AssertUnwindSafe(|| handle_connection(conn, n_workers)));
         });
     }
+    // Drop main's copy of rx so Disconnected fires if all workers ever exit.
+    drop(rx);
 
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => {
-                if let Err(mpsc::TrySendError::Full(mut s)) = tx.try_send(stream) {
-                    HttpResponse::json(503, "Service Unavailable", json!({ "error": "worker queue saturated" }))
-                        .write_to(&mut s);
-                }
+            Ok(stream) => match tx.try_send(stream) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(s)) => send_503(s, "worker queue saturated"),
+                Err(mpsc::TrySendError::Disconnected(s)) => send_503(s, "worker pool unavailable"),
+            },
+            Err(e) => {
+                eprintln!("WARN: accept failed: {e}");
+                thread::sleep(Duration::from_millis(10));
             }
-            Err(e) => eprintln!("WARN: accept failed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_line_limited_handles_multibyte_utf8_across_buffer_chunks() {
+        // Split a 3-byte UTF-8 char ('€' = E2 82 AC) across 2-byte BufReader chunks.
+        let payload = "X-Test: €uro\r\n".as_bytes();
+        let mut reader = BufReader::with_capacity(2, Cursor::new(payload));
+        let mut line = String::new();
+        let n = read_line_limited(&mut reader, &mut line, 1024).expect("must decode split UTF-8");
+        assert_eq!(n, payload.len());
+        assert_eq!(line, "X-Test: €uro\r\n");
+    }
+
+    #[test]
+    fn read_line_limited_distinguishes_too_long_and_invalid_utf8() {
+        let mut line = String::new();
+        let mut r1 = BufReader::new(Cursor::new(b"abcdef\n"));
+        assert_eq!(read_line_limited(&mut r1, &mut line, 4), Err(ReadLineError::TooLong));
+
+        let mut r2 = BufReader::new(Cursor::new(b"\xff\xfe\n"));
+        assert_eq!(read_line_limited(&mut r2, &mut line, 32), Err(ReadLineError::InvalidUtf8));
+    }
+
+    #[test]
+    fn parse_worker_count_clamps_zero_and_huge_values() {
+        assert_eq!(parse_worker_count(Some("0"), 4), 1);
+        assert_eq!(parse_worker_count(Some("999999"), 4), 64);
+        assert_eq!(parse_worker_count(Some("abc"), 4), 4);
+        assert_eq!(parse_worker_count(None, 4), 4);
+        assert_eq!(parse_worker_count(Some("8"), 4), 8);
+    }
+
+    #[test]
+    fn handle_connection_supports_expect_100_continue_and_rejects_bad_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                handle_connection(stream, 2);
+            }
+        });
+
+        // 1. Expect: 100-continue POST /v1/eval
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        c1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = r#"{"code":"p = box(1,1,1)"}"#;
+        write!(
+            c1,
+            "POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        let mut interim = [0u8; 25];
+        c1.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        c1.write_all(body.as_bytes()).unwrap();
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp1}");
+
+        // 2. Malformed Content-Length -> 400 Bad Request
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c2.write_all(b"POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n")
+            .unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {resp2}");
+
+        srv.join().unwrap();
     }
 }
