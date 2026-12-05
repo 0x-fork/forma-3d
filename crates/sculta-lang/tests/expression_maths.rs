@@ -1,6 +1,6 @@
 //! Expression maths in Sculta-Pipe: the `%` operator, rounding and range functions, and seeded `rand`.
 use sculta_core::Scene;
-use sculta_lang::{eval_script, Dialect};
+use sculta_lang::{eval_script, Dialect, SPEC_PIPE_GBNF};
 
 fn run(src: &str) -> Result<Scene, String> {
     let mut s = Scene::new();
@@ -365,4 +365,11 @@ fn rand_is_reserved_and_checks_its_arguments_like_its_neighbours() {
     assert!(typo.starts_with("line 1: rand(): unknown keyword argument 'sed'") && typo.contains("did you mean 'seed'?"), "{typo}");
     assert_eq!(err("v = rand(\"a\")"), "line 1: rand(): expected number");
     assert_eq!(err("v = rand()"), "line 1: rand(): missing argument 'i' (pos 0)");
+}
+
+#[test]
+fn the_grammar_accepts_percent_and_the_new_calls() {
+    // `%` sits with `*` and `/`; the new functions are ordinary calls through the generic `call` rule.
+    assert!(SPEC_PIPE_GBNF.contains(r#"mul-expr   ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*"#));
+    assert!(SPEC_PIPE_GBNF.contains(r#"call       ::= ident "(" ws-nl arg-list? ws-nl ")""#));
 }
