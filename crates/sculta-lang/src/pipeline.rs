@@ -37,6 +37,7 @@ enum Tok {
     Plus,
     Minus,
     Star,
+    Percent,
     Slash,
     Newline,
     Eof,
@@ -58,6 +59,7 @@ impl Tok {
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
             Tok::Star => "'*'".into(),
+            Tok::Percent => "'%'".into(),
             Tok::Slash => "'/'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
@@ -128,6 +130,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             '-' => { out.push((Tok::Minus, line)); i += 1; }
             '*' => { out.push((Tok::Star, line)); i += 1; }
             '/' => { out.push((Tok::Slash, line)); i += 1; }
+            '%' => { out.push((Tok::Percent, line)); i += 1; }
             ';' => { out.push((Tok::Newline, line)); i += 1; }
             '"' | '\'' => {
                 let q = c;
@@ -347,6 +350,21 @@ fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
         Some(Val::Mesh(_)) => "a mesh".to_string(),
     };
     Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"))
+}
+
+/// A result of `-0.0` becomes `0.0`, so it never prints or exports as `-0`.
+fn no_negative_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// `a % b` as in Python: the remainder takes the sign of `b`, so `-1 % 3` is 2. `None` when `b` is 0.
+fn floored_rem(a: f64, b: f64) -> Option<f64> {
+    if b == 0.0 {
+        return None;
+    }
+    let r = a % b;
+    let r = if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r };
+    Some(no_negative_zero(r))
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -1089,14 +1107,18 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::Star | Tok::Slash) {
+        while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent) {
             let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
             let ctx = format!("line {line}: arithmetic");
             let a = lhs.as_num(&ctx)?;
             let b = rhs.as_num(&ctx)?;
-            let r = if op == Tok::Star { a * b } else { a / b };
+            let r = match op {
+                Tok::Star => a * b,
+                Tok::Slash => a / b,
+                _ => floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
+            };
             lhs = Val::Num(check_finite(r, &ctx)?);
         }
         Ok(lhs)
