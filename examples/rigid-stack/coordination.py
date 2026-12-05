@@ -79,7 +79,7 @@ class Operations(Stack):
                 raise ValueError('Use {"catalog":"planner"} for planner examples or {"catalog":"forma"} for native tools.')
             if engine == "planner":
                 return {"example": EXAMPLE, "handoff": {"engine": "hullyeah",
-                        "code": 'asset = load("${solid}") | fix_normals()', "output": "clean.glb"},
+                        "code": 'asset = load("${solid}") | weld(preserve_parts=true) | fix_normals()', "output": "clean.glb"},
                         "usage": "Add the handoff under products.clean and request goals=[clean]. "
                                  "No engine order is required. Products persist across requests.",
                         "engines": PRODUCT_ENGINES}

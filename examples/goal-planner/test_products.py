@@ -40,6 +40,16 @@ class NativeGoals(unittest.TestCase):
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), entry["sha256"][slot])
         return path
 
+    def test_shared_producer_satisfies_both_goal_orders(self):
+        products = {
+            "mesh": [dict(BOX, kind="conditioned"), dict(BOX, kind="cad", code="ball=sphere(1)")],
+            "derived": dict(BOX, code='part=load("${mesh}")', requires={"mesh": "cad"}),
+        }
+        for goals in (["mesh", "derived"], ["derived", "mesh"]):
+            result = self.achieve(goals=goals, products=products, refresh=True)
+            self.assertEqual(result["ran"], ["mesh", "derived"])
+            self.assertIn(b'"name":"ball"', self.artifact(result, "mesh").read_bytes())
+
     def test_all_nonempty_engine_subsets(self):
         seed = self.artifact(self.achieve(goals=["seed"], products={"seed": BOX}), "seed")
         definitions = {"forma": BOX, "bonedry": TREE,
@@ -138,11 +148,10 @@ class NativeGoals(unittest.TestCase):
     def test_scene_import_preserves_rig_parts_and_excludes_hulls(self):
         base = dict(BOX, code="base = box(1,0.8,0.2) | cut(cyl(0.09,1))\n"
                              "arm = box(0.31,0.2,0.11,at=(0.12,0,0.30))")
+        handoff = self.achieve(catalog="planner")["handoff"]
         r = self.achieve(goals=["cad"], products={
-            "source": base,
-            "baked": {"engine": "hullyeah", "code": 'asset = load("${source}") | fix_normals()'
-                                                  ' | uv_pack() | decompose(max_hulls=3,per_part=true)',
-                      "output": "baked.glb"},
+            "solid": base,
+            "baked": dict(handoff, code=handoff["code"] + " | uv_pack() | decompose(max_hulls=3,per_part=true)"),
             "cad": dict(BOX, code='load_scene("${baked}")'),
         })
         raw = self.artifact(r, "cad").read_bytes()
