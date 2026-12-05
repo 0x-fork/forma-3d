@@ -512,29 +512,71 @@ impl Scene {
     /// Export ALL named scene parts and lightweight instances with explicit `GlbSceneOptions`
     /// (including opt-in `EXT_mesh_gpu_instancing` via the quantized `int4` packaging policy).
     pub fn export_scene_glb_bytes_with_options(&self, opts: GlbSceneOptions) -> Result<Vec<u8>, SceneError> {
-        let mut nodes: Vec<SceneExportNode<'_>> = Vec::with_capacity(
-            self.parts.len() + self.instances.values().map(Vec::len).sum::<usize>(),
-        );
-        for (name, entry) in &self.parts {
-            nodes.push(SceneExportNode {
-                name: name.as_str(),
-                group: self.part_groups.get(name).map(String::as_str),
-                mesh: &entry.mesh,
-                trs: Trs::IDENTITY,
-            });
-        }
-        for inst_list in self.instances.values() {
-            for inst in inst_list {
-                nodes.push(SceneExportNode {
-                    name: inst.name.as_str(),
-                    group: inst.group.as_deref(),
-                    mesh: &inst.mesh,
-                    trs: inst.trs,
-                });
-            }
-        }
+        let nodes: Vec<_> = self.placed_nodes().collect();
         crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
             .map_err(SceneError::OpFailed)
+    }
+
+    /// Iterate named parts followed by lightweight instances, including each world placement.
+    pub fn placed_nodes(&self) -> impl Iterator<Item = SceneExportNode<'_>> {
+        let parts = self.parts.iter().map(|(name, entry)| SceneExportNode {
+            name,
+            group: self.part_group(name),
+            mesh: &entry.mesh,
+            trs: Trs::IDENTITY,
+        });
+        let instances = self
+            .instances
+            .values()
+            .flatten()
+            .map(|inst| SceneExportNode {
+                name: &inst.name,
+                group: inst.group.as_deref(),
+                mesh: &inst.mesh,
+                trs: inst.trs,
+            });
+        parts.chain(instances)
+    }
+
+    /// Build a new scene of named meshes by mapping every placed vertex in world space.
+    /// Instances become independent parts. Groups and the selected named part are preserved.
+    pub fn map_world_vertices(&self, map: impl Fn(Vec3) -> Vec3) -> Self {
+        let mut out = Self::new();
+        // Coordinate changes preserve face counts. Open meshes must remain available for diagnostics.
+        out.strict_manifold = false;
+        out.max_faces_per_part = 0;
+        out.allow_fs_import = self.allow_fs_import;
+        out.fs_import_root = self.fs_import_root.clone();
+        out.max_statements = self.max_statements;
+        out.assets = self.assets.clone();
+        out.query_notes = self.query_notes.clone();
+        out.eval_warnings = self.eval_warnings.clone();
+        out.unit = self.unit;
+
+        for node in self.placed_nodes() {
+            let mut mesh = node.world_mesh().into_owned();
+            for point in &mut mesh.verts {
+                *point = map(*point);
+            }
+            // An instance's generated name can coincide with an existing named part.
+            let mut name = node.name.to_owned();
+            let mut suffix = 2;
+            while out.parts.contains_key(&name) {
+                name = format!("{}_{suffix}", node.name);
+                suffix += 1;
+            }
+            if let Some(group) = node.group {
+                out.part_groups.insert(name.clone(), group.to_owned());
+            }
+            out.set_part(name, mesh)
+                .expect("face budget and strict manifold checks are disabled");
+        }
+        if self.last_part_name().is_some() {
+            out.last_modified.clone_from(&self.last_modified);
+        }
+        out.strict_manifold = self.strict_manifold;
+        out.max_faces_per_part = self.max_faces_per_part;
+        out
     }
 
     /// Collect every named scene part and transformed lightweight instance for multi-object export.
@@ -542,17 +584,10 @@ impl Scene {
         if self.parts.is_empty() && self.instances.is_empty() {
             return Err(SceneError::EmptyScene);
         }
-        let mut out = Vec::with_capacity(self.parts.len() + self.total_instance_count());
-        for (name, entry) in &self.parts {
-            out.push((name.clone(), std::borrow::Cow::Borrowed(entry.mesh.as_ref())));
-        }
-        for inst_list in self.instances.values() {
-            for inst in inst_list {
-                let transformed = inst.trs.transform_mesh(&inst.mesh);
-                out.push((inst.name.clone(), std::borrow::Cow::Owned(transformed)));
-            }
-        }
-        Ok(out)
+        Ok(self
+            .placed_nodes()
+            .map(|node| (node.name.to_owned(), node.world_mesh()))
+            .collect())
     }
 
     /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
