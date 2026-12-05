@@ -1,15 +1,18 @@
-"""Plan and verify rigid assemblies through one stdio MCP gateway."""
+"""Plan named products across native engines. Includes the rigid assembly recipe."""
 import argparse
 import ast
 import math
-import os
+import sys
 import shutil
 from pathlib import Path
 import tempfile
 
 from rigid_glb import bind_clip, pose_code
-from stack import Client, ConditioningError, CONDITION, HERE, LIGHTS, Stack, schema, serve as serve_recipe, serve_tools
+from stack import Client, command_for, ConditioningError, CONDITION, HERE, LIGHTS, Stack, schema, serve as serve_recipe, serve_tools
 from verification import verify_asset, verify_preview
+
+sys.path.insert(0, str(HERE.parent / "goal-planner"))
+from product_plan import ENGINES as PRODUCT_ENGINES, GRAPH_FIELDS, ProductPlan, EXAMPLE, USAGE
 
 
 class VerifiedStack(Stack):
@@ -44,12 +47,13 @@ SOURCE_FIELDS = {"geometry": {"type": "string"}, "motion": {"type": "string"},
                  "world_source": {"type": "string", "description": "Optional RootCause script assigning the asset world."},
                  "world_offset": {"type": "array", "items": {"type": "number"}, "description": "World asset offset in Jolteon Z-up metres."},
                  "preferred_condition": {"type": "string", "description": "Optional Hullyeah pipe starting with |. Omit to bake maps and attach per-part hulls."}}
-PLANNER = schema("achieve", "Obtain goals by resolving prerequisites. Supply Forma geometry and BoneDry motion "
-                 "source on first use. Later send changed fields only. Preview goals also return the verified animated GLB. "
-                 "Use frames and azimuth to select a view group.", {
-                     **SOURCE_FIELDS, "goals": {"type": "array", "items": {"enum": list(DEPENDENCIES)}},
-                     "azimuth": {"type": "number"}, "frames": {"type": "array", "items": {"type": "integer", "minimum": 0}}})
-PLANNER["inputSchema"]["required"] = ["goals"]
+PLANNER = schema("achieve", "Plan named outputs across engines. " + USAGE +
+                 ' Load upstream files with "${solid}" in native code. For size-specific renders set png_size:[w,h] and Jolteon render(res=(w,h)). '
+                 'Use {"catalog":"jolteon"} for Jolteon tool schemas. Optional assembly recipe goals: '
+                 'cad, visual, animated, preview, world, scene_preview.',
+                 {**GRAPH_FIELDS, **SOURCE_FIELDS, "goals": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                  "azimuth": {"type": "number"}, "frames": {"type": "array", "items": {"type": "integer", "minimum": 0}}})
+PLANNER["inputSchema"]["oneOf"] = [{"required": ["goals"]}, {"required": ["catalog"]}]
 PROGRAM = schema("execute", "Execute a bounded program over persistent native operations. Send geometry and motion "
                  "as source strings on first use. Use cad(), visual(), animated(), preview(azimuth,frame) in dependency "
                  "order. For optional scenery call world() then scene_preview(azimuth,frame). Supports for loops over literal lists, variables, and if available('animated'). "
@@ -59,21 +63,27 @@ PROGRAM["inputSchema"]["required"] = ["program"]
 
 
 class Operations(Stack):
-    def client(self, engine):
-        if engine != "rootcause":
-            return super().client(engine)
-        if engine not in self.clients:
-            repos = Path(os.environ.get("STACK_REPOS", HERE.parents[2]))
-            binary = repos / "rootcause/target/release/rootcause"
-            command = str(binary) if binary.is_file() else shutil.which("rootcause")
-            if command is None:
-                raise ValueError("build rootcause or put it on PATH")
-            listener = None if self.observe is None else lambda m,p,r: self.observe(engine,m,p,r)
-            self.clients[engine] = Client([command, "mcp"], self.directory, listener)
-        return self.clients[engine]
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.product_state = ({}, {}, {})
+
+    def product_client(self, engine, directory):
+        listener = None if self.observe is None else lambda m, p, r: self.observe(engine, m, p, r)
+        return Client(command_for(engine), directory, listener)
 
     def execute_request(self, method, arguments):
         options = dict(arguments)
+        if method == "achieve" and "catalog" in options:
+            engine = options.pop("catalog")
+            if options or engine not in ("planner", *PRODUCT_ENGINES):
+                raise ValueError('Use {"catalog":"planner"} for planner examples or {"catalog":"forma"} for native tools.')
+            if engine == "planner":
+                return {"example": EXAMPLE, "handoff": {"engine": "hullyeah",
+                        "code": 'asset = load("${solid}") | fix_normals()', "output": "clean.glb"},
+                        "usage": "Add the handoff under products.clean and request goals=[clean]. "
+                                 "No engine order is required. Products persist across requests.",
+                        "engines": PRODUCT_ENGINES}
+            return self.client(engine).request("tools/list", {})
         if "revision" in options:
             expected = options.pop("revision")
             if type(expected) is not int or expected != self.revision:
@@ -101,18 +111,42 @@ class Operations(Stack):
             sources["world_offset"] = offset
         folder = Path(tempfile.mkdtemp(prefix="work-", dir=self.directory))
         job = Request(self, folder, sources, files)
+        graph = None
         try:
             if method == "achieve":
-                job.plan(**options)
+                if "goals" not in options:
+                    raise ValueError(USAGE)
+                goals = options.pop("goals")
+                graph = ProductPlan(job, self.product_state, options.pop("products", {}), options.pop("inputs", {}),
+                                    DEPENDENCIES, options.pop("refresh", False))
+                plan_only = options.pop("plan_only", False)
+                if type(plan_only) is not bool or type(graph.refresh) is not bool:
+                    raise ValueError("plan_only and refresh must be booleans")
+                if options.keys() - {"azimuth", "frames"}:
+                    raise ValueError("unknown planner option. " + USAGE)
+                graph.resolve(goals)
+                if plan_only:
+                    folder.rmdir()
+                    return {"revision": self.revision, "plan": graph.describe()}
+                outputs = graph.achieve(goals, options)
+                if graph.used_recipe:
+                    result = job.receipt()
+                else:
+                    result = {"directory": str(self.directory), "ran": []}
+                result["ran"] = graph.ran
+                if any(g in graph.definitions or g in graph.inputs for g in goals):
+                    result["products"] = outputs
             elif method == "execute":
                 job.program(**options)
+                result = job.receipt()
             else:
                 raise ValueError(f"unknown action {method}")
-            result = job.receipt()
         except Exception:
             shutil.rmtree(folder)
             self.loaded = None
             raise
+        if graph is not None:
+            self.product_state = graph.definitions, graph.inputs, graph.cache
         self.config, self.files, self.clip = sources, files, job.clip
         self.revision += 1
         return {**result, "revision": self.revision}
@@ -331,14 +365,14 @@ def serve(mode, stack):
     serve_tools([tool], {name: lambda **args: stack.execute_request(name, args)})
 
 
-def main():
+def main(prefix="rigid-stack-"):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="planner", choices=("planner", "sdk", "receipt"),
                         help="planner (default), bounded scripting, or the run/inspect interface")
     parser.add_argument("--output", type=Path, default=Path.cwd(), help="parent for isolated session outputs")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="rigid-stack-", dir=args.output.resolve()))
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=args.output.resolve()))
     stack = VerifiedStack(directory) if args.mode == "receipt" else Operations(directory)
     try:
         serve(args.mode, stack)

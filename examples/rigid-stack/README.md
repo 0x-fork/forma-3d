@@ -1,4 +1,6 @@
-# Rigid assembly gateway
+# Rigid assembly recipe
+
+This recipe is part of the [cross-engine goal planner](../goal-planner/README.md). Use the planner for independent native operations, arbitrary named products and other engine combinations.
 
 Run the local MCP server with Python 3.10 or later. Build the four native release MCP servers in sibling checkouts, or put their binaries on PATH. BoneDry serves MCP with the command `bonedry mcp`. Set `STACK_REPOS` to override the parent directory used to locate the checkouts.
 

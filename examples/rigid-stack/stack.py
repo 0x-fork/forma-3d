@@ -67,7 +67,7 @@ class Client:
             return result
         raise ValueError(f"{self.command[0]} closed its MCP connection")
 
-    def call(self, name, **arguments):
+    def call(self, name, /, **arguments):
         result = self.request("tools/call", {"name": name, "arguments": arguments})
         body = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
         if result.get("isError"):
@@ -85,13 +85,13 @@ class Client:
 
 
 def command_for(engine):
-    binary = engine if engine == "bonedry" else engine + "-mcp"
+    binary = engine if engine in ("bonedry", "rootcause") else engine + "-mcp"
     repos = Path(os.environ.get("STACK_REPOS", HERE.parents[2]))
     local = repos / engine / "target" / "release" / binary
     command = str(local) if local.is_file() else shutil.which(binary)
     if not command:
         raise ValueError(f"build {binary} in {repos / engine} or put it on PATH")
-    return [command, "mcp"] if engine == "bonedry" else [command]
+    return [command, "mcp"] if engine in ("bonedry", "rootcause") else [command]
 
 
 class ConditioningError(ValueError):
@@ -293,7 +293,7 @@ def serve_tools(tools, actions):
             method = msg["method"]
             if method == "initialize":
                 result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                          "serverInfo": {"name": "rigid-stack", "version": "0.1"}}
+                          "serverInfo": {"name": "goal-planner", "version": "1"}}
             elif method == "tools/list":
                 result = {"tools": tools}
             elif method == "ping":

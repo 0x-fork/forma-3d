@@ -4,7 +4,7 @@
 
 ## Repository Map
 
-- [Rigid assembly goal planner](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md): Build, condition, animate and render named parts through one MCP tool.
+- [Cross-engine goal planner](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md): Request named products from one engine or combine compatible producers in any dependency order.
 - [SKILL.md](SKILL.md): Ready-to-use Agent Skill (`name: forma`) with token-efficient workflow, full syntax cheat sheet, verified recipes, and troubleshooting
 - [docs/agent-setup.md](docs/agent-setup.md): Step-by-step agent-driven setup runbook (interactive install, MCP wiring, skill install, and verified smoke test)
 - [README.md](README.md): Overview, quickstart, npm/CLI/MCP usage, and full 12-model / 9-lab benchmarks

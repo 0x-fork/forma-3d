@@ -79,11 +79,11 @@ Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, 
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
 
-### Rigid assembly goal planner
+### Cross-engine goal planner
 
-Use Forma on its own for a CAD part. For a textured mechanism, ask the planner for a product such as `animated` or `preview`. It sends named parts to [Hullyeah](https://github.com/wrong-nebula/hullyeah) for baked maps and hulls, binds motion from [BoneDry](https://github.com/wrong-nebula/bonedry), and renders the requested frames with [Jolteon](https://github.com/wrong-nebula/jolteon). To place the mechanism in a generated environment, use the optional [RootCause integration](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md#rootcause-environments).
+Use a single Forma producer for a CAD export, or pass its mesh directly to a renderer. Conditioning and animation are available when a goal calls for them. The goal planner works backward from the requested outputs, selects producers and reuses shared prerequisites. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
 
-The planner runs the stages needed for each goal and returns file paths with checks for baked maps, attached hulls and sampled poses when an animated asset is present. [Goal planner setup and example](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+Available engines include Forma for geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation.
 
 ### MCP Server Setup (`forma-mcp` / `npx -p forma-3d forma-3d-mcp`)
 
