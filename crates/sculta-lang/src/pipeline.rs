@@ -372,6 +372,34 @@ fn floored_rem(a: f64, b: f64) -> Option<f64> {
     Some(no_negative_zero(r))
 }
 
+/// SplitMix64 finaliser: every input bit affects every output bit.
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// A `rand` argument must be a whole number within 2^32. Platform maths (`sin`, `cos`, `atan2`, `pow`)
+/// can differ in the last bit between native and WASM; below 2^32 that cannot turn one whole number into
+/// another, so such a value passed straight in fails on at least one target (from 2^52 up every double is
+/// whole). A whole number computed from it (`round`, a subtraction) can still differ between targets.
+/// The message leaves the value out: the targets print it with different digits.
+fn rand_arg(v: f64, arg: &str, ctx: &str) -> Result<f64, String> {
+    if v.fract() == 0.0 && v.abs() <= 4_294_967_296.0 {
+        Ok(v)
+    } else {
+        Err(format!("{ctx}: {arg} must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed"))
+    }
+}
+
+/// `rand(i, seed)`: a number in `[0, 1)` fixed by its two arguments. There is no generator state,
+/// so the same arguments give the same number on every run and platform, whatever the call order.
+fn seeded_rand(i: f64, seed: f64) -> f64 {
+    let h = mix64(no_negative_zero(i).to_bits() ^ mix64(no_negative_zero(seed).to_bits()));
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let ab: Vec<char> = a.chars().collect();
     let bb: Vec<char> = b.chars().collect();
@@ -434,7 +462,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => 1,
         "atan2" => 2,
         "floor" | "ceil" | "round" => 1,
-        "pow" => 2,
+        "pow" | "rand" => 2,
         "clamp" => 3,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
@@ -516,7 +544,7 @@ const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
-    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow",
+    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow", "rand",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -596,6 +624,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "min" | "max" => &[],
         "clamp" => &["x", "lo", "hi"],
         "pow" => &["base", "exp"],
+        "rand" => &["i", "seed"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -1636,6 +1665,11 @@ impl<'a> Parser<'a> {
                 let base = get_num(0, "base", None)?;
                 let exp = get_num(1, "exp", None)?;
                 return finite_result(base.powf(exp), &ctx);
+            }
+            "rand" => {
+                let i = rand_arg(get_num(0, "i", None)?, "i", &ctx)?;
+                let seed = rand_arg(get_num(1, "seed", Some(0.0))?, "seed", &ctx)?;
+                return Ok(Val::Num(seeded_rand(i, seed)));
             }
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())

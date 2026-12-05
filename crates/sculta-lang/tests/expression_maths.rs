@@ -264,3 +264,105 @@ fn argument_errors_read_like_sqrt() {
     assert_eq!(err("v = clamp(box(1, 1, 1), 0, 1)"), "line 1: clamp(): expected number");
     assert_eq!(err("v = clamp(1, 0)"), "line 1: clamp(): missing argument 'hi' (pos 2)");
 }
+
+/// Reference values for `rand(i, seed)`, computed outside Sculta from the algorithm in the plan.
+const RAND_REFERENCE: [(&str, f64); 14] = [
+    ("rand(0, 0)", 0.6524484863740322),
+    ("rand(1, 0)", 0.013996059553765816),
+    ("rand(2, 0)", 0.9810574185844778),
+    ("rand(0, 1)", 0.5527267908469196),
+    ("rand(1, 1)", 0.6478326283837885),
+    ("rand(1, 7)", 0.7057511780935919),
+    ("rand(7, 1)", 0.11898199646371233),
+    ("rand(-1, 0)", 0.7855987764578293),
+    ("rand(100, 3)", 0.029496443301447184),
+    ("rand(3, -2)", 0.4561123066141074),
+    ("rand(4294967296, 0)", 0.988841089430779),
+    ("rand(-4294967296, 0)", 0.8207282290689563),
+    ("rand(0, 4294967296)", 0.3435825198311332),
+    ("rand(511, 42)", 0.9148520906311491),
+];
+
+#[test]
+fn rand_matches_the_reference_values_exactly() {
+    for (expr, want) in RAND_REFERENCE {
+        assert_num(expr, want);
+    }
+}
+
+#[test]
+fn rand_takes_whole_numbers_from_minus_to_plus_2_pow_32_only() {
+    // rand promises the same number for the same arguments. Platform maths (sin, cos, atan2, pow) can
+    // differ in the last bit between native and WASM; below 2^32 that cannot turn one whole number into
+    // another, so such a value passed straight in fails on at least one target instead of moving a part
+    // (a whole number computed from it, say with round, can still differ). From 2^52 up every
+    // double is whole: pow(3, 33.2) is 6925093742954803 on native and 6925093742954804 on WASM.
+    // The message leaves the value out, so it reads the same on every target even when the value does not.
+    let rejected = |arg: &str| {
+        format!("line 1: rand(): {arg} must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed")
+    };
+    assert_eq!(err("v = rand(0.5)"), rejected("i"));
+    assert_eq!(err("v = rand(1, 0.5)"), rejected("seed"));
+    assert_eq!(err("v = rand(pow(2, 1.5))"), rejected("i"));
+    assert_eq!(err("v = rand(pow(3, 33.2))"), rejected("i"));
+    assert_eq!(err("v = rand(4294967297)"), rejected("i"));
+    assert_eq!(err("v = rand(-4294967297)"), rejected("i"));
+    assert_eq!(err("v = rand(1, seed=4294967297)"), rejected("seed"));
+    assert_eq!(err("v = rand(1, -4294967297)"), rejected("seed"));
+    assert_eq!(err("v = rand(1e308)"), rejected("i"));
+    assert_eq!(err("v = rand(1e309)"), "line 1: non-finite number '1e309' (out of range)");
+    // The endpoints themselves are accepted (the reference table pins 2^32 and -2^32 as i and 2^32 as seed).
+    assert!((0.0..1.0).contains(&num("rand(-4294967296, -4294967296)")));
+    assert_num("rand(-0.0)", num("rand(0)"));
+}
+
+#[test]
+fn rand_seed_defaults_to_zero_and_can_be_named() {
+    assert_num("rand(3)", num("rand(3, 0)"));
+    assert_num("rand(3, seed=7)", num("rand(3, 7)"));
+    assert_num("rand(i=3, seed=7)", num("rand(3, 7)"));
+    assert_num("rand(-0.0, -0.0)", num("rand(0, 0)"));
+}
+
+#[test]
+fn rand_stays_in_the_unit_interval_and_differs_between_seeds() {
+    let mut differ = 0;
+    for i in 0..512 {
+        let a = num(&format!("rand({i}, 1)"));
+        let b = num(&format!("rand({i}, 2)"));
+        assert!((0.0..1.0).contains(&a), "rand({i}, 1) = {a}");
+        assert!((0.0..1.0).contains(&b), "rand({i}, 2) = {b}");
+        differ += usize::from(a != b);
+    }
+    assert_eq!(differ, 512);
+}
+
+#[test]
+fn rand_does_not_depend_on_call_order() {
+    let s = run("a = rand(5, 3)\nb = rand(1, 3)").unwrap();
+    let t = run("b = rand(1, 3)\nx = rand(9, 9)\na = rand(5, 3)").unwrap();
+    assert_eq!(s.get_scalar("a"), t.get_scalar("a"));
+    assert_eq!(s.get_scalar("b"), t.get_scalar("b"));
+}
+
+#[test]
+fn a_rand_scatter_gives_the_same_scene_every_time() {
+    let src = "apples = box(0.2, 0.2, 0.2, at=[(4 * rand(i, 11), 4 * rand(i, 12), 0) for i in range(21)])";
+    let verts = |s: Scene| -> Vec<[u64; 3]> {
+        s.get_part("apples").unwrap().verts.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect()
+    };
+    let first = verts(run(src).unwrap());
+    assert!(!first.is_empty());
+    assert_eq!(first, verts(run(src).unwrap()));
+}
+
+#[test]
+fn rand_is_reserved_and_checks_its_arguments_like_its_neighbours() {
+    assert_eq!(err("def rand(i) = i"), "line 1: cannot redefine built-in 'rand'");
+    assert_num_in("rand = 2\nv = rand(rand) * 0 + rand", 2.0);
+    assert_eq!(err("v = rand(1, 2, 3)"), "line 1: rand(): takes at most 2 positional argument(s), got 3; keywords: i, seed");
+    let typo = err("v = rand(1, sed=2)");
+    assert!(typo.starts_with("line 1: rand(): unknown keyword argument 'sed'") && typo.contains("did you mean 'seed'?"), "{typo}");
+    assert_eq!(err("v = rand(\"a\")"), "line 1: rand(): expected number");
+    assert_eq!(err("v = rand()"), "line 1: rand(): missing argument 'i' (pos 0)");
+}
