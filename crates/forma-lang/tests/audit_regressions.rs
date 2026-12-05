@@ -688,3 +688,108 @@ remeshed = _body | add(_tail) | remesh(voxel_size={vs})
         );
     }
 }
+
+#[test]
+fn step_preserves_solid_and_void_shell_topology() {
+    for (code, shells, plain, hollow) in [
+        ("p=box(1,1,1) | array(2,(3,0,0))", 2, 2, 0),
+        ("p=box(4,4,4) | cut(box(2,2,2))", 2, 0, 1),
+        ("p=box(4,4,4) | cut(box(2,2,2)) | array(2,(6,0,0))", 4, 0, 2),
+    ] {
+        let mut scene = Scene::new();
+        scene.strict_manifold = true;
+        eval_script(&mut scene, Dialect::Pipe, code).unwrap();
+        let step = String::from_utf8(scene.export_scene_bytes("step").unwrap()).unwrap();
+        assert_eq!(step.matches("=CLOSED_SHELL(").count(), shells);
+        assert_eq!(step.matches("=MANIFOLD_SOLID_BREP(").count(), plain);
+        assert_eq!(step.matches("=BREP_WITH_VOIDS(").count(), hollow);
+        assert_eq!(step.matches("=ORIENTED_CLOSED_SHELL(").count(), hollow);
+    }
+}
+
+#[test]
+fn beveled_plate_keeps_the_bore_material_in_glb() {
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    let code = r#"
+        plate=box(6,6,2) | mat("brass") | cut(cyl(1,4) | mat("black"))
+        result=plate | bevel(top_rim,0.2,segs=3)
+    "#;
+    eval_script(&mut scene, Dialect::Pipe, code).unwrap();
+    let bytes = scene
+        .export_mesh_bytes(scene.get_part("result").unwrap(), "glb")
+        .unwrap();
+    let mesh = read_glb_bytes(&bytes).unwrap();
+    let mut bore_faces = 0;
+    for (i, face) in mesh.faces.iter().enumerate() {
+        let bore = face.verts.iter().all(|&vi| {
+            let p = mesh.verts[vi];
+            p.x.hypot(p.y) <= 1.00001
+        }) && mesh.face_normal(i).z.abs() < 1e-6;
+        if bore {
+            bore_faces += 1;
+        }
+        assert_eq!(
+            mesh.materials[face.mat_id as usize].name,
+            if bore { "black" } else { "brass" }
+        );
+    }
+    assert!(bore_faces >= 32);
+}
+
+#[test]
+fn rim_bevel_preserves_a_material_boundary_inside_a_flat_cap() {
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    eval_script(
+        &mut scene,
+        Dialect::Pipe,
+        r#"
+        plate=box(3,6,2,at=(-1.5,0,0)) | mat("red") | add(box(3,6,2,at=(1.5,0,0)) | mat("blue"))
+        result=plate | bevel(top_rim,0.2,segs=3)
+    "#,
+    )
+    .unwrap();
+    let mesh = scene.get_part("result").unwrap();
+    let mut covered = [0.0; 2];
+    for (i, face) in mesh.faces.iter().enumerate().filter(|(_, f)| f.has_tag("top")) {
+        let right = mesh.face_centroid(i).x > 0.0;
+        assert_eq!(
+            mesh.materials[face.mat_id as usize].name,
+            if right { "blue" } else { "red" }
+        );
+        assert!(face.verts.iter().all(|&vi| if right {
+            mesh.verts[vi].x >= -1e-6
+        } else {
+            mesh.verts[vi].x <= 1e-6
+        }));
+        covered[usize::from(right)] += mesh.face_area(i);
+    }
+    for area in covered {
+        assert!((area - 5.6 * 2.8).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn gpu_instance_rotation_uses_accessor_stride_and_parent_transform() {
+    let mut bin = Vec::new();
+    for value in [0.0_f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&value.to_le_bytes());
+    }
+    // Padding before each normalized i8 quaternion. The second rotates 180 degrees around Z.
+    bin.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 127, 0]);
+    let json = r#"{
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"translation":[10,0,0],"children":[1]},{"mesh":0,"name":"panel",
+                  "extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"ROTATION":1}}}}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "buffers":[{"byteLength":52}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":16,"byteStride":8}],
+        "accessors":[{"bufferView":0,"type":"VEC3","componentType":5126,"count":3},
+                     {"bufferView":1,"byteOffset":4,"type":"VEC4","componentType":5120,"normalized":true,"count":2}]
+    }"#;
+    let parts = forma_core::import::read_glb_parts(&make_glb(json, &bin), Some(false)).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].1.aabb().max.x, 12.0);
+    assert_eq!(parts[1].1.aabb().min.x, 8.0);
+}

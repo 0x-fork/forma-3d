@@ -6,7 +6,7 @@ use crate::export_opts::{export_mesh_with_options, export_mesh_with_options_name
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::MeshInvariants;
-use crate::math::Vec3;
+use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use crate::ops;
 use crate::primitives;
@@ -98,6 +98,24 @@ pub struct SceneInstance {
     pub mesh: Arc<PolyMesh>,
     pub trs: Trs,
     pub group: Option<String>,
+}
+
+/// World bounds allow the contact sweep to skip most pairs without copying instance geometry.
+struct ContactMesh<'a> {
+    name: &'a str,
+    source: &'a PolyMesh,
+    transform: Option<Trs>,
+    bounds: Aabb,
+    transformed: std::cell::OnceCell<PolyMesh>,
+}
+
+impl ContactMesh<'_> {
+    fn mesh(&self) -> &PolyMesh {
+        match self.transform {
+            Some(trs) => self.transformed.get_or_init(|| trs.transform_mesh(self.source)),
+            None => self.source,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +213,15 @@ impl Scene {
     /// Monotonic revision counter bumped whenever scene geometry, units, or rollback/undo state mutates.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Change the model unit as a standalone, undoable edit.
+    pub fn set_unit(&mut self, unit: Unit) {
+        if self.unit != unit {
+            self.push_undo();
+            self.unit = unit;
+            self.revision += 1;
+        }
     }
 
     /// Record that the current scene revision has been visually rendered (e.g. PNG preview).
@@ -554,22 +581,77 @@ impl Scene {
         crate::export_opts::add_glb_provenance(&glb, self.unit, &extras).map_err(SceneError::OpFailed)
     }
 
+    /// Iterate named parts followed by lightweight instances, including each world placement.
+    pub fn placed_nodes(&self) -> impl Iterator<Item = SceneExportNode<'_>> {
+        let parts = self.parts.iter().map(|(name, entry)| SceneExportNode {
+            name,
+            group: self.part_group(name),
+            mesh: &entry.mesh,
+            trs: Trs::IDENTITY,
+        });
+        let instances = self
+            .instances
+            .values()
+            .flatten()
+            .map(|inst| SceneExportNode {
+                name: &inst.name,
+                group: inst.group.as_deref(),
+                mesh: &inst.mesh,
+                trs: inst.trs,
+            });
+        parts.chain(instances)
+    }
+
+    /// Build a new scene of named meshes by mapping every placed vertex in world space.
+    /// Instances become independent parts. Groups and the selected named part are preserved.
+    pub fn map_world_vertices(&self, map: impl Fn(Vec3) -> Vec3) -> Self {
+        let mut out = Self::new();
+        // Coordinate changes preserve face counts. Open meshes must remain available for diagnostics.
+        out.strict_manifold = false;
+        out.max_faces_per_part = 0;
+        out.allow_fs_import = self.allow_fs_import;
+        out.fs_import_root = self.fs_import_root.clone();
+        out.max_statements = self.max_statements;
+        out.assets = self.assets.clone();
+        out.query_notes = self.query_notes.clone();
+        out.eval_warnings = self.eval_warnings.clone();
+        out.unit = self.unit;
+
+        for node in self.placed_nodes() {
+            let mut mesh = node.world_mesh().into_owned();
+            for point in &mut mesh.verts {
+                *point = map(*point);
+            }
+            // An instance's generated name can coincide with an existing named part.
+            let mut name = node.name.to_owned();
+            let mut suffix = 2;
+            while out.parts.contains_key(&name) {
+                name = format!("{}_{suffix}", node.name);
+                suffix += 1;
+            }
+            if let Some(group) = node.group {
+                out.part_groups.insert(name.clone(), group.to_owned());
+            }
+            out.set_part(name, mesh)
+                .expect("face budget and strict manifold checks are disabled");
+        }
+        if self.last_part_name().is_some() {
+            out.last_modified.clone_from(&self.last_modified);
+        }
+        out.strict_manifold = self.strict_manifold;
+        out.max_faces_per_part = self.max_faces_per_part;
+        out
+    }
+
     /// Collect every named scene part and transformed lightweight instance for multi-object export.
     fn collect_scene_meshes(&self) -> Result<Vec<(String, std::borrow::Cow<'_, PolyMesh>)>, SceneError> {
         if self.parts.is_empty() && self.instances.is_empty() {
             return Err(SceneError::EmptyScene);
         }
-        let mut out = Vec::with_capacity(self.parts.len() + self.total_instance_count());
-        for (name, entry) in &self.parts {
-            out.push((name.clone(), std::borrow::Cow::Borrowed(entry.mesh.as_ref())));
-        }
-        for inst_list in self.instances.values() {
-            for inst in inst_list {
-                let transformed = inst.trs.transform_mesh(&inst.mesh);
-                out.push((inst.name.clone(), std::borrow::Cow::Owned(transformed)));
-            }
-        }
-        Ok(out)
+        Ok(self
+            .placed_nodes()
+            .map(|node| (node.name.to_owned(), node.world_mesh()))
+            .collect())
     }
 
     /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
@@ -1542,40 +1624,98 @@ impl Scene {
             lint_part_invariants(name, &entry.inv, total_parts, opts, &mut findings);
         }
 
-        // Pairwise assembly contact graph (bounded to <= 64 parts to keep lint < 5 ms).
-        let mut contacts: Vec<PartContact> = Vec::new();
-        if (2..=64).contains(&total_parts) {
-            let entries: Vec<(&String, &Arc<CachedPart>)> = self.parts.iter().collect();
-            for i in 0..entries.len() {
-                for j in (i + 1)..entries.len() {
-                    let (na, ea) = entries[i];
-                    let (nb, eb) = entries[j];
-                    let (kind, dist) = classify_contact(&ea.mesh, &eb.mesh, opts.grazing_ratio);
-                    if kind != ContactKind::Disjoint {
-                        contacts.push(PartContact {
-                            a: na.clone(),
-                            b: nb.clone(),
-                            kind,
-                            min_distance: dist,
-                        });
+        let mut entries = Vec::with_capacity(total_parts + self.total_instance_count());
+        for (name, part) in &self.parts {
+            entries.push(ContactMesh {
+                name,
+                source: &part.mesh,
+                transform: None,
+                bounds: Aabb {
+                    min: Vec3::from_array(part.inv.bbox_min),
+                    max: Vec3::from_array(part.inv.bbox_max),
+                },
+                transformed: Default::default(),
+            });
+        }
+        for instances in self.instances.values() {
+            let Some(first) = instances.first() else { continue };
+            let local = first.mesh.aabb();
+            for inst in instances {
+                let mut bounds = Aabb::empty();
+                for x in [local.min.x, local.max.x] {
+                    for y in [local.min.y, local.max.y] {
+                        for z in [local.min.z, local.max.z] {
+                            bounds.include(inst.trs.apply_point(Vec3::new(x, y, z)));
+                        }
                     }
-                    match kind {
-                        ContactKind::Intersecting => findings.push(LintFinding {
-                            severity: LintSeverity::Warn,
-                            code: "PART_INTERSECTION".into(),
-                            part: format!("{na}<->{nb}"),
-                            message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
-                        }),
-                        ContactKind::NearGap => findings.push(LintFinding {
-                            severity: LintSeverity::Warn,
-                            code: "GRAZING_GAP".into(),
-                            part: format!("{na}<->{nb}"),
-                            message: format!(
-                                "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
-                            ),
-                        }),
-                        ContactKind::FlushContact | ContactKind::Disjoint => {}
-                    }
+                }
+                entries.push(ContactMesh {
+                    name: &inst.name,
+                    source: &inst.mesh,
+                    transform: (!inst.trs.is_identity()).then_some(inst.trs),
+                    bounds,
+                    transformed: Default::default(),
+                });
+            }
+        }
+        entries.sort_by(|a, b| a.bounds.min.x.total_cmp(&b.bounds.min.x));
+        let mut scene_bounds = Aabb::empty();
+        for entry in &entries {
+            scene_bounds.include(entry.bounds.min);
+            scene_bounds.include(entry.bounds.max);
+        }
+        let margin = opts.grazing_ratio * scene_bounds.size().len().max(1e-9);
+        let mut contacts = Vec::new();
+        // Preserve the previous maximum of 64 choose 2 comparisons on dense scenes.
+        let mut remaining = 2016;
+        'pairs: for (i, a) in entries.iter().enumerate() {
+            for b in &entries[i + 1..] {
+                if b.bounds.min.x > a.bounds.max.x + margin {
+                    break;
+                }
+                if remaining == 0 {
+                    findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "CONTACT_CHECK_INCOMPLETE".into(),
+                        part: "scene".into(),
+                        message: "contact check reached its pair budget; some pairs were not checked".into(),
+                    });
+                    break 'pairs;
+                }
+                remaining -= 1;
+                if !a.bounds.overlaps(&b.bounds, margin) {
+                    continue;
+                }
+                let (na, nb) = if a.name <= b.name {
+                    (a.name, b.name)
+                } else {
+                    (b.name, a.name)
+                };
+                let (kind, dist) = classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio);
+                if kind != ContactKind::Disjoint {
+                    contacts.push(PartContact {
+                        a: na.into(),
+                        b: nb.into(),
+                        kind,
+                        min_distance: dist,
+                    });
+                }
+                match kind {
+                    ContactKind::Intersecting => findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "PART_INTERSECTION".into(),
+                        part: format!("{na}<->{nb}"),
+                        message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
+                    }),
+                    ContactKind::NearGap => findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "GRAZING_GAP".into(),
+                        part: format!("{na}<->{nb}"),
+                        message: format!(
+                            "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
+                        ),
+                    }),
+                    ContactKind::FlushContact | ContactKind::Disjoint => {}
                 }
             }
         }

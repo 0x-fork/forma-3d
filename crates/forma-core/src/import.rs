@@ -234,6 +234,10 @@ fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
         .filter(|a| a.len() == 4)
         .map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0), a[3].as_f64().unwrap_or(1.0)])
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    trs_matrix(t, q, s)
+}
+
+fn trs_matrix(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> [[f64; 4]; 4] {
     let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     let (qx, qy, qz, qw) = if qlen > 1e-12 {
         (q[0] / qlen, q[1] / qlen, q[2] / qlen, q[3] / qlen)
@@ -255,6 +259,105 @@ fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
         [r20 * s[0], r21 * s[1], r22 * s[2], t[2]],
         [0.0, 0.0, 0.0, 1.0],
     ]
+}
+
+/// Expand a GPU batch before the ordinary world-space mesh import and welding steps.
+fn gpu_instance_matrices(
+    extension: &Value,
+    accessors: &[Value],
+    views: &[Value],
+    bin: &[u8],
+    remaining: usize,
+) -> Result<Vec<[[f64; 4]; 4]>, String> {
+    let attrs = extension["attributes"]
+        .as_object()
+        .ok_or("missing GPU instance attributes")?;
+    let mut transforms = Vec::new();
+    for (semantic, index) in attrs {
+        let index = index
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("invalid instance accessor")?;
+        let acc = accessors.get(index).ok_or("missing instance accessor")?;
+        let count = acc["count"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("invalid instance count")?;
+        if count == 0 || count > remaining {
+            return Err("GLB instance count outside import budget".into());
+        }
+        if transforms.is_empty() {
+            transforms.resize(count, ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+        } else if transforms.len() != count {
+            return Err("inconsistent GPU instance counts".into());
+        }
+        let rotation = semantic == "ROTATION";
+        if !rotation && semantic != "TRANSLATION" && semantic != "SCALE" {
+            continue; // Custom attributes still determine the batch count.
+        }
+        let component = acc["componentType"].as_u64().ok_or("missing instance component type")?;
+        let width = match component {
+            5126 => 4,
+            5120 if rotation && acc["normalized"] == true => 1,
+            5122 if rotation && acc["normalized"] == true => 2,
+            _ => return Err(format!("unsupported {semantic} component type")),
+        };
+        let lanes = if rotation { 4 } else { 3 };
+        if acc["type"] != (if rotation { "VEC4" } else { "VEC3" }) || acc.get("sparse").is_some() {
+            return Err(format!("unsupported {semantic} accessor layout"));
+        }
+        let number = |v: &Value| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("invalid instance accessor offset")
+        };
+        let view = views
+            .get(number(&acc["bufferView"])?)
+            .ok_or("missing instance buffer view")?;
+        if view["buffer"] != 0 {
+            return Err("external instance buffer is unsupported".into());
+        }
+        let start = view.get("byteOffset").map(number).transpose()?.unwrap_or(0);
+        let length = number(&view["byteLength"])?;
+        let bytes = start
+            .checked_add(length)
+            .and_then(|end| bin.get(start..end))
+            .ok_or("instance buffer view out of bounds")?;
+        let stride = view.get("byteStride").map(number).transpose()?.unwrap_or(lanes * width);
+        let offset = acc.get("byteOffset").map(number).transpose()?.unwrap_or(0);
+        let span = (count - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(lanes * width));
+        if stride < lanes * width
+            || span
+                .and_then(|n| n.checked_add(offset))
+                .is_none_or(|end| end > bytes.len())
+        {
+            return Err("instance accessor out of bounds".into());
+        }
+        for (i, (translation, quaternion, scale)) in transforms.iter_mut().enumerate() {
+            let values: &mut [f64] = match semantic.as_str() {
+                "TRANSLATION" => translation,
+                "ROTATION" => quaternion,
+                _ => scale,
+            };
+            let row = &bytes[offset + i * stride..];
+            for (value, raw) in values.iter_mut().zip(row.chunks_exact(width)) {
+                *value = match component {
+                    5120 => (f64::from(raw[0] as i8) / 127.0).max(-1.0),
+                    5122 => (f64::from(i16::from_le_bytes([raw[0], raw[1]])) / 32767.0).max(-1.0),
+                    _ => f64::from(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
+                };
+                if !value.is_finite() {
+                    return Err("non-finite GPU instance transform".into());
+                }
+            }
+        }
+    }
+    if transforms.is_empty() {
+        return Err("empty GPU instance attributes".into());
+    }
+    Ok(transforms.into_iter().map(|(t, q, s)| trs_matrix(t, q, s)).collect())
 }
 
 /// Import a glTF 2.0 binary `.glb` mesh from bytes (positions, triangle indices, node transforms, PBR materials).
@@ -416,7 +519,14 @@ fn read_glb_geometry(
                 let mesh_idx = mi as usize;
                 let name = nodes[ni].get("name").and_then(Value::as_str)
                     .or_else(|| meshes_arr.get(mesh_idx)?.get("name")?.as_str());
-                mesh_instances.push((mesh_idx, world, name));
+                if let Some(ext) = nodes[ni]["extensions"].get("EXT_mesh_gpu_instancing") {
+                    let remaining = MAX_GLB_MESH_INSTANCES - mesh_instances.len();
+                    for transform in gpu_instance_matrices(ext, accessors, buffer_views, bin, remaining)? {
+                        mesh_instances.push((mesh_idx, mat4_mul(&world, &transform), name));
+                    }
+                } else {
+                    mesh_instances.push((mesh_idx, world, name));
+                }
             }
             if let Some(ch) = nodes[ni].get("children").and_then(|v| v.as_array()) {
                 for c in ch {

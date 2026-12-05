@@ -201,54 +201,71 @@ class ProductPlan:
             if required is not None and kind != required:
                 raise ValueError(f"{name} requires kind {required!r}, got {kind or 'undeclared'!r}")
 
-        def known_kind(name):
-            source = self.selected.get(name) or self.inputs.get(name)
-            return source.get("kind") if isinstance(source, dict) else None
+        def check_output(name, spec, required, slot, dependency):
+            source = spec or self.inputs.get(name)
+            check_kind(name, source.get("kind") if isinstance(source, dict) else None, required)
+            if spec is not None and dependency:
+                slots = output_files(spec)
+                if (slot is not None and slot not in slots) or (slot is None and len(slots) > 1):
+                    raise ValueError(f"select an output of {name} from {list(slots)}")
+            elif name in self.inputs and slot not in (None, "file"):
+                raise ValueError(f"input {name} has one slot named file")
 
-        def visit(name, ancestors, required=None):
-            if name in self.selected:
-                check_kind(name, known_kind(name), required)
-                return
-            if name in ancestors:
-                raise ValueError("dependency cycle: " + " -> ".join((*ancestors, name)))
-            if name not in self.definitions:
-                check_kind(name, known_kind(name), required)
-                if name in self.inputs:
-                    if not Path(input_path(self.inputs[name])).is_file():
-                        raise ValueError(f"missing input file for {name}")
-                elif name not in self.recipe_names:
-                    raise ValueError(f"no input or producer for goal {name!r}. {USAGE}")
-                else:
-                    self.check_recipe(name)
-                self.selected[name] = None
-                return
-            choices = self.definitions[name]
-            failures = []
-            for spec in choices if isinstance(choices, list) else [choices]:
-                checkpoint = len(self.selected)
-                try:
-                    check_kind(name, spec.get("kind"), required)
-                    command_for(spec["engine"])
-                    for dep, slot in references(spec):
-                        visit(dep, (*ancestors, name), spec.get("requires", {}).get(dep))
-                        other = self.selected[dep]
-                        if other is not None:
-                            slots = output_files(other)
-                            if (slot is not None and slot not in slots) or (slot is None and len(slots) > 1):
-                                raise ValueError(f"select an output of {dep} from {list(slots)}")
-                        elif dep in self.inputs and slot not in (None, "file"):
-                            raise ValueError(f"input {dep} has one slot named file")
-                except ValueError as error:
-                    while len(self.selected) > checkpoint:
-                        self.selected.popitem()
-                    failures.append(str(error))
+        def resolve_requests(pending, selected):
+            # Only branch when there is a choice. A branch succeeds after *all*
+            # remaining consumers have checked the producer's kind and slots.
+            while pending:
+                name, ancestors, required, slot = pending.pop()
+                if name in ancestors:
+                    raise ValueError("dependency cycle: " + " -> ".join((*ancestors, name)))
+                if name in selected:
+                    check_output(name, selected[name], required, slot, ancestors)
                     continue
-                self.selected[name] = spec
-                return
-            raise ValueError(f"cannot produce {name}: " + "; ".join(failures))
+                if name not in self.definitions:
+                    check_output(name, None, required, slot, ancestors)
+                    if name in self.inputs:
+                        if not Path(input_path(self.inputs[name])).is_file():
+                            raise ValueError(f"missing input file for {name}")
+                    elif name in self.recipe_names:
+                        self.check_recipe(name)
+                    else:
+                        raise ValueError(f"no input or producer for goal {name!r}. {USAGE}")
+                    selected[name] = None
+                    continue
+
+                choices = self.definitions[name]
+                options = choices if isinstance(choices, list) else [choices]
+                failures = []
+                for spec in options:
+                    try:
+                        check_output(name, spec, required, slot, ancestors)
+                        command_for(spec["engine"])
+                        deps = [(dep, (*ancestors, name), spec.get("requires", {}).get(dep), dep_slot)
+                                for dep, dep_slot in reversed(references(spec))]
+                        if len(options) > 1:
+                            return resolve_requests(pending + deps, {**selected, name: spec})
+                        selected[name] = spec
+                        pending.extend(deps)
+                        break
+                    except ValueError as error:
+                        failures.append(str(error))
+                else:
+                    raise ValueError(f"cannot produce {name}: " + "; ".join(failures))
+            return selected
+
         try:
+            choices = resolve_requests([(goal, (), None, None) for goal in reversed(goals)], {})
+
+            def schedule(name):
+                if name not in self.selected:
+                    spec = choices[name]
+                    if spec is not None:
+                        for dep in dependencies(spec):
+                            schedule(dep)
+                    self.selected[name] = spec
+
             for goal in goals:
-                visit(goal, ())
+                schedule(goal)
         except RecursionError as error:
             raise ValueError("product dependency nesting exceeds the interpreter limit") from error
 

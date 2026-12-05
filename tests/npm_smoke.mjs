@@ -69,6 +69,28 @@ section(flange, 0.0)
     return true;
   });
   assert.ok(s.tx("rollback", "v1").includes("parts=1"));
+  const glbMaxX = () => {
+    const glb = Buffer.from(s.exportBytes("glb"));
+    const doc = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
+    return doc.accessors[doc.meshes[0].primitives[0].attributes.POSITION].max[0];
+  };
+  const beforeSize = glbMaxX();
+  const beforeUnitChange = s.syncStatus();
+  assert.throws(() => s.eval("invalid(", { unit: "mm" }));
+  assert.deepEqual(s.syncStatus(), beforeUnitChange);
+  s.setUnit("mm");
+  assert.equal(s.syncStatus().stale_export, true);
+  const unitRevision = s.syncStatus().rev;
+  s.setUnit("millimeters");
+  assert.equal(s.syncStatus().rev, unitRevision);
+  assert.ok(Math.abs(glbMaxX() / beforeSize - 0.001) < 1e-9);
+  s.tx("undo");
+  assert.equal(glbMaxX(), beforeSize);
+  assert.doesNotMatch(s.inspect().text, /unit=mm/);
+  s.eval("section(a,0)", { unit: "mm" });
+  assert.match(s.inspect().text, /unit=mm/);
+  s.tx("undo");
+  assert.doesNotMatch(s.inspect().text, /unit=mm/);
   s.free();
   console.log("PASS 1/5: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");
 
