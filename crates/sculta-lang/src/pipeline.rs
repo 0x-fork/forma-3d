@@ -357,6 +357,11 @@ fn no_negative_zero(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+/// Result of a new maths function: an error if not finite (as `sqrt`), and `0.0` for `-0.0`.
+fn finite_result(v: f64, ctx: &str) -> Result<Val, String> {
+    Ok(Val::Num(no_negative_zero(check_finite(v, ctx)?)))
+}
+
 /// `a % b` as in Python: the remainder takes the sign of `b`, so `-1 % 3` is 2. `None` when `b` is 0.
 fn floored_rem(a: f64, b: f64) -> Option<f64> {
     if b == 0.0 {
@@ -428,6 +433,9 @@ fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => 1,
         "atan2" => 2,
+        "floor" | "ceil" | "round" => 1,
+        "pow" => 2,
+        "clamp" => 3,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -508,7 +516,7 @@ const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
-    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
+    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -584,6 +592,10 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => &["x"],
         "atan2" => &["y", "x"],
+        "floor" | "ceil" | "round" => &["x"],
+        "min" | "max" => &[],
+        "clamp" => &["x", "lo", "hi"],
+        "pow" => &["base", "exp"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -1590,6 +1602,41 @@ impl<'a> Parser<'a> {
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.to_degrees(), "deg")?)),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "floor" | "ceil" | "round" => {
+                let x = get_num(0, "x", None)?;
+                let r = match name {
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
+                    _ => x.round(),
+                };
+                return finite_result(r, &ctx);
+            }
+            "min" | "max" => {
+                if pos.len() < 2 {
+                    return Err(format!("{ctx}: takes at least 2 positional arguments, got {}", pos.len()));
+                }
+                let mut acc = if name == "min" { f64::INFINITY } else { f64::NEG_INFINITY };
+                for v in &pos {
+                    let x = v.as_num(&ctx)?;
+                    acc = if name == "min" { acc.min(x) } else { acc.max(x) };
+                }
+                return finite_result(acc, &ctx);
+            }
+            "clamp" => {
+                let x = get_num(0, "x", None)?;
+                let lo = get_num(1, "lo", None)?;
+                let hi = get_num(2, "hi", None)?;
+                if lo > hi {
+                    return Err(format!("{ctx}: lo ({lo}) must not be greater than hi ({hi})"));
+                }
+                // max/min rather than f64::clamp, which panics on a NaN bound.
+                return finite_result(x.max(lo).min(hi), &ctx);
+            }
+            "pow" => {
+                let base = get_num(0, "base", None)?;
+                let exp = get_num(1, "exp", None)?;
+                return finite_result(base.powf(exp), &ctx);
+            }
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
