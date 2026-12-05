@@ -281,31 +281,8 @@ impl Scene {
         let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
         let mut mesh = if let Some(bytes) = self.assets.get(path_or_key) {
             crate::import::import_mesh_bytes_with_opts(bytes, ext.unwrap_or("glb"), yup)?
-        } else if !self.allow_fs_import {
-            return Err(format!(
-                "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
-            ));
         } else {
-            let target_path = Path::new(path_or_key);
-            if let Some(ref root) = self.fs_import_root {
-                let canon_root = std::fs::canonicalize(root).map_err(|e| {
-                    format!(
-                        "invalid filesystem import root '{}': {e}",
-                        root.display()
-                    )
-                })?;
-                let canon_file = std::fs::canonicalize(target_path)
-                    .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
-                if !canon_file.starts_with(&canon_root) {
-                    return Err(format!(
-                        "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
-                        root.display()
-                    ));
-                }
-                crate::import::import_mesh_with_opts(&canon_file, yup)?
-            } else {
-                crate::import::import_mesh_with_opts(target_path, yup)?
-            }
+            crate::import::import_mesh_with_opts(&self.resolve_import_path(path_or_key)?, yup)?
         };
         // glTF positions are always metres (and `.glb` export scales to
         // metres), so convert them back to the scene unit. `.obj`/`.stl`
@@ -317,6 +294,47 @@ impl Scene {
             mesh.scale(Vec3::new(s, s, s));
         }
         Ok(mesh)
+    }
+
+    fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
+        if !self.allow_fs_import {
+            return Err(format!(
+                "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
+            ));
+        }
+        let target = Path::new(path_or_key);
+        let Some(root) = &self.fs_import_root else {
+            return Ok(target.to_owned());
+        };
+        let canon_root = std::fs::canonicalize(root)
+            .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+        let canon_file = std::fs::canonicalize(target)
+            .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(format!(
+                "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
+                root.display()
+            ));
+        }
+        Ok(canon_file)
+    }
+
+    /// Read a GLB as named, static CAD parts. Positions use the current scene's unit.
+    pub fn load_glb_parts(&self, path_or_key: &str, yup: Option<bool>) -> Result<Vec<(String, PolyMesh)>, String> {
+        let mut parts = if let Some(bytes) = self.assets.get(path_or_key) {
+            crate::import::read_glb_parts(bytes, yup)?
+        } else {
+            let path = self.resolve_import_path(path_or_key)?;
+            // Use the same bounded file read as single-part imports.
+            crate::import::read_glb_parts_file(&path, yup)?
+        };
+        let scale = 1.0 / self.unit.meters_per_unit();
+        if scale != 1.0 {
+            for (_, mesh) in &mut parts {
+                mesh.scale(Vec3::new(scale, scale, scale));
+            }
+        }
+        Ok(parts)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.

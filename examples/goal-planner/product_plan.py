@@ -17,6 +17,9 @@ PRODUCER = {
         "engine": {"enum": list(ENGINES)},
         "png_size": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1},
                      "description": "Require these actual PNG dimensions. For Jolteon set render(res=(width,height)) in code too."},
+        "kind": {"type": "string", "description": "Artifact kind, such as cad, conditioned or skinned."},
+        "requires": {"type": "object", "additionalProperties": {"type": "string"},
+                     "description": "Required artifact kind for referenced goals, keyed by goal name."},
         "code": {"type": "string", "description": "Native script. An output filename triggers export."},
         "calls": {"type": "array", "items": {"type": "object", "required": ["tool"],
                   "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}},
@@ -28,9 +31,12 @@ PRODUCER = {
 GRAPH_FIELDS = {
     "products": {"type": "object", "additionalProperties": {"oneOf": [PRODUCER, {"type": "array", "minItems": 1, "items": PRODUCER}]},
                  "description": "Named producers or ordered alternatives. Use ${goal} or ${goal:slot} for upstream files or text."},
-    "inputs": {"type": "object", "additionalProperties": {"type": "string"},
+    "inputs": {"type": "object", "additionalProperties": {"oneOf": [{"type": "string"}, {
+        "type": "object", "required": ["path", "kind"], "additionalProperties": False,
+        "properties": {"path": {"type": "string"}, "kind": {"type": "string"}}}]},
                "description": "Named existing file paths, absolute or relative to gateway launch."},
     "plan_only": {"type": "boolean", "description": "Return the selected dependency plan without execution or revision changes."},
+    "receipt": {"enum": ["all", "changed"], "description": "Use changed when the caller retains earlier receipts."},
     "refresh": {"type": "boolean", "description": "Rebuild reachable native products even if cached."},
     "catalog": {"enum": ["planner", *ENGINES], "description": "Use by itself for planner examples or one engine's native tool schemas."},
 }
@@ -91,7 +97,7 @@ def output_files(spec):
 def validate(spec):
     if not isinstance(spec, dict) or spec.get("engine") not in ENGINES:
         raise ValueError(f"producer requires an engine from {ENGINES}")
-    if set(spec) - {"engine", "code", "calls", "output", "png_size"} or ("code" in spec) == ("calls" in spec):
+    if set(spec) - {"engine", "code", "calls", "output", "png_size", "kind", "requires"} or ("code" in spec) == ("calls" in spec):
         raise ValueError("provide either native code or native calls for each product")
     files = output_files(spec)
     if "png_size" in spec:
@@ -111,6 +117,21 @@ def validate(spec):
             if (not isinstance(call, dict) or not isinstance(call.get("tool"), str)
                     or set(call) - {"tool", "args"} or not isinstance(call.get("args", {}), dict)):
                 raise ValueError("expected a native tool name and optional args object")
+
+    if "kind" in spec and (not files or not valid_kind(spec["kind"])):
+        raise ValueError("kind requires an output file and an artifact kind name")
+    required = spec.get("requires", {})
+    if (not isinstance(required, dict) or set(required) - set(dependencies(spec))
+            or not all(valid_kind(v) for v in required.values())):
+        raise ValueError("requires must map referenced goal names to artifact kinds")
+
+
+def valid_kind(value):
+    return isinstance(value, str) and NAME.fullmatch(value) is not None
+
+
+def input_path(spec):
+    return spec["path"] if isinstance(spec, dict) else spec
 
 
 def native_calls(spec):
@@ -162,6 +183,10 @@ class ProductPlan:
                         raise ValueError("a goal needs at least one producer")
                     for spec in choices:
                         validate(spec)
+                elif isinstance(value, dict):
+                    if (set(value) != {"path", "kind"} or not valid_kind(value["kind"])
+                            or not isinstance(value["path"], str) or not value["path"]):
+                        raise ValueError("a typed input requires path and kind")
                 elif not isinstance(value, str) or not value:
                     raise ValueError("an input requires a file path")
                 table[name] = value
@@ -172,14 +197,24 @@ class ProductPlan:
         """Choose the first satisfiable producer for each goal, in dependency order."""
         if not isinstance(goals, list) or not goals or not all(isinstance(g, str) for g in goals):
             raise ValueError("supply a nonempty array of goal names")
-        def visit(name, ancestors):
+        def check_kind(name, kind, required):
+            if required is not None and kind != required:
+                raise ValueError(f"{name} requires kind {required!r}, got {kind or 'undeclared'!r}")
+
+        def known_kind(name):
+            source = self.selected.get(name) or self.inputs.get(name)
+            return source.get("kind") if isinstance(source, dict) else None
+
+        def visit(name, ancestors, required=None):
             if name in self.selected:
+                check_kind(name, known_kind(name), required)
                 return
             if name in ancestors:
                 raise ValueError("dependency cycle: " + " -> ".join((*ancestors, name)))
             if name not in self.definitions:
+                check_kind(name, known_kind(name), required)
                 if name in self.inputs:
-                    if not Path(self.inputs[name]).is_file():
+                    if not Path(input_path(self.inputs[name])).is_file():
                         raise ValueError(f"missing input file for {name}")
                 elif name not in self.recipe_names:
                     raise ValueError(f"no input or producer for goal {name!r}. {USAGE}")
@@ -192,9 +227,10 @@ class ProductPlan:
             for spec in choices if isinstance(choices, list) else [choices]:
                 checkpoint = len(self.selected)
                 try:
+                    check_kind(name, spec.get("kind"), required)
                     command_for(spec["engine"])
                     for dep, slot in references(spec):
-                        visit(dep, (*ancestors, name))
+                        visit(dep, (*ancestors, name), spec.get("requires", {}).get(dep))
                         other = self.selected[dep]
                         if other is not None:
                             slots = output_files(other)
@@ -286,7 +322,7 @@ class ProductPlan:
             if name in self.definitions:
                 result = self.produce(name)
             elif name in self.inputs:
-                result = file_result({"file": Path(self.inputs[name]).resolve()})
+                result = file_result({"file": Path(input_path(self.inputs[name])).resolve()})
             else:
                 self.used_recipe = True
                 start = len(self.job.built)

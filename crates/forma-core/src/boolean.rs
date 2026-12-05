@@ -3260,22 +3260,8 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
     ta0.max(tb0) < ta1.min(tb1) - plane_eps
 }
 
-/// Fast per-component AABB + BVH inter-shell overlap check for multi-component meshes.
-/// Zero cost for single-component meshes; cleanly permits valid negative-volume inner cavities
-/// (e.g. closed `shell(..., open_top=false)`) whose triangles do not intersect the outer shell.
-pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
-    check_overlapping_components(mesh) == OverlapCheck::Overlap
-}
-
-/// Multi-shell overlap check in near-linear time: shells are labelled by union-find, then a
-/// single triangle BVH finds candidate pairs across shells. A work budget bounds pathological
-/// layouts; when it runs out the result is `Unverified` instead of a multi-minute stall.
-pub fn check_overlapping_components(mesh: &PolyMesh) -> OverlapCheck {
+pub(crate) fn connected_face_groups(mesh: &PolyMesh) -> Vec<Vec<usize>> {
     let n_faces = mesh.faces.len();
-    if n_faces < 2 {
-        return OverlapCheck::Clear;
-    }
-
     // 1. Sort-based face-edge Union-Find to partition connected shell components
     let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(n_faces * 4);
     for (fi, f) in mesh.faces.iter().enumerate() {
@@ -3328,6 +3314,26 @@ pub fn check_overlapping_components(mesh: &PolyMesh) -> OverlapCheck {
         comp_faces[root_to_cid[r] as usize].push(fi);
     }
 
+    comp_faces
+}
+
+/// Fast per-component AABB + BVH inter-shell overlap check for multi-component meshes.
+/// Zero cost for single-component meshes; cleanly permits valid negative-volume inner cavities
+/// (e.g. closed `shell(..., open_top=false)`) whose triangles do not intersect the outer shell.
+pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
+    check_overlapping_components(mesh) == OverlapCheck::Overlap
+}
+
+/// Multi-shell overlap check in near-linear time: shells are labelled by union-find, then a
+/// single triangle BVH finds candidate pairs across shells. A work budget bounds pathological
+/// layouts; when it runs out the result is `Unverified` instead of a multi-minute stall.
+pub fn check_overlapping_components(mesh: &PolyMesh) -> OverlapCheck {
+    let n_faces = mesh.faces.len();
+    if n_faces < 2 {
+        return OverlapCheck::Clear;
+    }
+
+    let comp_faces = connected_face_groups(mesh);
     let nc = comp_faces.len();
     if nc <= 1 {
         return OverlapCheck::Clear;

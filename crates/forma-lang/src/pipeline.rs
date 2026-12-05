@@ -387,6 +387,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "sweep" => 2,
         "text3d" | "text" => 3,
         "gear" => 5,
+        "load_scene" | "load_solid" => 2,
         "load" | "import" => 2,
         _ => return None,
     })
@@ -429,7 +430,7 @@ fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&st
 
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
-    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
+    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
 ];
@@ -533,6 +534,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
+        "load_scene" | "load_solid" => &["path", "yup"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         _ => return None,
     })
@@ -1916,6 +1918,27 @@ impl<'a> Parser<'a> {
                 let bore = get_num_any(4, &["bore", "bore_r"], Some(0.0))?;
                 forma_core::primitives::make_gear(teeth, module, h, pa, bore, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "load_scene" | "load_solid" => {
+                let path = kw.get("path").or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing GLB path or asset"))?.as_str(&ctx)?;
+                let yup = kw.get("yup").or_else(|| pos.get(1))
+                    .map(|value| value.as_bool(&ctx)).transpose()?;
+                let parts = self.scene.load_glb_parts(path, yup)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if name == "load_solid" {
+                    forma_core::import::union_glb_parts(parts).map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    let tx = self.scene.begin_transaction();
+                    for (part, mesh) in parts {
+                        if let Err(err) = self.scene.set_part(part.clone(), mesh) {
+                            self.scene.abort_transaction(tx);
+                            return Err(format!("{ctx}: {err}"));
+                        }
+                        self.vars.remove(&part);
+                    }
+                    return Ok(Val::Bool(true));
+                }
             }
             "load" | "import" => {
                 let path_or_key = kw

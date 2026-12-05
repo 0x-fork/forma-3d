@@ -120,6 +120,9 @@ class Operations(Stack):
                 graph = ProductPlan(job, self.product_state, options.pop("products", {}), options.pop("inputs", {}),
                                     DEPENDENCIES, options.pop("refresh", False))
                 plan_only = options.pop("plan_only", False)
+                receipt = options.pop("receipt", "all")
+                if receipt not in ("all", "changed"):
+                    raise ValueError("receipt must be all or changed")
                 if type(plan_only) is not bool or type(graph.refresh) is not bool:
                     raise ValueError("plan_only and refresh must be booleans")
                 if options.keys() - {"azimuth", "frames"}:
@@ -135,6 +138,9 @@ class Operations(Stack):
                     result = {"directory": str(self.directory), "ran": []}
                 result["ran"] = graph.ran
                 if any(g in graph.definitions or g in graph.inputs for g in goals):
+                    if receipt == "changed":
+                        outputs = {g: entry for g, entry in outputs.items()
+                                   if g in graph.ran or g in graph.inputs}
                     result["products"] = outputs
             elif method == "execute":
                 job.program(**options)
