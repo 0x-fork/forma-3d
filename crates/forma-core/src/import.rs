@@ -458,13 +458,14 @@ fn read_glb_geometry(
 
     // Build node world transforms -> (mesh_idx, world_matrix) starting from active scene roots
     let mut mesh_instances = Vec::new();
+    let active_scene_idx = gltf.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let active_scene = gltf
+        .get("scenes")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.get(active_scene_idx).or_else(|| arr.first()));
     if let Some(nodes) = gltf.get("nodes").and_then(|v| v.as_array()) {
         let mut stack: Vec<(usize, [[f64; 4]; 4], usize)> = Vec::new();
-        let active_scene_idx = gltf.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        if let Some(root_nodes) = gltf
-            .get("scenes")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.get(active_scene_idx).or_else(|| arr.first()))
+        if let Some(root_nodes) = active_scene
             .and_then(|sc| sc.get("nodes"))
             .and_then(|v| v.as_array())
         {
@@ -476,7 +477,7 @@ fn read_glb_geometry(
                 }
             }
         }
-        if stack.is_empty() {
+        if active_scene.is_none() {
             let mut has_parent = vec![false; nodes.len()];
             for n in nodes {
                 if let Some(ch) = n.get("children").and_then(|v| v.as_array()) {
@@ -540,6 +541,9 @@ fn read_glb_geometry(
         }
     }
     if mesh_instances.is_empty() {
+        if active_scene.is_some() {
+            return Err("selected GLB scene contains no triangle meshes".into());
+        }
         for (i, mesh) in meshes_arr.iter().enumerate() {
             mesh_instances.push((i, mat4_identity(), mesh.get("name").and_then(Value::as_str)));
         }
