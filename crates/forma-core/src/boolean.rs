@@ -1263,11 +1263,19 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
         }
     }
     if bad == 0 && m.faces.len() > 12 {
+        let saved = m.clone();
         unfold_coplanar_slivers(&mut m);
+        if count_bad_or_unoriented_edges(&m) > 0 {
+            m = saved;
+        }
     }
     if bad == 0 && m.faces.len() > 24 {
+        let saved = m.clone();
         simplify_coplanar_mesh(&mut m);
         unfold_coplanar_slivers(&mut m);
+        if count_bad_or_unoriented_edges(&m) > 0 {
+            m = saved;
+        }
     }
     for f in &mut m.faces {
         let tid = f.op_id as usize;

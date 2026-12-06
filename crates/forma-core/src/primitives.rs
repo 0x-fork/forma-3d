@@ -1167,11 +1167,18 @@ pub fn make_thread(
     segs_per_turn: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if r_minor <= 1e-5 || r_major <= r_minor + 1e-5 {
-        return Err("thread requires 0 < r_minor < r_major".into());
+    if !r_minor.is_finite()
+        || !r_major.is_finite()
+        || r_minor <= 1e-5
+        || r_major <= r_minor + 1e-5
+    {
+        return Err("thread requires finite 0 < r_minor < r_major".into());
     }
-    if pitch <= 1e-5 || turns <= 0.25 {
-        return Err("thread requires pitch > 0 and turns > 0.25".into());
+    if !pitch.is_finite() || !turns.is_finite() || pitch <= 1e-5 || turns <= 0.25 {
+        return Err("thread requires finite pitch > 0 and turns > 0.25".into());
+    }
+    if !(pitch * turns).is_finite() || pitch * turns > 1e9 || r_major > 1e9 {
+        return Err("thread dimensions exceed finite geometric bounds".into());
     }
     let segs = segs_per_turn.clamp(12, 96);
     let height = pitch * turns;
@@ -1250,6 +1257,15 @@ pub fn make_sweep(
     if path.len() < 2 {
         return Err("sweep requires a 3D path with at least 2 points".into());
     }
+    if profile_2d
+        .iter()
+        .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+    {
+        return Err("sweep profile contains non-finite coordinates".into());
+    }
+    if path.iter().any(|p| !p.is_finite()) {
+        return Err("sweep path contains non-finite coordinates".into());
+    }
     // Ensure CCW profile in 2D
     let mut area2 = 0.0;
     let np = profile_2d.len();
@@ -1257,6 +1273,9 @@ pub fn make_sweep(
         let (x0, y0) = profile_2d[i];
         let (x1, y1) = profile_2d[(i + 1) % np];
         area2 += x0 * y1 - x1 * y0;
+    }
+    if !area2.is_finite() || area2.abs() <= 1e-12 {
+        return Err("sweep requires a non-degenerate 2D profile with non-zero area".into());
     }
     let prof: Vec<(f64, f64)> = if area2 < 0.0 {
         profile_2d.iter().rev().copied().collect()

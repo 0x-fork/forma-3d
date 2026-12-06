@@ -329,8 +329,33 @@ impl PolyMesh {
         idx
     }
 
-    /// Assign a PBR material to all faces (or only faces matching `tag_filter` if `Some`).
+    /// Assign a PBR material to faces matching `selector`.
+    pub fn assign_material_selector(
+        &mut self,
+        mat: Material,
+        selector: &crate::selector::FaceSelector,
+    ) {
+        let is_all = matches!(selector, crate::selector::FaceSelector::All);
+        if !is_all && self.materials.is_empty() {
+            self.materials.push(Material::default());
+        }
+        let selected = selector.select(self);
+        let id = self.add_material(mat);
+        for fi in selected {
+            self.faces[fi].mat_id = id;
+        }
+    }
+
+    /// Assign a PBR material to all faces, or only faces matching `tag_filter`
+    /// (parsed as a [`crate::selector::FaceSelector`] so semantic selectors like `"sides"`,
+    /// `"all"`, `"top"`, `"z>0"`, as well as arbitrary face tags, all work uniformly).
     pub fn assign_material(&mut self, mat: Material, tag_filter: Option<&str>) {
+        if let Some(filter) = tag_filter {
+            if let Ok(sel) = crate::selector::FaceSelector::parse_simple(filter) {
+                self.assign_material_selector(mat, &sel);
+                return;
+            }
+        }
         // Ensure slot 0 exists if we're assigning a subset of faces so untagged faces keep default
         if tag_filter.is_some() && self.materials.is_empty() {
             self.materials.push(Material::default());
