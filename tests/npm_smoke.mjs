@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -476,6 +476,44 @@ section(flange, 0.0)
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
   console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
+  // 6. Opt-in --root confinement: refuse writes/loads outside the root (all-or-nothing), follow symlinks
+  const rootDir = join(tmp, "root");
+  const outsideDir = join(tmp, "outside");
+  mkdirSync(rootDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  symlinkSync(outsideDir, join(rootDir, "link"));
+  const rootReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)", out: [join(rootDir, "in.stl"), join(outsideDir, "out.stl")] } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "link", "via-link.stl") } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "..", "outside", "dotdot.stl") } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "eval", arguments: { code: `l = load("${join(outsideDir, "t.obj")}")` } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { paths: [join(rootDir, "nested", "ok.glb")] } } },
+  ];
+  const rootResponses = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--root", rootDir], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`MCP --root exited ${code}: ${err}`));
+      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+    });
+    child.stdin.write(rootReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    child.stdin.end();
+  });
+  for (const i of [0, 1, 2, 3]) {
+    assert.equal(rootResponses[i].result.isError, true, rootResponses[i].result.content[0].text);
+    assert.ok(rootResponses[i].result.content[0].text.includes("outside the allowed --root"), rootResponses[i].result.content[0].text);
+  }
+  assert.equal(existsSync(join(rootDir, "in.stl")), false, "mixed in/out request must write nothing");
+  assert.equal(existsSync(join(outsideDir, "via-link.stl")), false);
+  assert.equal(rootResponses[4].result.isError, true); // scene empty after refused eval, but path accepted
+  assert.ok(rootResponses[4].result.content[0].text.includes("no parts"), rootResponses[4].result.content[0].text);
+  console.log("PASS 6/6: MCP --root confinement (writes, symlinks, '..', load())");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -10,6 +10,7 @@ The JavaScript and HTTP sections describe [Forma v0.4.5](https://github.com/wron
 - **Server identity**: `{ "name": "forma-mcp", "version": "0.4.5" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
 - **Token budget**: The contributor ceiling is fewer than 800 `o200k` tokens across all four tool definitions.
+- **File-access roots (opt-in)**: start either server with `--root DIR` (repeatable) or `FORMA_MCP_ROOT=DIR[:DIR]` to confine `eval.out`, `export.path`/`paths`, and (npm server) `load()`/`import()` files to those folders. Symlinks are resolved and `..` is collapsed before the check; a request with any path outside the roots is refused whole, before anything is written. Without a root the servers keep their unrestricted behaviour. Recommended whenever an agent can be steered by untrusted content.
 
 ### MCP tools
 
