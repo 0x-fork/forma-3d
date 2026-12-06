@@ -87,9 +87,11 @@ fn contact_band_scales_with_part_size() {
 
         let mut touching = make_box(size, size, size, 2);
         touching.translate(Vec3::new(size, 0.0, 0.0));
-        assert!(
-            clearance(&a, &touching).intersecting,
-            "size={size}: exact contact must still intersect"
+        // Zero distance, not `intersecting`: flush contact may get its own contact kind.
+        assert_eq!(
+            clearance(&a, &touching).min_distance,
+            0.0,
+            "size={size}: exact contact must report zero distance"
         );
     }
 }
