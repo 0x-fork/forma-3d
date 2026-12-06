@@ -2,6 +2,7 @@
 //! Includes: extrude, inset, bevel (exact circular/chamfer fillets + general polyhedral bevel),
 //! Catmull-Clark subdivision, shell/hollow, mirror, linear/radial/grid arrays, and relational placement.
 
+use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::boolean::{boolean_op, BoolOp};
 use crate::curves::{
     make_extrude_2d_with_holes, poly_area_2d, segs_properly_intersect,
@@ -25,15 +26,18 @@ pub fn extrude_faces(
     dir: Option<Vec3>,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    let selected: HashSet<usize> = sel.select(mesh).into_iter().collect();
-    if selected.is_empty() {
+    let mut sorted_selected: Vec<usize> = sel.select(mesh);
+    sorted_selected.sort_unstable();
+    sorted_selected.dedup();
+    if sorted_selected.is_empty() {
         return Err("extrude: face selector matched 0 faces".into());
     }
+    let selected: HashSet<usize> = sorted_selected.iter().copied().collect();
     let avg_normal = if let Some(d) = dir {
         d.normalized()
     } else {
         let mut s = Vec3::ZERO;
-        for &fi in &selected {
+        for &fi in &sorted_selected {
             s += mesh.face_normal(fi);
         }
         s.normalized()
@@ -50,7 +54,7 @@ pub fn extrude_faces(
     // stitching walls: they would fold back through the solid and the moved cap would pass
     // through it. It is a pocket: subtract the swept prism from the part instead.
     let mut own_normal = Vec3::ZERO;
-    for &fi in &selected {
+    for &fi in &sorted_selected {
         own_normal += mesh.face_normal(fi) * mesh.face_area(fi);
     }
     if offset.dot(own_normal) < 0.0 {
@@ -79,10 +83,22 @@ pub fn extrude_faces(
         dup_map.insert(v, nv);
     }
 
-    // Move selected faces onto duplicated vertices (preserving tags + adding "cap")
-    for &fi in &selected {
+    // Move selected faces onto duplicated vertices (preserving tags + adding "cap").
+    // Iterate in sorted face-index order so newly allocated analytic surface IDs are deterministic.
+    let mut shifted_surfs: HashMap<u32, u32> = HashMap::new();
+    for &fi in &sorted_selected {
         for vi in &mut out.faces[fi].verts {
             *vi = dup_map[vi];
+        }
+        if let Some(sr) = out.faces[fi].surface {
+            if let Some(base) = out.surfaces.get(sr.id as usize).copied() {
+                let new_id = *shifted_surfs.entry(sr.id).or_insert_with(|| {
+                    out.add_surface(base.translated(offset))
+                });
+                out.faces[fi].surface = Some(crate::analytic::SurfaceRef::new(new_id, sr.same_sense));
+            } else {
+                out.faces[fi].surface = None;
+            }
         }
         out.faces[fi].add_tag("cap");
         out.faces[fi].op_id = op_id;
@@ -194,6 +210,7 @@ pub fn inset_faces(
     out.materials = mesh.materials.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
+    out.surfaces = mesh.surfaces.clone();
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         if !sel_set.contains(&fi) {
@@ -682,6 +699,97 @@ fn offset_polygon_2d(pts: &[(f64, f64)], dist: f64) -> Option<Vec<(f64, f64)>> {
 
 /// Exact 2D corner-fillet + Z-extrusion for vertical edges of an axis-aligned Z-prism/box
 /// (including triangulated prisms and prisms with inner through-holes).
+/// Match faces of `dst` against candidate curved analytic surfaces (exact vertex distance +
+/// normal agreement) and assign one deduplicated `SurfaceRef` per matching candidate.
+fn tag_matching_curved_surfaces(dst: &mut PolyMesh, candidates: &[(AnalyticSurface, bool)]) {
+    if candidates.is_empty() || dst.faces.is_empty() {
+        return;
+    }
+    let bb = dst.aabb();
+    if !bb.is_valid() {
+        return;
+    }
+    let tol = 1e-4 * bb.size().len().max(1.0);
+    let mut assigned_ids: Vec<Option<u32>> = vec![None; candidates.len()];
+    for fi in 0..dst.faces.len() {
+        let fnrm = dst.face_normal(fi);
+        if fnrm.len_sq() < 0.5 {
+            continue;
+        }
+        let c = dst.face_centroid(fi);
+        for (ci, &(surf, same_sense)) in candidates.iter().enumerate() {
+            if !surf.is_valid() {
+                continue;
+            }
+            let n_surf = surf.oriented_normal(c, same_sense);
+            if fnrm.dot(n_surf) < 0.85 {
+                continue;
+            }
+            let all_on = dst.faces[fi]
+                .verts
+                .iter()
+                .all(|&vi| surf.signed_distance(dst.verts[vi]).abs() <= tol);
+            if all_on {
+                let sid = match assigned_ids[ci] {
+                    Some(id) => id,
+                    None => {
+                        let id = dst.add_surface(surf);
+                        assigned_ids[ci] = Some(id);
+                        id
+                    }
+                };
+                dst.faces[fi].surface = Some(SurfaceRef::new(sid, same_sense));
+                break;
+            }
+        }
+    }
+}
+
+/// Tag all remaining untagged planar faces of `dst` with exact [`AnalyticSurface::Plane`] entries.
+fn tag_untagged_planar_faces(dst: &mut PolyMesh) {
+    for fi in 0..dst.faces.len() {
+        if dst.faces[fi].surface.is_some() {
+            continue;
+        }
+        let n = dst.face_normal(fi);
+        if n.len_sq() < 0.5 || dst.faces[fi].verts.len() < 3 {
+            continue;
+        }
+        let p0 = dst.verts[dst.faces[fi].verts[0]];
+        let max_dev = dst.faces[fi]
+            .verts
+            .iter()
+            .map(|&vi| (dst.verts[vi] - p0).dot(n).abs())
+            .fold(0.0_f64, f64::max);
+        if max_dev <= 1e-6 {
+            let sid = dst.add_surface(AnalyticSurface::plane(p0, n));
+            dst.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+        }
+    }
+}
+
+/// Collect unique `(Cylinder, same_sense)` pairs present on `mesh`'s faces for Z-aligned cylinders.
+fn collect_z_cylinder_surfaces(mesh: &PolyMesh) -> Vec<(AnalyticSurface, bool)> {
+    let mut out: Vec<(AnalyticSurface, bool)> = Vec::new();
+    let mut seen: Vec<(u32, bool)> = Vec::new();
+    for f in &mesh.faces {
+        if let Some(sr) = f.surface {
+            if seen.contains(&(sr.id, sr.same_sense)) {
+                continue;
+            }
+            if let Some(&surf) = mesh.surfaces.get(sr.id as usize) {
+                if let AnalyticSurface::Cylinder { axis, .. } = surf {
+                    if axis.z.abs() > 1.0 - 1e-7 {
+                        seen.push((sr.id, sr.same_sense));
+                        out.push((surf, sr.same_sense));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn try_bevel_vertical_prism(
     mesh: &PolyMesh,
     radius: f64,
@@ -691,6 +799,8 @@ fn try_bevel_vertical_prism(
     let ZPrismFootprint { z0, z1, outer: poly, holes } = extract_z_prism_footprint(mesh)?;
     let n = poly.len();
     let mut rounded: Vec<(f64, f64)> = Vec::with_capacity(n * (segments + 1));
+    let mut fillet_cyls: Vec<(AnalyticSurface, bool)> = Vec::new();
+    let z_mid = 0.5 * (z0 + z1);
     let cos_sharp_thresh = 20.0_f64.to_radians().cos();
     let mut beveled_any = false;
     let mut min_clamped_d: Option<f64> = None;
@@ -742,6 +852,15 @@ fn try_bevel_vertical_prism(
             }
             let dist_c = d / half_angle.cos();
             let center = (curr.0 + (bis.0 / bl) * dist_c, curr.1 + (bis.1 / bl) * dist_c);
+            if segments >= 3 && arc_r > 1e-7 {
+                // CCW outer loop: convex corner turns left (`u2 × u1 > 0`), concave turns right.
+                let cross_z = u2.0 * u1.1 - u2.1 * u1.0;
+                let same_sense = cross_z >= 0.0;
+                fillet_cyls.push((
+                    AnalyticSurface::cylinder(Vec3::new(center.0, center.1, z_mid), Vec3::Z, arc_r),
+                    same_sense,
+                ));
+            }
             let a0 = (p_start.1 - center.1).atan2(p_start.0 - center.0);
             let mut a1 = (p_end.1 - center.1).atan2(p_end.0 - center.0);
             let mut da = a1 - a0;
@@ -776,6 +895,10 @@ fn try_bevel_vertical_prism(
     } else {
         make_extrude_2d_with_holes(&rounded, &holes, z0, z1, op_id).ok()?
     };
+    // Preserve exact analytic cylinders on both newly filleted corners (segs >= 3) and inherited
+    // vertical cylindrical walls/bores from the source mesh.
+    fillet_cyls.extend(collect_z_cylinder_surfaces(mesh));
+    tag_matching_curved_surfaces(&mut res, &fillet_cyls);
     res.tag_all_faces("bevel");
     if mesh.materials.len() == 1 {
         res.assign_material(mesh.materials[0].clone(), None);
@@ -1197,6 +1320,56 @@ fn try_bevel_z_rims(
         .collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
+    let mut rim_cands = collect_z_cylinder_surfaces(mesh);
+    if segments == 1 {
+        let mut cones_to_snap: Vec<(Vec3, f64, f64)> = Vec::new();
+        for &(surf, ss) in &rim_cands.clone() {
+            if ss {
+                if let AnalyticSurface::Cylinder { origin, radius, .. } = surf {
+                    if do_top && top_is_vert && w_top > 1e-7 && radius > w_top + 1e-7 {
+                        cones_to_snap.push((origin, z1, radius - w_top));
+                        rim_cands.push((
+                            AnalyticSurface::cone(
+                                Vec3::new(origin.x, origin.y, z1),
+                                -Vec3::Z,
+                                radius - w_top,
+                                std::f64::consts::FRAC_PI_4,
+                            ),
+                            true,
+                        ));
+                    }
+                    if do_bot && bot_is_vert && w_bot > 1e-7 && radius > w_bot + 1e-7 {
+                        cones_to_snap.push((origin, z0, radius - w_bot));
+                        rim_cands.push((
+                            AnalyticSurface::cone(
+                                Vec3::new(origin.x, origin.y, z0),
+                                Vec3::Z,
+                                radius - w_bot,
+                                std::f64::consts::FRAC_PI_4,
+                            ),
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
+        // Snap miter-drifted circular chamfer rings (`r_miter = R - w*sec(pi/N)`) to exact `R - w`.
+        for (origin, z_cap, r_target) in cones_to_snap {
+            for v in &mut m.verts {
+                if (v.z - z_cap).abs() < 1e-6 {
+                    let dx = v.x - origin.x;
+                    let dy = v.y - origin.y;
+                    let r = dx.hypot(dy);
+                    if r > 1e-9 && (r - r_target).abs() < 0.05 * r_target {
+                        v.x = origin.x + dx * (r_target / r);
+                        v.y = origin.y + dy * (r_target / r);
+                    }
+                }
+            }
+        }
+    }
+    tag_matching_curved_surfaces(&mut m, &rim_cands);
+    tag_untagged_planar_faces(&mut m);
     Some((m, clamped_w))
 }
 
@@ -1434,6 +1607,7 @@ fn bevel_general_polyhedron(
     let sel_set: HashSet<(usize, usize)> = selected_edges.iter().copied().collect();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.surfaces = mesh.surfaces.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
 
@@ -1744,6 +1918,7 @@ fn bevel_general_polyhedron(
         if new_fv.len() >= 3 {
             let out_fi = out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
             out.faces[out_fi].mat_id = f.mat_id;
+            out.faces[out_fi].surface = f.surface;
         }
     }
 
@@ -1799,6 +1974,28 @@ fn bevel_general_polyhedron(
     let weld_eps = (mesh.aabb().size().len() * 1e-8).clamp(1e-12, 1e-7);
     out.weld_and_clean(weld_eps);
     out.ensure_outward_winding();
+
+    // Tag newly created planar chamfer & corner faces with exact `AnalyticSurface::Plane` so
+    // general polyhedron chamfers (e.g. `box | bevel("all", w)`) lift cleanly to analytic STEP.
+    let planarity_tol = (out.aabb().size().len() * 1e-5).max(1e-7);
+    for fi in 0..out.faces.len() {
+        if out.faces[fi].surface.is_some() || out.faces[fi].verts.len() < 3 {
+            continue;
+        }
+        let fnrm = out.face_normal(fi);
+        if fnrm.len_sq() < 0.5 {
+            continue;
+        }
+        let p0 = out.verts[out.faces[fi].verts[0]];
+        let is_planar = out.faces[fi]
+            .verts
+            .iter()
+            .all(|&vi| (out.verts[vi] - p0).dot(fnrm).abs() <= planarity_tol);
+        if is_planar {
+            let sid = out.add_surface(AnalyticSurface::plane(p0, fnrm));
+            out.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+        }
+    }
     Ok((out, min_clamped_w))
 }
 
@@ -1919,6 +2116,7 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     let n_edges = edge_keys.len();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.surfaces = mesh.surfaces.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
     out.verts.reserve(n_verts + n_faces + n_edges);
@@ -2047,11 +2245,93 @@ pub fn shell_solid(
         } else {
             z1 - thickness
         };
-        let cavity = if inner_holes.is_empty() {
+        let mut cavity = if inner_holes.is_empty() {
             make_extrude_2d(&inner_outer, z_floor, z_top_ext, op_id)?
         } else {
             make_extrude_2d_with_holes(&inner_outer, &inner_holes, z_floor, z_top_ext, op_id)?
         };
+        // Offset vertical analytic cylinders (outer curved walls, vertical corner fillets, and
+        // through-hole bosses) inward by `thickness`. Snap polygon-mitered arc vertices onto the
+        // exact analytic offset radius `R ± thickness` (eliminating `t * (sec(theta/2) - 1)` chord
+        // miter drift) so shelled enclosures and cups export as 100% exact analytic B-Reps.
+        let offset_cyls: Vec<(AnalyticSurface, bool, f64)> = collect_z_cylinder_surfaces(mesh)
+            .into_iter()
+            .filter_map(|(surf, ss)| {
+                let r_orig = match surf {
+                    AnalyticSurface::Cylinder { radius, .. } => radius,
+                    _ => return None,
+                };
+                let d = if ss { -thickness } else { thickness };
+                surf.offset(d).map(|off| (off, ss, r_orig))
+            })
+            .collect();
+        if !offset_cyls.is_empty() {
+            // Collect per-vertex incident vertical side-face normals on `cavity`.
+            let nv = cavity.verts.len();
+            let mut v_side_normals: Vec<SmallVec<[Vec3; 2]>> = vec![SmallVec::new(); nv];
+            for fi in 0..cavity.faces.len() {
+                let n = cavity.face_normal(fi);
+                if n.len_sq() > 0.5 && n.z.abs() < 0.25 {
+                    for &vi in &cavity.faces[fi].verts {
+                        v_side_normals[vi].push(n);
+                    }
+                }
+            }
+            for (vi, side_normals) in v_side_normals.iter().enumerate() {
+                if side_normals.is_empty() {
+                    continue;
+                }
+                let p = cavity.verts[vi];
+                for &(surf, ss, r_orig) in &offset_cyls {
+                    let AnalyticSurface::Cylinder { origin, radius: r_off, .. } = surf else {
+                        continue;
+                    };
+                    let dx = p.x - origin.x;
+                    let dy = p.y - origin.y;
+                    let r = dx.hypot(dy);
+                    if r < 1e-9 {
+                        continue;
+                    }
+                    // Polygon-edge mitering shifts inscribed arc vertices strictly inward (`r < r_off`
+                    // for convex `ss=true`, `r > r_off` for concave `ss=false`). At a flat-wall
+                    // tangent point (`r > r_off` for convex), project along the flat wall to the exact
+                    // tangent point (`r == r_off`) instead of pulling it off the flat wall!
+                    let max_miter = (0.12 * thickness).min(0.25 * r_orig).max(1e-4);
+                    if (r - r_off).abs() > max_miter || (r - r_off).abs() < 1e-12 {
+                        continue;
+                    }
+                    let radial = Vec3::new(dx / r, dy / r, 0.0);
+                    let expected_n = if ss { radial } else { -radial };
+                    let inward_sag = if ss { r < r_off } else { r > r_off };
+                    if inward_sag && side_normals.iter().all(|&fnrm| fnrm.dot(expected_n) > 0.85) {
+                        cavity.verts[vi].x = origin.x + radial.x * r_off;
+                        cavity.verts[vi].y = origin.y + radial.y * r_off;
+                        break;
+                    } else if !inward_sag && side_normals.len() == 2 {
+                        // Tangent transition between a flat wall (normal `n_flat` exact at distance
+                        // `r_off` from `origin`) and the first fillet chord: snap strictly along
+                        // the flat wall so the flat wall stays planar AND the fillet touches at `r_off`.
+                        let mut snapped = false;
+                        for &n_flat in side_normals {
+                            let d_flat = (p - origin).dot(n_flat);
+                            if (d_flat.abs() - r_off).abs() < 1e-6 {
+                                let sign = if d_flat >= 0.0 { 1.0 } else { -1.0 };
+                                cavity.verts[vi].x = origin.x + n_flat.x * (sign * r_off);
+                                cavity.verts[vi].y = origin.y + n_flat.y * (sign * r_off);
+                                snapped = true;
+                                break;
+                            }
+                        }
+                        if snapped {
+                            break;
+                        }
+                    }
+                }
+            }
+            let cands: Vec<(AnalyticSurface, bool)> =
+                offset_cyls.iter().map(|&(s, ss, _)| (s, ss)).collect();
+            tag_matching_curved_surfaces(&mut cavity, &cands);
+        }
         return boolean_op(mesh, &cavity, BoolOp::Difference, Some("cavity"), op_id);
     }
 
@@ -2568,6 +2848,7 @@ pub fn decimate_mesh(
     // Compact live vertices and triangles into output PolyMesh
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.surfaces = mesh.surfaces.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];

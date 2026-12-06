@@ -72,10 +72,6 @@ pub enum PrintError {
 pub type Result<T> = std::result::Result<T, PrintError>;
 
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "public API enum with two distinct input representations; boxing would be a breaking change"
-)]
 pub enum LoadedGeometry {
     Mesh(PolyMesh),
     Scene(Scene),

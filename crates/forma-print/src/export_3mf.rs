@@ -1277,18 +1277,19 @@ pub fn export_3mf_scene_bytes(
 }
 
 // ============================================================================
-// mm-Scaled Faceted AP214 STEP Exporter
+// mm-Scaled Analytic B-Rep AP214 STEP Exporter
 // ============================================================================
 
-/// Export a [`PolyMesh`] assumed to already be in **millimeters** to a faceted
-/// ISO-10303-21 AP214 `.step` byte buffer (`SI_UNIT(.MILLI.,.METRE.)`).
+/// Export a [`PolyMesh`] assumed to already be in **millimeters** to an analytic
+/// B-Rep ISO-10303-21 AP214 `.step` byte buffer (`SI_UNIT(.MILLI.,.METRE.)`),
+/// delegating to `forma_core::export::write_step_bytes_with_unit`.
 pub fn export_step_mm_bytes(mesh: &PolyMesh) -> crate::Result<Vec<u8>> {
     export_step_scaled_mm_bytes(mesh, 1.0)
 }
 
-/// Scale `mesh` by `scale_to_mm` and export to a faceted ISO-10303-21 AP214
-/// `.step` byte buffer (`SI_UNIT(.MILLI.,.METRE.)`) with zero-length edge,
-/// orthogonal `ref_dir`, finiteness, and bounds guards.
+/// Scale `mesh` (and its analytic surface table) by `scale_to_mm` and export to
+/// an analytic B-Rep ISO-10303-21 AP214 `.step` byte buffer
+/// (`SI_UNIT(.MILLI.,.METRE.)`) with finiteness and bounds guards.
 pub fn export_step_scaled_mm_bytes(mesh: &PolyMesh, scale_to_mm: f64) -> crate::Result<Vec<u8>> {
     if !scale_to_mm.is_finite() || scale_to_mm <= 0.0 {
         return Err(PrintError::InvalidUnit(format!(
@@ -1298,7 +1299,6 @@ pub fn export_step_scaled_mm_bytes(mesh: &PolyMesh, scale_to_mm: f64) -> crate::
     validate_mesh_bounds(mesh, "step_part")?;
     let mut scaled = scale_mesh_to_mm(mesh, scale_to_mm);
     validate_mesh_bounds(&scaled, "step_part")?;
-
     // Repeated corners cannot define an EDGE_CURVE. Keep the first vertex of each run.
     let same_point = |a: usize, b: usize| (scaled.verts[a] - scaled.verts[b]).len_sq() <= 1e-18;
     for face in &mut scaled.faces {
@@ -1836,12 +1836,19 @@ pub(crate) mod tests {
         assert!(step.contains("20.000000"));
         assert!(step.trim_end().ends_with("END-ISO-10303-21;"));
 
-        // Scaled meters -> mm
+        // Scaled meters -> mm (box + analytic cylinder check)
         let meter_box = make_box(0.04, 0.03, 0.02, 1);
         let scaled_step =
             String::from_utf8(export_step_scaled_mm_bytes(&meter_box, 1000.0).unwrap()).unwrap();
         assert!(scaled_step.contains("20.000000"));
         assert!(scaled_step.contains("15.000000"));
+
+        let meter_cyl = forma_core::primitives::make_cylinder(0.01, 0.02, 32, 1);
+        let cyl_step =
+            String::from_utf8(export_step_scaled_mm_bytes(&meter_cyl, 1000.0).unwrap()).unwrap();
+        assert!(cyl_step.contains("CYLINDRICAL_SURFACE"));
+        assert!(cyl_step.contains("CIRCLE"));
+        assert!(cyl_step.contains("10.00000000"));
 
         // Empty / NaN / OOB / invalid scale guards
         assert!(matches!(

@@ -1,6 +1,7 @@
 //! Polyhedral B-Rep mesh with double-precision vertices, half-edge adjacency queries,
 //! persistent topological lineage, and semantic face tags.
 
+use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -84,6 +85,8 @@ pub struct Face {
     pub mat_id: u16,
     #[serde(default)]
     pub uvs: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub surface: Option<SurfaceRef>,
 }
 
 impl Face {
@@ -95,6 +98,7 @@ impl Face {
             op_id,
             mat_id: 0,
             uvs: Vec::new(),
+            surface: None,
         }
     }
 
@@ -143,6 +147,8 @@ pub struct PolyMesh {
     pub smooth_angle_deg: Option<f64>,
     #[serde(default)]
     pub weighted_normals: bool,
+    #[serde(default)]
+    pub surfaces: Vec<AnalyticSurface>,
     next_lineage: LineageId,
 }
 
@@ -164,7 +170,24 @@ impl PolyMesh {
             materials: Vec::new(),
             smooth_angle_deg: Some(DEFAULT_SMOOTH_ANGLE_DEG),
             weighted_normals: true,
+            surfaces: Vec::new(),
             next_lineage: 1,
+        }
+    }
+
+    /// Append an exact [`AnalyticSurface`] entry to this mesh's surface table and return its ID.
+    #[inline]
+    pub fn add_surface(&mut self, surf: AnalyticSurface) -> u32 {
+        let id = self.surfaces.len() as u32;
+        self.surfaces.push(surf);
+        id
+    }
+
+    /// Clear all analytic surface metadata (e.g. after nonlinear deformation or remeshing).
+    pub fn clear_surfaces(&mut self) {
+        self.surfaces.clear();
+        for f in &mut self.faces {
+            f.surface = None;
         }
     }
 
@@ -553,6 +576,7 @@ impl PolyMesh {
         out.materials = self.materials.clone();
         out.smooth_angle_deg = self.smooth_angle_deg;
         out.weighted_normals = self.weighted_normals;
+        out.surfaces = self.surfaces.clone();
         out.next_lineage = self.next_lineage;
         for (fi, f) in self.faces.iter().enumerate() {
             let has_uvs = f.uvs.len() == f.verts.len();
@@ -563,6 +587,7 @@ impl PolyMesh {
                     nf.tags = f.tags.clone();
                     nf.mat_id = f.mat_id;
                     nf.uvs = vec![f.uvs[ca], f.uvs[cb], f.uvs[cc]];
+                    nf.surface = f.surface;
                     out.faces.push(nf);
                 }
             } else {
@@ -570,6 +595,7 @@ impl PolyMesh {
                     let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
                     nf.tags = f.tags.clone();
                     nf.mat_id = f.mat_id;
+                    nf.surface = f.surface;
                     out.faces.push(nf);
                 }
             }
@@ -581,6 +607,9 @@ impl PolyMesh {
         for v in &mut self.verts {
             *v += delta;
         }
+        for s in &mut self.surfaces {
+            *s = s.translated(delta);
+        }
     }
 
     pub fn scale(&mut self, s: Vec3) {
@@ -589,9 +618,36 @@ impl PolyMesh {
             v.y *= s.y;
             v.z *= s.z;
         }
-        // Flip winding if odd number of negative scale axes
+        if !self.surfaces.is_empty() {
+            let mut valid = Vec::with_capacity(self.surfaces.len());
+            for surf in &mut self.surfaces {
+                if let Some(next) = surf.scaled(s) {
+                    *surf = next;
+                    valid.push(true);
+                } else {
+                    valid.push(false);
+                }
+            }
+            if valid.iter().any(|&ok| !ok) {
+                for f in &mut self.faces {
+                    if let Some(sr) = f.surface {
+                        if !valid.get(sr.id as usize).copied().unwrap_or(false) {
+                            f.surface = None;
+                        }
+                    }
+                }
+            }
+        }
+        // Flip vertex winding if odd number of negative scale axes. Note: `AnalyticSurface::scaled`
+        // preserves outward canonical normals across reflections, so `SurfaceRef::same_sense` stays
+        // unchanged when reversing vertex order here.
         if s.x * s.y * s.z < 0.0 {
-            self.flip_winding();
+            for f in &mut self.faces {
+                f.verts.reverse();
+                if f.uvs.len() == f.verts.len() {
+                    f.uvs.reverse();
+                }
+            }
         }
     }
 
@@ -600,6 +656,9 @@ impl PolyMesh {
         for v in &mut self.verts {
             *v = v.mul_mat3(&m);
         }
+        for s in &mut self.surfaces {
+            *s = s.rotated_mat3(&m);
+        }
     }
 
     pub fn flip_winding(&mut self) {
@@ -607,6 +666,9 @@ impl PolyMesh {
             f.verts.reverse();
             if f.uvs.len() == f.verts.len() {
                 f.uvs.reverse();
+            }
+            if let Some(sr) = f.surface {
+                f.surface = Some(sr.flipped());
             }
         }
     }
@@ -753,10 +815,12 @@ impl PolyMesh {
         }
     }
 
-    /// Merge another mesh's geometry and materials into self (disjoint append, no boolean).
+    /// Merge another mesh's geometry, materials, and analytic surfaces into self (disjoint append, no boolean).
     pub fn append_mesh(&mut self, other: &PolyMesh) {
         let offset = self.verts.len();
         self.verts.extend_from_slice(&other.verts);
+        let surf_offset = self.surfaces.len() as u32;
+        self.surfaces.extend_from_slice(&other.surfaces);
         let default_other_mat = if other.materials.is_empty() && !self.materials.is_empty() && !other.faces.is_empty() {
             Some(self.add_material(Material::default()))
         } else {
@@ -779,6 +843,9 @@ impl PolyMesh {
                 nf.mat_id = mat_remap.get(nf.mat_id as usize).copied().unwrap_or(0);
             } else if let Some(def_id) = default_other_mat {
                 nf.mat_id = def_id;
+            }
+            if let Some(sr) = nf.surface {
+                nf.surface = Some(SurfaceRef::new(sr.id + surf_offset, sr.same_sense));
             }
             nf.lineage = self.alloc_lineage();
             self.faces.push(nf);
