@@ -642,9 +642,9 @@ fn read_glb_geometry(
                                 a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
                             ])
                         })
-                        .unwrap_or([0.72, 0.75, 0.80, 1.0]);
-                    let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                    let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                        .unwrap_or([1.0; 4]);
+                    let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                    let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
                     let emissive = mval
                         .get("emissiveFactor")
                         .and_then(|v| v.as_array())
