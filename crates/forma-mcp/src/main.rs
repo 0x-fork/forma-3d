@@ -628,10 +628,10 @@ fn read_frame<R: io::BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Fr
         }
         reader.consume(take);
         if nl.is_some() {
-            return Ok(frame_from_bytes(raw, too_long)?);
+            return frame_from_bytes(raw, too_long);
         }
     }
-    Ok(frame_from_bytes(raw, too_long)?)
+    frame_from_bytes(raw, too_long)
 }
 
 fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<Frame> {
