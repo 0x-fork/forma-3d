@@ -4,9 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, statSync, rmSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadForma, evalPipe, exportMesh, renderPng, drawSvg, getSpec, getSpecTopic } from "../lib/index.mjs";
+import { loadSculta, evalPipe, exportMesh, renderPng, drawSvg, getSpec, getSpecTopic } from "../lib/index.mjs";
 import {
-  loadForma as loadEdgeForma,
+  loadSculta as loadEdgeSculta,
   evalPipe as evalEdgePipe,
   exportMesh as exportEdgeMesh,
   renderPng as renderEdgePng,
@@ -17,7 +17,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
-const tmp = mkdtempSync(join(tmpdir(), "forma-npm-test-"));
+const tmp = mkdtempSync(join(tmpdir(), "sculta-npm-test-"));
 
 function sceneNodeNames(path) {
   const glb = readFileSync(path);
@@ -28,7 +28,7 @@ function sceneNodeNames(path) {
 try {
   // 1. JS / WASM ESM Library API
   const specPipe = await getSpec();
-  assert.ok(specPipe.includes("Forma-Pipe"), "specPipe contains Forma-Pipe");
+  assert.ok(specPipe.includes("Sculta-Pipe"), "specPipe contains Sculta-Pipe");
   const gbnf = await getSpec({ gbnf: true });
   assert.ok(/root\s+::=/.test(gbnf), "gbnf contains root rule");
   const deformTopic = await getSpecTopic("deform");
@@ -53,10 +53,10 @@ section(flange, 0.0)
   assert.equal(png[0], 0x89);
   assert.equal(png[1], 0x50); // PNG signature
   const svg = await drawSvg(flangeCode, { strict: true });
-  assert.ok(svg.includes("<svg") && svg.includes("FORMA"), "valid SVG blueprint");
+  assert.ok(svg.includes("<svg") && svg.includes("SCULTA"), "valid SVG blueprint");
 
   // Stateful session + tx checkpoint/rollback
-  const engine = await loadForma();
+  const engine = await loadSculta();
   const s = engine.createSession();
   s.eval("a = box(2, 2, 2)", { strict: true });
   assert.ok(s.tx("checkpoint", "v1").includes("OK checkpoint"));
@@ -107,20 +107,20 @@ section(flange, 0.0)
   assert.ok(!edgeSrc.includes("node:"), "lib/edge.mjs must contain zero node:* references");
   assert.ok(!workerdSrc.includes("node:"), "lib/workerd.mjs must contain zero node:* references");
   assert.ok(
-    workerdSrc.includes("../wasm/forma.wasm"),
-    "lib/workerd.mjs must statically import ../wasm/forma.wasm (ending in .wasm for Wrangler)"
+    workerdSrc.includes("../wasm/sculta.wasm"),
+    "lib/workerd.mjs must statically import ../wasm/sculta.wasm (ending in .wasm for Wrangler)"
   );
   assert.ok(
     !/^\s*import\s+.*["']node:/m.test(indexSrc),
     "lib/index.mjs must have zero top-level node:* imports"
   );
 
-  const wasmBytes = readFileSync(join(ROOT, "wasm", "forma.wasm"));
+  const wasmBytes = readFileSync(join(ROOT, "wasm", "sculta.wasm"));
   const wasmModule = new WebAssembly.Module(wasmBytes);
-  const edgeEngine1 = await loadEdgeForma(wasmModule);
-  const edgeEngine2 = await loadEdgeForma(wasmModule);
+  const edgeEngine1 = await loadEdgeSculta(wasmModule);
+  const edgeEngine2 = await loadEdgeSculta(wasmModule);
   assert.equal(edgeEngine1, edgeEngine2, "WebAssembly.Module engine is cached");
-  const edgeFresh = await loadEdgeForma(wasmModule, { fresh: true });
+  const edgeFresh = await loadEdgeSculta(wasmModule, { fresh: true });
   assert.notEqual(edgeFresh, edgeEngine1, "{ fresh: true } allocates a distinct WASM instance");
 
   const edgeObs = await evalEdgePipe(flangeCode, { wasm: wasmModule, strict: true });
@@ -133,7 +133,7 @@ section(flange, 0.0)
   assert.equal(edgePng[1], 0x50);
   const edgeSvg = await drawEdgeSvg(flangeCode, { wasm: wasmModule, strict: true });
   assert.ok(edgeSvg.includes("<svg"));
-  assert.ok((await getEdgeSpec({ wasm: wasmModule })).includes("Forma-Pipe"));
+  assert.ok((await getEdgeSpec({ wasm: wasmModule })).includes("Sculta-Pipe"));
   assert.ok((await getEdgeSpecTopic("deform", { wasm: wasmModule })).includes("solidify"));
 
   const es = edgeEngine1.createSession();
@@ -152,37 +152,37 @@ section(flange, 0.0)
 
   // Browser Response + WebAssembly.Instance loading paths
   const fakeRes = new Response(wasmBytes, { headers: { "content-type": "application/wasm" } });
-  const resEngine = await loadEdgeForma(fakeRes, { fresh: true });
+  const resEngine = await loadEdgeSculta(fakeRes, { fresh: true });
   const rs = resEngine.createSession();
   assert.equal(rs.eval("a = box(1,1,1)", { strict: true }).ok, true);
   rs.free();
 
   const rawInstance = new WebAssembly.Instance(wasmModule, {});
-  const instEngine = await loadForma(rawInstance, { fresh: true });
+  const instEngine = await loadSculta(rawInstance, { fresh: true });
   const is = instEngine.createSession();
   assert.equal(is.eval("a = cyl(0.5, 2)", { strict: true }).ok, true);
   is.free();
 
   // Trap recovery: WebAssembly.RuntimeError evicts cached engine cleanly
   const trapMod = new WebAssembly.Module(wasmBytes);
-  const cachedBeforeTrap = await loadEdgeForma(trapMod);
+  const cachedBeforeTrap = await loadEdgeSculta(trapMod);
   cachedBeforeTrap.exports = {
     ...cachedBeforeTrap.exports,
-    forma_spec() {
+    sculta_spec() {
       throw new WebAssembly.RuntimeError("unreachable");
     },
   };
   assert.throws(() => cachedBeforeTrap.spec(), WebAssembly.RuntimeError);
-  const recoveredEngine = await loadEdgeForma(trapMod);
+  const recoveredEngine = await loadEdgeSculta(trapMod);
   assert.notEqual(recoveredEngine, cachedBeforeTrap, "trapped WASM engine is evicted from cache");
-  assert.ok(recoveredEngine.spec().includes("Forma-Pipe"));
+  assert.ok(recoveredEngine.spec().includes("Sculta-Pipe"));
   console.log("PASS 2/5: Edge / Cloudflare Workers / Browser API (WebAssembly.Module, Response, trap recovery, zero node:*)");
 
-  // 2. CLI bin/forma.mjs
+  // 2. CLI bin/sculta.mjs
   const pkgVersion = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8")).version;
-  const cli = join(ROOT, "bin", "forma.mjs");
+  const cli = join(ROOT, "bin", "sculta.mjs");
   const ver = execFileSync(process.execPath, [cli, "--version"], { encoding: "utf-8" }).trim();
-  assert.equal(ver, `forma ${pkgVersion}`, ver);
+  assert.equal(ver, `sculta ${pkgVersion}`, ver);
 
   const boxInput = { input: "p = box(1,1,1)\n", encoding: "utf-8" };
   const critique = execFileSync(process.execPath, [cli, "eval", "--critique", "--raw-box"], boxInput);
@@ -337,14 +337,14 @@ section(flange, 0.0)
   const topViewBytes = await renderPng(twoPartCode, 128, { scene: true, view: "top", strict: true });
   assert.equal(topViewBytes[0], 0x89);
   assert.equal(topViewBytes[1], 0x50);
-  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict, --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
+  console.log("PASS 3/5: CLI bin/sculta.mjs (eval --strict, --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
 
   // 3. Test every recipe inside SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103)
   const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
-  const recipes = [...skillMd.matchAll(/```forma\r?\n([\s\S]*?)\r?\n```/g)].map((m) => m[1]);
+  const recipes = [...skillMd.matchAll(/```sculta\r?\n([\s\S]*?)\r?\n```/g)].map((m) => m[1]);
   assert.equal(recipes.length, 5, "SKILL.md has 5 recipes");
   const docsReadme = readFileSync(join(ROOT, "docs", "README.md"), "utf-8");
-  assert.ok(docsReadme.includes("five smoke-tested `Forma-Pipe` recipes"), "docs/README.md recipe count matches SKILL.md");
+  assert.ok(docsReadme.includes("five smoke-tested `Sculta-Pipe` recipes"), "docs/README.md recipe count matches SKILL.md");
   const pkgJson = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
   assert.ok(pkgJson.files.includes("docs/"), "package.json files must include docs/ so llms.txt links resolve");
   const llmsTxt = readFileSync(join(ROOT, "llms.txt"), "utf-8");
@@ -362,7 +362,7 @@ section(flange, 0.0)
   }
   console.log(`PASS 4/5: SKILL.md (${recipes.length}/${recipes.length} recipes verified on WASM CLI)`);
 
-  // 4. MCP stdio server bin/forma-mcp.mjs (full native parity: fused eval+out, batch paths[], view, inspect(part), delta-first, staleness, --log)
+  // 4. MCP stdio server bin/sculta-mcp.mjs (full native parity: fused eval+out, batch paths[], view, inspect(part), delta-first, staleness, --log)
   const mcpGlb = join(tmp, "mcp.glb");
   const mcpSceneGlb = join(tmp, "mcp-scene.glb");
   const mcpPng = join(tmp, "nested", "mcp.png");
@@ -400,7 +400,7 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "eval", arguments: { code: "tiny = box(0.012,0.01,0.008)", out: [join(tmp, "tiny.glb")] } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", mcpLog], {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--log", mcpLog], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     let out = "";
@@ -506,14 +506,14 @@ section(flange, 0.0)
       child.stdin.end();
     });
 
-  const wasmParity = await runMcpServer(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")]);
+  const wasmParity = await runMcpServer(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")]);
   const w1 = wasmParity[1].result.content[0].text;
   assert.ok(!w1.includes("lint["), `expected 0 auto-lint warnings on clean DAG+text3d scene, got:\n${w1}`);
   assert.ok(w1.includes("note: scene includes") && w1.includes("consumed helper"), `expected --scene helper note, got:\n${w1}`);
   const w2 = wasmParity[2].result.content[0].text;
   assert.ok(w2.includes("lint[WARN|PART_INTERSECTION]"), `expected auto-lint clash, got:\n${w2}`);
 
-  const nativeMcp = join(ROOT, "target", "release", "forma-mcp");
+  const nativeMcp = join(ROOT, "target", "release", "sculta-mcp");
   if (existsSync(nativeMcp)) {
     const nativeParity = await runMcpServer(nativeMcp, []);
     const n1 = nativeParity[1].result.content[0].text;
@@ -522,7 +522,7 @@ section(flange, 0.0)
     assert.ok(n1.includes("note: scene includes") && n1.includes("consumed helper"), `native missing helper note:\n${n1}`);
     assert.ok(n2.includes("lint[WARN|PART_INTERSECTION]"), `native missing clash:\n${n2}`);
   }
-  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity)");
+  console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
