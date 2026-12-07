@@ -14,13 +14,13 @@ For a standalone CAD operation, use Sculta directly or define a Sculta product. 
 ## 1. Choose Your Interface
 
 ### Option A — MCP Server (preferred for iterative modeling)
-Connect `sculta-mcp` (native binary) or `npx -y -p sculta sculta-mcp` (zero-install WASM via npm):
+Connect `sculta-mcp` (native binary) or `npx -y -p sculta-3d sculta-mcp` (zero-install WASM via npm):
 ```json
 {
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
     }
   }
 }
@@ -32,7 +32,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 - `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), or `.blend` (via local Blender bridge); supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad|front|back|right|left|top|iso"`.
 
 ### Option B — CLI (single-shot Unix pipes)
-Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta`):
+Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta-3d`):
 ```bash
 sculta spec                                       # Print ~485-token core language reference
 sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene

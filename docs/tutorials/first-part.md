@@ -13,10 +13,10 @@ Create a clean folder for this walkthrough:
 mkdir sculta-first-part && cd sculta-first-part
 ```
 
-Check that `npx sculta` runs cleanly:
+Check that `npx sculta-3d` runs cleanly:
 
 ```bash
-npx -y sculta --version
+npx -y sculta-3d --version
 ```
 
 You should see `sculta 0.4.6`.
@@ -34,7 +34,7 @@ EOF
 Evaluate the script with `sculta eval`:
 
 ```bash
-npx sculta eval bracket.sculta
+npx sculta-3d eval bracket.sculta
 ```
 
 Sculta runs with strict manifold checking enabled by default and prints a compact observation:
@@ -71,7 +71,7 @@ EOF
 Run `eval` and emit a `.glb` mesh, a 4-view shaded PNG preview, and a 3-view orthographic SVG drawing in a single command:
 
 ```bash
-npx sculta eval bracket.sculta \
+npx sculta-3d eval bracket.sculta \
   --out bracket.glb \
   --render bracket.png \
   --draw bracket.svg
@@ -118,7 +118,7 @@ EOF
 Evaluate and export directly to `.3mf`:
 
 ```bash
-npx sculta eval bracket-mm.sculta --out bracket-mm.3mf
+npx sculta-3d eval bracket-mm.sculta --out bracket-mm.3mf
 ```
 
 Sculta confirms `unit=mm` in the header and embeds `unit="millimeter"` inside the `.3mf` package:
@@ -132,7 +132,7 @@ diff: +bracket (vol=21980.009)
 
 ## What you achieved
 
-You created a verified, strictly watertight 3D part with five through-holes and beveled edges, checked its cross-section mathematically, rendered both a 4-view PNG and an SVG blueprint, and exported `.glb` and millimeter `.3mf` deliverables using only `npx sculta`.
+You created a verified, strictly watertight 3D part with five through-holes and beveled edges, checked its cross-section mathematically, rendered both a 4-view PNG and an SVG blueprint, and exported `.glb` and millimeter `.3mf` deliverables using only `npx sculta-3d`.
 
 ## Next steps
 

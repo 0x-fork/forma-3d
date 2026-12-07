@@ -5,7 +5,7 @@ Use this guide to evaluate `Sculta-Pipe` scripts, manage stateful modeling sessi
 ## Install the package
 
 ```bash
-npm install sculta
+npm install sculta-3d
 ```
 
 `sculta` has zero runtime dependencies and zero top-level `node:*` imports. Its `package.json` `exports` map automatically selects the right entry point per runtime:
@@ -22,7 +22,7 @@ Use the top-level helpers when each request builds an independent part:
 
 ```js
 import { writeFile } from "node:fs/promises";
-import { evalPipe, exportMesh, renderPng, drawSvg } from "sculta";
+import { evalPipe, exportMesh, renderPng, drawSvg } from "sculta-3d";
 
 const code = `
 units("mm")
@@ -55,7 +55,7 @@ Supported `exportMesh` formats are `"glb"`, `"step"`, `"stp"`, `"3mf"`, `"stl"`,
 No `nodejs_compat` flag or manual `.wasm` wiring is required. Wrangler resolves `sculta` through the `workerd` condition to `lib/workerd.mjs`:
 
 ```js
-import { exportMesh } from "sculta";
+import { exportMesh } from "sculta-3d";
 
 export default {
   async fetch(req) {
@@ -69,19 +69,19 @@ If an isolate ever encounters a `WebAssembly.RuntimeError` (such as out-of-memor
 
 ## Vercel Edge, Netlify Edge, Fastly, and Browsers
 
-Import the `.wasm` asset using the `.wasm`-suffixed subpath (`sculta/sculta.wasm`, matching edge bundler rules) or pass a `fetch()` `Response`:
+Import the `.wasm` asset using the `.wasm`-suffixed subpath (`sculta-3d/sculta.wasm`, matching edge bundler rules) or pass a `fetch()` `Response`:
 
 ```js
 // Edge bundler (Vercel Edge / Netlify Edge / Fastly)
-import scultaWasm from "sculta/sculta.wasm";
-import { exportMesh } from "sculta";
+import scultaWasm from "sculta-3d/sculta.wasm";
+import { exportMesh } from "sculta-3d";
 
 const glb = await exportMesh("a = box(1, 1, 1)", "glb", { wasm: scultaWasm, strict: true });
 ```
 
 ```js
 // Browser / Web Worker (uses WebAssembly.instantiateStreaming when content-type is application/wasm)
-import { loadSculta } from "sculta/edge";
+import { loadSculta } from "sculta-3d/edge";
 
 const engine = await loadSculta(fetch("/sculta.wasm"));
 const session = engine.createSession();
@@ -99,7 +99,7 @@ When your application applies iterative edits, maintains named checkpoints, or e
 
 ```js
 import { writeFile } from "node:fs/promises";
-import { loadSculta } from "sculta";
+import { loadSculta } from "sculta-3d";
 
 const engine = await loadSculta();
 const session = engine.createSession();
@@ -133,7 +133,7 @@ Always call `session.free()` inside a `finally` block to release memory allocate
 ## Query the compiled spec and GBNF grammar at runtime
 
 ```js
-import { getSpec, getSpecTopic } from "sculta";
+import { getSpec, getSpecTopic } from "sculta-3d";
 
 const pipeSpec = await getSpec({ dialect: "pipe" });
 const gbnfGrammar = await getSpec({ gbnf: true });

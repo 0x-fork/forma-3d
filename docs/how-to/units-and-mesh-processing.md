@@ -17,7 +17,7 @@ You can also set the starting unit from outside the script via `--unit` on both 
 
 ```bash
 sculta eval --unit mm --out enclosure.3mf enclosure.sculta
-npx sculta eval --unit mm --out enclosure.3mf enclosure.sculta
+npx sculta-3d eval --unit mm --out enclosure.3mf enclosure.sculta
 ```
 
 ## Verify how each exporter handles your declared unit

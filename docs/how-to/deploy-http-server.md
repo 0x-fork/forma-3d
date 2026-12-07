@@ -51,11 +51,11 @@ GitHub Releases (`.github/workflows/server-release.yml`) publish static `+crt-st
 - `sculta-sandbox-linux-{x86_64,aarch64}.zip` — single-file offline kit (`sculta` + [`sandbox/sculta.py`](../../sandbox/sculta.py) + `SKILL.md`)
 
 For **AWS Lambda**:
-- *Node.js runtime:* `npm install sculta` (architecture-independent WASM, fits a 128 MB Lambda).
+- *Node.js runtime:* `npm install sculta-3d` (architecture-independent WASM, fits a 128 MB Lambda).
 - *Python runtime:* bundle `sculta-sandbox-linux-{x86_64,aarch64}.zip` (or place `sculta` in a Lambda Layer at `/opt/bin/sculta`) and `import sculta`.
 - *Container / Custom runtime:* deploy `Dockerfile` with AWS Lambda Web Adapter (`AWS_LWA_PORT=8080`).
 
-For **agent VMs (`boat.dev`, Modal, E2B, Daytona, Colab)**: run `npx -y sculta`, `cargo build --release`, or the static `musl` tarball directly.
+For **agent VMs (`boat.dev`, Modal, E2B, Daytona, Colab)**: run `npx -y sculta-3d`, `cargo build --release`, or the static `musl` tarball directly.
 
 ## Evaluate a script and receive a binary mesh or render
 

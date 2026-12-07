@@ -28,10 +28,10 @@ Zero runtime dependencies and zero top-level `node:*` imports.
 
 | Import / Condition | Target | Behavior |
 | --- | --- | --- |
-| `"sculta"` (`workerd`) | `lib/workerd.mjs` | Zero-boilerplate Cloudflare Workers entry; statically imports `../wasm/sculta.wasm`. |
-| `"sculta"` (`edge-light`, `fastly`, `browser`) or `"sculta/edge"` | `lib/edge.mjs` | Pure Web-standard loader (zero `node:*` references); accepts `WebAssembly.Module`, `Response`, `Uint8Array`, or URL. |
-| `"sculta"` (`node`, `default`) | `lib/index.mjs` | Universal entry with lazy local-file loader for Node.js (`>=18`), Bun, and Deno. |
-| `"sculta/sculta.wasm"` / `"sculta/wasm"` | `wasm/sculta.wasm` | Prebuilt `wasm32-unknown-unknown` module (`lib/wasm.d.ts` typed as `WebAssembly.Module`). |
+| `"sculta-3d"` (`workerd`) | `lib/workerd.mjs` | Zero-boilerplate Cloudflare Workers entry; statically imports `../wasm/sculta.wasm`. |
+| `"sculta-3d"` (`edge-light`, `fastly`, `browser`) or `"sculta-3d/edge"` | `lib/edge.mjs` | Pure Web-standard loader (zero `node:*` references); accepts `WebAssembly.Module`, `Response`, `Uint8Array`, or URL. |
+| `"sculta-3d"` (`node`, `default`) | `lib/index.mjs` | Universal entry with lazy local-file loader for Node.js (`>=18`), Bun, and Deno. |
+| `"sculta-3d/sculta.wasm"` / `"sculta-3d/wasm"` | `wasm/sculta.wasm` | Prebuilt `wasm32-unknown-unknown` module (`lib/wasm.d.ts` typed as `WebAssembly.Module`). |
 
 ### Top-level functions
 

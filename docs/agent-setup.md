@@ -19,7 +19,7 @@ You are a coding agent with a shell, and the person is in this chat. Sculta is a
 
 Ask these four questions together (some chat UIs cap multi-question prompts at four):
 
-1. **Install mode:** Zero-install npm WASM (`npx -y sculta`, ~0.8 MB, works immediately with Node 18+) or native Rust release build (~1.7 MB binary, ~4 ms studio renders, supports local filesystem `load()` and `sculta inspect`)?
+1. **Install mode:** Zero-install npm WASM (`npx -y sculta-3d`, ~0.8 MB, works immediately with Node 18+) or native Rust release build (~1.7 MB binary, ~4 ms studio renders, supports local filesystem `load()` and `sculta inspect`)?
 2. **Integration:** MCP server (`sculta-mcp` / `sculta-mcp`), shell CLI (`sculta` / `sculta`), or both?
 3. **Client configuration** (if using MCP or Agent Skills): Which client should be configured — Claude Code, Cursor, Codex, Antigravity, or print the config snippet only without editing files?
 4. **Default model unit:** `mm` (recommended for 3D printing and mechanical CAD) or `m` (default for glTF / web / game engines)?
@@ -45,17 +45,17 @@ command -v cargo && cargo --version || true
 
 ## 3. Install or build Sculta
 
-### Path A — Zero-install npm WASM (`sculta`)
+### Path A — Zero-install npm WASM (`sculta-3d`)
 
 No global install is required. Verify that `npx` can resolve and run `sculta`:
 
 ```sh
-npx -y sculta --version
+npx -y sculta-3d --version
 ```
 
 **Check:** Prints `sculta <version>` (for example `sculta 0.4.4`).
 
-If the person wants a persistent local CLI without `npx` startup overhead, ask before running `npm install -g sculta`.
+If the person wants a persistent local CLI without `npx` startup overhead, ask before running `npm install -g sculta-3d`.
 
 ### Path B — Native Rust release build (`sculta` + `sculta-mcp`)
 
@@ -84,7 +84,7 @@ Prints `sculta <version>` and the `Sculta-Pipe` header.
 Sculta's MCP server exposes **4 tools** (`eval`, `inspect`, `tx`, `export`) in under 800 tokens.
 
 Choose the command matching Step 3:
-- **Path A (npm WASM):** command `"npx"`, args `["-y", "-p", "sculta", "sculta-mcp"]`
+- **Path A (npm WASM):** command `"npx"`, args `["-y", "-p", "sculta-3d", "sculta-mcp"]`
 - **Path B (native binary):** command `"/absolute/path/to/sculta-mcp"`, args `[]`
 
 Before editing any config file, show the exact snippet to the person and wait for approval:
@@ -95,29 +95,29 @@ Before editing any config file, show the exact snippet to the person and wait fo
     "mcpServers": {
       "sculta": {
         "command": "npx",
-        "args": ["-y", "-p", "sculta", "sculta-mcp"]
+        "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
       }
     }
   }
   ```
 - **Claude Code CLI** (ask before running):
   ```sh
-  claude mcp add sculta -- npx -y -p sculta sculta-mcp
+  claude mcp add sculta -- npx -y -p sculta-3d sculta-mcp
   ```
 - **Codex (`~/.codex/config.toml`)** (ask before editing):
   ```toml
   [mcp_servers.sculta]
   command = "npx"
-  args = ["-y", "-p", "sculta", "sculta-mcp"]
+  args = ["-y", "-p", "sculta-3d", "sculta-mcp"]
   ```
 
-**Check:** Probe the MCP stdio server directly without touching the person's IDE (replace `npx -y -p sculta sculta-mcp` with the native `sculta-mcp` path for Path B):
+**Check:** Probe the MCP stdio server directly without touching the person's IDE (replace `npx -y -p sculta-3d sculta-mcp` with the native `sculta-mcp` path for Path B):
 
 ```sh
 printf '%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  | npx -y -p sculta sculta-mcp
+  | npx -y -p sculta-3d sculta-mcp
 ```
 
 Confirm the second JSON line lists all 4 tools: `eval`, `inspect`, `tx`, and `export`. Tell the person if their MCP client needs a reload/restart to pick up the new server.
@@ -148,7 +148,7 @@ curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/SKILL.md -
 
 Run a strict flanged-plate build, cross-section query, geometric feature compilation, GLB export, 4-view studio PNG render, and SVG blueprint into `/tmp/sculta-setup-check`.
 
-Substitute `<SCULTA_CMD>` with either `npx -y sculta` (Path A) or `~/src/sculta/target/release/sculta` (Path B). Use `units("mm")` if the person picked millimeters in Step 1 (scaling dimensions by 10x or keeping meters as below):
+Substitute `<SCULTA_CMD>` with either `npx -y sculta-3d` (Path A) or `~/src/sculta/target/release/sculta` (Path B). Use `units("mm")` if the person picked millimeters in Step 1 (scaling dimensions by 10x or keeping meters as below):
 
 ```sh
 mkdir -p /tmp/sculta-setup-check
