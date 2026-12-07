@@ -449,17 +449,57 @@ impl LintSeverity {
     }
 }
 
+/// Domain-specific threshold presets for deterministic craftsmanship lint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LintProfile {
+    /// Balanced general-purpose CAD preset (0%-FPR on plates, PCBs, beams, gears, and text3d).
+    #[default]
+    General,
+    /// Tighter tolerances for precision mechanical assemblies (narrow clearances & slenderness).
+    Mechanical,
+    /// Stricter wall/aspect guardrails aligned with 3D-printable solid guidelines.
+    Print,
+}
+
+impl LintProfile {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "general" | "default" => Ok(Self::General),
+            "mechanical" | "mech" => Ok(Self::Mechanical),
+            "print" | "dfm" => Ok(Self::Print),
+            other => Err(format!(
+                "unknown lint profile '{other}' (valid: general, mechanical, print)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Mechanical => "mechanical",
+            Self::Print => "print",
+        }
+    }
+}
+
+fn default_sheet_aspect_max() -> f64 {
+    200.0
+}
+
 /// Configuration for deterministic Layer A craftsmanship lint (`forma lint` / `--critique`).
-/// Defaults use Colab Track D 0%-FPR calibrated thresholds against canonical clean CAD solids.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct LintOptions {
     /// Minimum `(2 * vol / area) / bbox_diag` ratio before flagging paper-thin walls (default `0.005`).
     pub wall_proxy_min: f64,
-    /// Maximum `max_dim / min_dim` ratio before flagging needle/sheet aspect ratios (default `20.0`).
+    /// Maximum `max_dim / min_dim` ratio for 1D rods/needles (`mid_dim < 3 * min_dim`, default `45.0`).
     pub aspect_max: f64,
+    /// Maximum `max_dim / min_dim` ratio for 2D flat sheets/panels/PCBs (`mid_dim >= 3 * min_dim`, default `200.0`).
+    #[serde(default = "default_sheet_aspect_max")]
+    pub sheet_aspect_max: f64,
     /// Maximum `degenerate_faces / faces` ratio before flagging sliver faces (default `0.005`).
     pub degen_ratio_max: f64,
-    /// Scale-relative grazing gap ceiling `0 < clearance < grazing_ratio * pair_diag` (default `5e-4`).
+    /// Scale-relative grazing gap ceiling `0 < clearance < grazing_ratio * pair_diag` (default `3e-4`).
     pub grazing_ratio: f64,
     /// Absolute `NEAR_GAP` window in model units, overriding `grazing_ratio * pair_diag` when set
     /// (default `None`). Useful on `mm`/`in` parts where the physical clearance of interest is a
@@ -470,18 +510,55 @@ pub struct LintOptions {
     pub report_disjoint: bool,
     /// Opt-in advisory lint for raw un-beveled single 6-face boxes (default `false` in `--critique`, `true` when requested).
     pub include_raw_box: bool,
+    /// When `false` (default), intermediate parts consumed as boolean or in-place refinement operands
+    /// are excluded from craftsmanship lint and pairwise contact checks so helper bindings do not cause false positives.
+    #[serde(default)]
+    pub include_consumed_helpers: bool,
+}
+
+impl LintOptions {
+    /// Construct calibrated lint thresholds for a named domain profile.
+    pub fn for_profile(profile: LintProfile) -> Self {
+        match profile {
+            LintProfile::General => Self::default(),
+            LintProfile::Mechanical => Self {
+                wall_proxy_min: 0.005,
+                aspect_max: 25.0,
+                sheet_aspect_max: 100.0,
+                degen_ratio_max: 0.005,
+                grazing_ratio: 5e-4,
+                contact_tolerance: None,
+                report_disjoint: false,
+                include_raw_box: false,
+                include_consumed_helpers: false,
+            },
+            LintProfile::Print => Self {
+                wall_proxy_min: 0.01,
+                aspect_max: 20.0,
+                sheet_aspect_max: 80.0,
+                degen_ratio_max: 0.005,
+                grazing_ratio: 5e-4,
+                contact_tolerance: None,
+                report_disjoint: false,
+                include_raw_box: false,
+                include_consumed_helpers: false,
+            },
+        }
+    }
 }
 
 impl Default for LintOptions {
     fn default() -> Self {
         Self {
             wall_proxy_min: 0.005,
-            aspect_max: 20.0,
+            aspect_max: 45.0,
+            sheet_aspect_max: default_sheet_aspect_max(),
             degen_ratio_max: 0.005,
-            grazing_ratio: 5e-4,
+            grazing_ratio: 3e-4,
             contact_tolerance: None,
             report_disjoint: false,
             include_raw_box: false,
+            include_consumed_helpers: false,
         }
     }
 }
@@ -504,6 +581,11 @@ pub struct LintReport {
 }
 
 impl LintReport {
+    /// True if any finding has `Warn` severity (excludes advisory `Info` notices).
+    pub fn has_warnings(&self) -> bool {
+        self.findings.iter().any(|f| f.severity == LintSeverity::Warn)
+    }
+
     /// Compact critique string for `--critique` / `eval` output: returns `None` (0 tokens!) when clean.
     pub fn critique_text(&self) -> Option<String> {
         if self.findings.is_empty() {
@@ -571,13 +653,18 @@ pub fn lint_part_invariants(
             code: "INVALID_SOLID".into(),
             part: name.into(),
             message: format!(
-                "non-manifold/open solid (WT={} CW={} NM={} B={})",
-                inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges
+                "non-manifold/open solid (WT={} CW={} NM={} NMV={} B={})",
+                inv.watertight,
+                inv.consistent_winding,
+                inv.non_manifold_edges,
+                inv.non_manifold_verts,
+                inv.boundary_edges
             ),
         });
         return;
     }
-    if inv.components > 1 {
+    let is_pure_text = inv.faces > 0 && inv.tags.get("text").copied() == Some(inv.faces);
+    if inv.components > 1 && !is_pure_text {
         out.push(LintFinding {
             severity: LintSeverity::Warn,
             code: "FLOATING_SHELL".into(),
@@ -622,15 +709,18 @@ pub fn lint_part_invariants(
     }
     if dims[0] > 1e-12 {
         let aspect = dims[2] / dims[0];
-        if aspect > opts.aspect_max {
+        let is_flat_sheet = dims[1] >= 3.0 * dims[0];
+        let limit = if is_flat_sheet {
+            opts.sheet_aspect_max
+        } else {
+            opts.aspect_max
+        };
+        if aspect > limit {
             out.push(LintFinding {
                 severity: LintSeverity::Warn,
                 code: "EXTREME_ASPECT".into(),
                 part: name.into(),
-                message: format!(
-                    "extreme aspect ratio ({aspect:.1}:1 > {:.1}:1)",
-                    opts.aspect_max
-                ),
+                message: format!("extreme aspect ratio ({aspect:.1}:1 > {limit:.1}:1)"),
             });
         }
     }

@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-external-crate 3D asset importers (`.glb`, `.obj`, `.stl`).
 //! Designed for fast, deterministic headless server item processing & CAD round-tripping.
 
-use crate::math::Vec3;
+use crate::math::{Aabb, Vec3};
 use crate::mesh::{Material, PolyMesh};
 use serde_json::Value;
 use smallvec::SmallVec;
@@ -18,11 +18,25 @@ fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     }
 }
 
-fn weld_key(v: Vec3) -> (i64, i64, i64) {
+/// Compute a scale-adaptive quantization multiplier from mesh bounds so micro-scale (`um`) imports
+/// never collapse vertices while normal/large meshes keep the `1e5` quantization grid.
+fn weld_quant_from_aabb(bb: &Aabb) -> f64 {
+    if !bb.is_valid() {
+        return 1e5;
+    }
+    let extent = bb.size().len();
+    if !extent.is_finite() || extent <= 0.0 {
+        return 1e5;
+    }
+    let scale = extent.clamp(1e-12, 1.0);
+    (1e5 / scale).min(1e12)
+}
+
+fn weld_key_q(v: Vec3, quant: f64) -> (i64, i64, i64) {
     (
-        (v.x * 1e5).round() as i64,
-        (v.y * 1e5).round() as i64,
-        (v.z * 1e5).round() as i64,
+        (v.x * quant).round() as i64,
+        (v.y * quant).round() as i64,
+        (v.z * quant).round() as i64,
     )
 }
 
@@ -33,8 +47,8 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     }
     let text = std::str::from_utf8(bytes).map_err(|e| format!("OBJ invalid UTF-8: {e}"))?;
     let mut raw_verts: Vec<Vec3> = Vec::new();
-    let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut raw_bb = Aabb::empty();
+    let mut raw_faces: Vec<SmallVec<[usize; 4]>> = Vec::new();
 
     for line in text.lines() {
         let l = line.split('#').next().unwrap_or("").trim();
@@ -50,9 +64,11 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return Err("OBJ contains non-finite vertex coordinate".into());
             }
-            raw_verts.push(Vec3::new(x, y, z));
+            let p = Vec3::new(x, y, z);
+            raw_bb.include(p);
+            raw_verts.push(p);
         } else if tag == "f" {
-            if mesh.faces.len() >= MAX_IMPORT_FACES {
+            if raw_faces.len() >= MAX_IMPORT_FACES {
                 return Err(format!("OBJ exceeds max face budget ({MAX_IMPORT_FACES})"));
             }
             let mut face_verts: SmallVec<[usize; 4]> = SmallVec::new();
@@ -76,18 +92,30 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 if vi >= raw_verts.len() {
                     return Err(format!("OBJ vertex index {raw_idx} out of range"));
                 }
-                let p = raw_verts[vi];
-                let mapped = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
-                if face_verts.last().copied() != Some(mapped) {
-                    face_verts.push(mapped);
-                }
-            }
-            if face_verts.len() >= 3 && face_verts.first() == face_verts.last() {
-                face_verts.pop();
+                face_verts.push(vi);
             }
             if face_verts.len() >= 3 {
-                mesh.add_face(face_verts, 0, Some("imported"));
+                raw_faces.push(face_verts);
             }
+        }
+    }
+    let quant = weld_quant_from_aabb(&raw_bb);
+    let mut mesh = PolyMesh::new();
+    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(raw_verts.len());
+    for raw_face in raw_faces {
+        let mut face_verts: SmallVec<[usize; 4]> = SmallVec::with_capacity(raw_face.len());
+        for vi in raw_face {
+            let p = raw_verts[vi];
+            let mapped = *weld.entry(weld_key_q(p, quant)).or_insert_with(|| mesh.add_vert(p));
+            if face_verts.last().copied() != Some(mapped) {
+                face_verts.push(mapped);
+            }
+        }
+        if face_verts.len() >= 3 && face_verts.first() == face_verts.last() {
+            face_verts.pop();
+        }
+        if face_verts.len() >= 3 {
+            mesh.add_face(face_verts, 0, Some("imported"));
         }
     }
     if mesh.faces.is_empty() {
@@ -106,12 +134,12 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     if bytes.len() >= 84 {
         let n_tris = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
         if n_tris > 0 && n_tris <= MAX_IMPORT_FACES && 84 + n_tris * 50 == bytes.len() {
-            let mut mesh = PolyMesh::new();
-            let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(n_tris);
+            let mut raw_pts: Vec<[Vec3; 3]> = Vec::with_capacity(n_tris);
+            let mut bb = Aabb::empty();
             for i in 0..n_tris {
                 let base = 84 + i * 50 + 12; // skip normal (12 bytes)
-                let mut tri = [0usize; 3];
-                for (k, slot) in tri.iter_mut().enumerate() {
+                let mut tri_pts = [Vec3::ZERO; 3];
+                for (k, slot) in tri_pts.iter_mut().enumerate() {
                     let off = base + k * 12;
                     let x = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as f64;
                     let y = f32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as f64;
@@ -120,7 +148,18 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                         return Err("STL contains non-finite vertex".into());
                     }
                     let p = Vec3::new(x, y, z);
-                    *slot = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+                    bb.include(p);
+                    *slot = p;
+                }
+                raw_pts.push(tri_pts);
+            }
+            let quant = weld_quant_from_aabb(&bb);
+            let mut mesh = PolyMesh::new();
+            let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(n_tris);
+            for tri_pts in raw_pts {
+                let mut tri = [0usize; 3];
+                for (k, p) in tri_pts.into_iter().enumerate() {
+                    tri[k] = *weld.entry(weld_key_q(p, quant)).or_insert_with(|| mesh.add_vert(p));
                 }
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
                     mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
@@ -136,9 +175,9 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
     // Fallback: ASCII STL
     let text = std::str::from_utf8(bytes).map_err(|_| "STL is neither valid binary nor UTF-8 ASCII".to_string())?;
-    let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
-    let mut cur: Vec<usize> = Vec::with_capacity(3);
+    let mut raw_tris: Vec<[Vec3; 3]> = Vec::new();
+    let mut bb = Aabb::empty();
+    let mut cur: Vec<Vec3> = Vec::with_capacity(3);
     for line in text.lines() {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("vertex") {
@@ -150,17 +189,27 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 return Err("ASCII STL contains non-finite vertex".into());
             }
             let p = Vec3::new(x, y, z);
-            let vi = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
-            cur.push(vi);
+            bb.include(p);
+            cur.push(p);
             if cur.len() == 3 {
-                if mesh.faces.len() >= MAX_IMPORT_FACES {
+                if raw_tris.len() >= MAX_IMPORT_FACES {
                     return Err(format!("STL exceeds max face budget ({MAX_IMPORT_FACES})"));
                 }
-                if cur[0] != cur[1] && cur[1] != cur[2] && cur[2] != cur[0] {
-                    mesh.add_face(SmallVec::from_slice(&cur), 0, Some("imported"));
-                }
+                raw_tris.push([cur[0], cur[1], cur[2]]);
                 cur.clear();
             }
+        }
+    }
+    let quant = weld_quant_from_aabb(&bb);
+    let mut mesh = PolyMesh::new();
+    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(raw_tris.len());
+    for tri_pts in raw_tris {
+        let mut tri = [0usize; 3];
+        for (k, p) in tri_pts.into_iter().enumerate() {
+            tri[k] = *weld.entry(weld_key_q(p, quant)).or_insert_with(|| mesh.add_vert(p));
+        }
+        if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+            mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
         }
     }
     if mesh.faces.is_empty() {
@@ -551,6 +600,7 @@ fn read_glb_geometry(
 
     let mut out = PolyMesh::new();
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut weld_quant: Option<f64> = None;
     let mut mat_map: HashMap<usize, u16> = HashMap::new();
 
     let mut parts = Vec::new();
@@ -604,7 +654,8 @@ fn read_glb_geometry(
                 }
             }
 
-            let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
+            let mut world_pts: Vec<Vec3> = Vec::with_capacity(pos_count);
+            let mut prim_bb = Aabb::empty();
             for i in 0..pos_count {
                 let p_off = pos_off + i * pos_stride;
                 let x = f32::from_le_bytes([bin[p_off], bin[p_off + 1], bin[p_off + 2], bin[p_off + 3]]) as f64;
@@ -619,7 +670,13 @@ fn read_glb_geometry(
                 } else {
                     wp_raw
                 };
-                let vi = *weld.entry(weld_key(wp)).or_insert_with(|| out.add_vert(wp));
+                prim_bb.include(wp);
+                world_pts.push(wp);
+            }
+            let quant = *weld_quant.get_or_insert_with(|| weld_quant_from_aabb(&prim_bb));
+            let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
+            for wp in world_pts {
+                let vi = *weld.entry(weld_key_q(wp, quant)).or_insert_with(|| out.add_vert(wp));
                 local_v.push(vi);
             }
 
@@ -782,6 +839,7 @@ fn read_glb_geometry(
                 out = PolyMesh::new();
             }
             weld.clear();
+            weld_quant = None;
             mat_map.clear();
         }
     }

@@ -385,7 +385,7 @@ fn handle_process(body: &[u8]) -> HttpResponse {
                 json!({ "ok": false, "error": "'scale' must be a non-zero number or 3-element array [sx, sy, sz]" }),
             );
         };
-        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx.abs() <= 1e-6 || sy.abs() <= 1e-6 || sz.abs() <= 1e-6 {
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx.abs() <= 1e-9 || sy.abs() <= 1e-9 || sz.abs() <= 1e-9 {
             return HttpResponse::json(
                 400,
                 "Bad Request",

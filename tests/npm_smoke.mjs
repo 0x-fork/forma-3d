@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -475,7 +475,54 @@ section(flange, 0.0)
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
-  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
+
+  // Verify DAG provenance (zero false-positive auto-lint), text3d, --scene helper note, and native parity
+  const parityCode = [
+    "raw = box(4, 2, 0.5)",
+    "bev = raw | bevel(vertical, 0.2, segs=2)",
+    "wall = box(4, 0.4, 2, z0=0)",
+    "bracket = bev | add(wall)",
+    'lbl = text3d("OK", height=0.8, depth=0.1) | move(6, 0, 0)',
+  ].join("\n");
+  const parityOut = join(tmp, "parity-scene.glb");
+  const parityReqs = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "parity", version: "1.0" } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: parityCode, strict: true, out: [parityOut], scene: true } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "clash = box(2, 2, 2, at=(0, 0, 0))", strict: true } } },
+  ];
+  const runMcpServer = (cmd, argv) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(cmd, argv, { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString()));
+      child.stderr.on("data", (d) => (err += d.toString()));
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) return reject(new Error(`${cmd} exited ${code}: ${err}`));
+        resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+      });
+      child.stdin.write(parityReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      child.stdin.end();
+    });
+
+  const wasmParity = await runMcpServer(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")]);
+  const w1 = wasmParity[1].result.content[0].text;
+  assert.ok(!w1.includes("lint["), `expected 0 auto-lint warnings on clean DAG+text3d scene, got:\n${w1}`);
+  assert.ok(w1.includes("note: scene includes") && w1.includes("consumed helper"), `expected --scene helper note, got:\n${w1}`);
+  const w2 = wasmParity[2].result.content[0].text;
+  assert.ok(w2.includes("lint[WARN|PART_INTERSECTION]"), `expected auto-lint clash, got:\n${w2}`);
+
+  const nativeMcp = join(ROOT, "target", "release", "forma-mcp");
+  if (existsSync(nativeMcp)) {
+    const nativeParity = await runMcpServer(nativeMcp, []);
+    const n1 = nativeParity[1].result.content[0].text;
+    const n2 = nativeParity[2].result.content[0].text;
+    assert.ok(!n1.includes("lint["), `native mismatch:\n${n1}`);
+    assert.ok(n1.includes("note: scene includes") && n1.includes("consumed helper"), `native missing helper note:\n${n1}`);
+    assert.ok(n2.includes("lint[WARN|PART_INTERSECTION]"), `native missing clash:\n${n2}`);
+  }
+  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

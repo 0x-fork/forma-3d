@@ -127,6 +127,22 @@ impl Trs {
         )
     }
 
+    /// Conservatively transform an axis-aligned bounding box by transforming all 8 corners.
+    pub fn transform_aabb(&self, bb: crate::math::Aabb) -> crate::math::Aabb {
+        if !bb.is_valid() {
+            return bb;
+        }
+        let mut out = crate::math::Aabb::empty();
+        for x in [bb.min.x, bb.max.x] {
+            for y in [bb.min.y, bb.max.y] {
+                for z in [bb.min.z, bb.max.z] {
+                    out.include(self.apply_point(Vec3::new(x, y, z)));
+                }
+            }
+        }
+        out
+    }
+
     /// Compose `self * inner` (applying `inner` first, then `self`).
     /// Returns `None` if the composition introduces shear (e.g. rotated non-uniform scale).
     pub fn compose(&self, inner: &Trs) -> Option<Trs> {
@@ -230,6 +246,9 @@ impl Trs {
         let t = Vec3::new(self.translation[0], self.translation[1], self.translation[2]);
         for v in &mut out.verts {
             *v = v.mul_mat3(&l) + t;
+        }
+        if self.scale[0] * self.scale[1] * self.scale[2] < 0.0 {
+            out.flip_winding();
         }
         out
     }

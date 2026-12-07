@@ -3,7 +3,7 @@
 
 use forma_print::{
     default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
-    list_printers, load_input_path, mcp, parse_tech, DfmCheckStatus, DfmOptions, DfmReport,
+    list_printers, load_input_path, mcp, parse_tech, DfmCheckStatus, DfmOptions,
     Export3mfOptions, MaterialProfile, OrientCandidate, PrintError, PrinterProfile, Tech,
     UnitMode, UnitScale, DEFAULT_PRINTER_ID,
 };
@@ -62,8 +62,8 @@ fn print_help() {
         "forma-print {} — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export\n\
          \n\
          USAGE:\n\
-           forma-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json]\n\
-           forma-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json]\n\
+           forma-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           forma-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            forma-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            forma-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
            forma-print --mcp\n\
@@ -74,23 +74,23 @@ fn print_help() {
 }
 
 #[derive(Serialize)]
-struct CheckJson<'a> {
+struct CheckJson<'a, R: Serialize> {
     #[serde(flatten)]
-    report: &'a DfmReport,
+    report: R,
     unit: &'a UnitScale,
     ams_swaps: usize,
     purge_grams: f64,
 }
 
 #[derive(Serialize)]
-struct OrientJson<'a> {
+struct OrientJson<'a, R: Serialize> {
     printer_id: &'a str,
     material_id: &'a str,
     unit: &'a UnitScale,
     rotated_from_input: bool,
     candidates_evaluated: usize,
     best: &'a OrientCandidate,
-    report: &'a DfmReport,
+    report: R,
     ams_swaps: usize,
     purge_grams: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,11 +98,32 @@ struct OrientJson<'a> {
     candidates: &'a [OrientCandidate],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonDetail {
+    Summary,
+    Compact,
+    Full,
+}
+
+impl JsonDetail {
+    fn parse(raw: &str) -> Result<Self, CliErr> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "summary" => Ok(Self::Summary),
+            "compact" => Ok(Self::Compact),
+            "full" => Ok(Self::Full),
+            other => Err(CliErr::usage(format!(
+                "--detail must be summary, compact, or full (got '{other}')"
+            ))),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ExportJson<'a> {
     ok: bool,
     out: &'a str,
     format: &'a str,
+    output_unit: &'static str,
     bytes: usize,
     printer_id: &'a str,
     material_id: &'a str,
@@ -268,6 +289,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut heatmap_path: Option<String> = None;
     let mut skip_wall_thickness = false;
+    let mut detail = JsonDetail::Compact;
 
     let mut i = 0;
     while i < args.len() {
@@ -285,6 +307,17 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
                     return Err(CliErr::usage("--skip-wall-thickness does not take a value"));
                 }
                 skip_wall_thickness = true;
+                i += 1;
+            }
+            "--detail" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                detail = JsonDetail::parse(v)?;
+            }
+            "--include-faces" => {
+                if inline.is_some() {
+                    return Err(CliErr::usage("--include-faces does not take a value"));
+                }
+                detail = JsonDetail::Full;
                 i += 1;
             }
             _ if raw != "-" && raw.starts_with('-') => {
@@ -327,14 +360,36 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     }
 
     if common.json {
-        let payload = CheckJson {
-            report: &report,
-            unit: &unit,
-            ams_swaps: report.stats.ams_swap_count,
-            purge_grams: report.stats.purge_mass_g,
-        };
-        let s = serde_json::to_string_pretty(&payload)
-            .map_err(|e| PrintError::Export(format!("json serialization failed: {e}")))?;
+        let s = match detail {
+            JsonDetail::Summary => {
+                let payload = CheckJson {
+                    report: forma_print::SummaryDfmReport::from(&report),
+                    unit: &unit,
+                    ams_swaps: report.stats.ams_swap_count,
+                    purge_grams: report.stats.purge_mass_g,
+                };
+                serde_json::to_string_pretty(&payload)
+            }
+            JsonDetail::Compact => {
+                let payload = CheckJson {
+                    report: forma_print::CompactDfmReport::from(&report),
+                    unit: &unit,
+                    ams_swaps: report.stats.ams_swap_count,
+                    purge_grams: report.stats.purge_mass_g,
+                };
+                serde_json::to_string_pretty(&payload)
+            }
+            JsonDetail::Full => {
+                let payload = CheckJson {
+                    report: &report,
+                    unit: &unit,
+                    ams_swaps: report.stats.ams_swap_count,
+                    purge_grams: report.stats.purge_mass_g,
+                };
+                serde_json::to_string_pretty(&payload)
+            }
+        }
+        .map_err(|e| PrintError::Export(format!("json serialization failed: {e}")))?;
         println!("{s}");
     } else {
         let verdict = if report.printable { "PASS" } else { "FAIL" };
@@ -372,6 +427,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
 fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut out_path: Option<String> = None;
+    let mut detail = JsonDetail::Compact;
 
     let mut i = 0;
     while i < args.len() {
@@ -383,6 +439,17 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
         match flag {
             "--out" | "-o" => {
                 out_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--detail" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                detail = JsonDetail::parse(v)?;
+            }
+            "--include-faces" => {
+                if inline.is_some() {
+                    return Err(CliErr::usage("--include-faces does not take a value"));
+                }
+                detail = JsonDetail::Full;
+                i += 1;
             }
             _ if raw != "-" && raw.starts_with('-') => {
                 return Err(CliErr::usage(format!("unknown flag '{raw}' for orient")));
@@ -432,21 +499,57 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     }
 
     if common.json {
-        let payload = OrientJson {
-            printer_id: printer.id,
-            material_id: material.id,
-            unit: &unit,
-            rotated_from_input: orient_res.rotated_from_input,
-            candidates_evaluated: orient_res.candidates_evaluated,
-            best: &orient_res.best,
-            report: &orient_res.report,
-            ams_swaps: orient_res.report.stats.ams_swap_count,
-            purge_grams: orient_res.report.stats.purge_mass_g,
-            out_path,
-            candidates: &orient_res.candidates,
-        };
-        let s = serde_json::to_string_pretty(&payload)
-            .map_err(|e| PrintError::Export(format!("json serialization failed: {e}")))?;
+        let s = match detail {
+            JsonDetail::Summary => {
+                let payload = OrientJson {
+                    printer_id: printer.id,
+                    material_id: material.id,
+                    unit: &unit,
+                    rotated_from_input: orient_res.rotated_from_input,
+                    candidates_evaluated: orient_res.candidates_evaluated,
+                    best: &orient_res.best,
+                    report: forma_print::SummaryDfmReport::from(&orient_res.report),
+                    ams_swaps: orient_res.report.stats.ams_swap_count,
+                    purge_grams: orient_res.report.stats.purge_mass_g,
+                    out_path,
+                    candidates: &orient_res.candidates,
+                };
+                serde_json::to_string_pretty(&payload)
+            }
+            JsonDetail::Compact => {
+                let payload = OrientJson {
+                    printer_id: printer.id,
+                    material_id: material.id,
+                    unit: &unit,
+                    rotated_from_input: orient_res.rotated_from_input,
+                    candidates_evaluated: orient_res.candidates_evaluated,
+                    best: &orient_res.best,
+                    report: forma_print::CompactDfmReport::from(&orient_res.report),
+                    ams_swaps: orient_res.report.stats.ams_swap_count,
+                    purge_grams: orient_res.report.stats.purge_mass_g,
+                    out_path,
+                    candidates: &orient_res.candidates,
+                };
+                serde_json::to_string_pretty(&payload)
+            }
+            JsonDetail::Full => {
+                let payload = OrientJson {
+                    printer_id: printer.id,
+                    material_id: material.id,
+                    unit: &unit,
+                    rotated_from_input: orient_res.rotated_from_input,
+                    candidates_evaluated: orient_res.candidates_evaluated,
+                    best: &orient_res.best,
+                    report: &orient_res.report,
+                    ams_swaps: orient_res.report.stats.ams_swap_count,
+                    purge_grams: orient_res.report.stats.purge_mass_g,
+                    out_path,
+                    candidates: &orient_res.candidates,
+                };
+                serde_json::to_string_pretty(&payload)
+            }
+        }
+        .map_err(|e| PrintError::Export(format!("json serialization failed: {e}")))?;
         println!("{s}");
     } else {
         println!(
@@ -572,6 +675,7 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
             ok: true,
             out: out_str,
             format: &ext,
+            output_unit: forma_print::export_format_output_unit(&ext),
             bytes: bytes.len(),
             printer_id: printer.id,
             material_id: material.id,

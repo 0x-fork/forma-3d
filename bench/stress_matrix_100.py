@@ -1286,7 +1286,7 @@ def main() -> None:
             "total_token_reduction_pct": round((1 - sum(a_toks) / max(1, sum(b_toks))) * 100, 1),
             "median_main_ms": round(statistics.median(m_ms), 2),
             "median_native_ms": round(statistics.median(n_ms), 2),
-            "p95_native_ms": round(sorted(n_ms)[int(0.95 * (len(n_ms) - 1))], 2),
+            "p95_native_ms": round(float(np.percentile(n_ms, 95)), 2),
             "median_wasm_ms": round(statistics.median(w_ms), 2),
         }
 
