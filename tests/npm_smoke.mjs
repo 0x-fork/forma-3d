@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -18,6 +18,12 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "forma-npm-test-"));
+
+function sceneNodeNames(path) {
+  const glb = readFileSync(path);
+  const doc = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
+  return doc.scenes[doc.scene].nodes.map((index) => doc.nodes[index].name).sort();
+}
 
 try {
   // 1. JS / WASM ESM Library API
@@ -56,7 +62,41 @@ section(flange, 0.0)
   assert.ok(s.tx("checkpoint", "v1").includes("OK checkpoint"));
   s.eval("b = cyl(0.5, 4)", { strict: true });
   assert.ok(s.inspect().text.includes("parts=2"));
+  for (const [options, name] of [[{}, "b"], [{ part: "a" }, "a"]]) {
+    const bytes = Buffer.from(s.exportBytes("glb", options));
+    const gltf = JSON.parse(bytes.toString("utf8", 20, 20 + bytes.readUInt32LE(12)));
+    assert.equal(gltf.nodes[0].name, name, "GLB node uses the exported part name");
+    assert.equal(gltf.meshes[0].name, name, "GLB mesh uses the exported part name");
+  }
+  assert.throws(() => s.exportSceneBytes("blend"), (error) => {
+    const [message, supported] = error.message.split("(supported: ");
+    assert.match(message, /unsupported scene export extension '\.blend'/);
+    assert.equal(supported, ".glb, .obj, .stl, .3mf, .step, .stp, .png, .svg)");
+    return true;
+  });
   assert.ok(s.tx("rollback", "v1").includes("parts=1"));
+  const glbMaxX = () => {
+    const glb = Buffer.from(s.exportBytes("glb"));
+    const doc = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
+    return doc.accessors[doc.meshes[0].primitives[0].attributes.POSITION].max[0];
+  };
+  const beforeSize = glbMaxX();
+  const beforeUnitChange = s.syncStatus();
+  assert.throws(() => s.eval("invalid(", { unit: "mm" }));
+  assert.deepEqual(s.syncStatus(), beforeUnitChange);
+  s.setUnit("mm");
+  assert.equal(s.syncStatus().stale_export, true);
+  const unitRevision = s.syncStatus().rev;
+  s.setUnit("millimeters");
+  assert.equal(s.syncStatus().rev, unitRevision);
+  assert.ok(Math.abs(glbMaxX() / beforeSize - 0.001) < 1e-9);
+  s.tx("undo");
+  assert.equal(glbMaxX(), beforeSize);
+  assert.doesNotMatch(s.inspect().text, /unit=mm/);
+  s.eval("section(a,0)", { unit: "mm" });
+  assert.match(s.inspect().text, /unit=mm/);
+  s.tx("undo");
+  assert.doesNotMatch(s.inspect().text, /unit=mm/);
   s.free();
   console.log("PASS 1/5: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");
 
@@ -144,6 +184,12 @@ section(flange, 0.0)
   const ver = execFileSync(process.execPath, [cli, "--version"], { encoding: "utf-8" }).trim();
   assert.equal(ver, `forma ${pkgVersion}`, ver);
 
+  const boxInput = { input: "p = box(1,1,1)\n", encoding: "utf-8" };
+  const critique = execFileSync(process.execPath, [cli, "eval", "--critique", "--raw-box"], boxInput);
+  assert.match(critique, /^lint\[INFO\|RAW_BOX\]: p: .+/m);
+  const cleanCritique = execFileSync(process.execPath, [cli, "eval", "--critique"], boxInput);
+  assert.doesNotMatch(cleanCritique, /lint/i);
+
   const cliGlb = join(tmp, "cli.glb");
   const cliPng = join(tmp, "cli.png");
   const cliSvg = join(tmp, "cli.svg");
@@ -189,6 +235,7 @@ section(flange, 0.0)
   assert.ok(noSceneRun.err.includes("--scene"), `expected --scene hint on stderr, got: ${noSceneRun.err}`);
 
   const multiSceneObj = join(tmp, "multi-scene.obj");
+  const multiSceneGlb = join(tmp, "multi-scene.glb");
   const multiScene3mf = join(tmp, "multi-scene.3mf");
   const multiSceneStl = join(tmp, "multi-scene.stl");
   const multiSceneStep = join(tmp, "multi-scene.step");
@@ -202,13 +249,14 @@ section(flange, 0.0)
   const sceneObjText = readFileSync(multiSceneObj, "utf-8");
   assert.ok(sceneObjText.includes("o base") && sceneObjText.includes("o steam"), "CLI --scene .obj exports all parts");
   assert.ok(statSync(multiSceneIsoPng).size > 500 && statSync(multiSceneSvg).size > 500);
-  for (const p of [multiScene3mf, multiSceneStl, multiSceneStep]) {
+  for (const p of [multiSceneGlb, multiScene3mf, multiSceneStl, multiSceneStep]) {
     execFileSync(process.execPath, [cli, "eval", "--scene", "--out", p], {
       input: multiCode,
       encoding: "utf-8",
     });
     assert.ok(statSync(p).size > 200, `CLI --scene export empty: ${p}`);
   }
+  assert.deepEqual(sceneNodeNames(multiSceneGlb), ["base", "steam"]);
   const helpText = execFileSync(process.execPath, [cli, "--help"], { encoding: "utf-8" });
   assert.ok(helpText.includes("KEY OPTIONS:") && helpText.includes("--scene"), "CLI --help explains --scene");
 
@@ -221,6 +269,14 @@ section(flange, 0.0)
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
 
+  // An invalid unit is discovered after stdin has been read and the WASM session opened.
+  const invalidUnit = spawnSync(process.execPath, [cli, "eval", "--json", "--unit", "invalid", "-"], {
+    input: "a = box(1,1,1)\n", encoding: "utf-8",
+  });
+  assert.equal(invalidUnit.status, 2, invalidUnit.stderr);
+  assert.match(invalidUnit.stderr, /^ERR: .*invalid/m);
+  assert.equal(invalidUnit.stdout, "", "usage errors are diagnostics on stderr even with --json");
+
   // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1)
   let strictFailCode = 0;
   try {
@@ -229,6 +285,14 @@ section(flange, 0.0)
     strictFailCode = err.status;
   }
   assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
+
+  const strictJson = spawnSync(process.execPath, [cli, "eval", "--strict", "--json", "-"], {
+    input: "a = torus(0.5, 1)\n", encoding: "utf-8",
+  });
+  assert.equal(strictJson.status, 3, strictJson.stderr);
+  const strictError = JSON.parse(strictJson.stdout);
+  assert.equal(strictError.ok, false);
+  assert.match(strictError.error, /invariant violation/);
 
   let syntaxErrCode = 0;
   try {
@@ -333,6 +397,7 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "eval", arguments: { code: "clash = box(2,2,2, at=(0.5,0,0))" } } },
     { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "eval", arguments: { code: "bad = box(1,1,1) | solidify()" } } },
     { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "eval", arguments: { code: "extra = box(1,1,1, at=(12,0,0))", out: [join(tmp, "bad.xyz")], scene: true } } },
+    { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "eval", arguments: { code: "tiny = box(0.012,0.01,0.008)", out: [join(tmp, "tiny.glb")] } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", mcpLog], {
@@ -351,9 +416,14 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 12);
+  assert.equal(mcpResponses.length, requests.length);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   assert.equal(mcpResponses[1].result.tools[0].inputSchema.properties.part.type, "string");
+  const inspectTool = mcpResponses[1].result.tools.find((t) => t.name === "inspect");
+  assert.ok(
+    inspectTool.inputSchema.properties.topic.enum.includes("normals"),
+    `inspect topic enum must advertise normals: ${JSON.stringify(inspectTool.inputSchema.properties.topic.enum)}`
+  );
   for (let i = 2; i <= 9; i++) {
     assert.equal(
       mcpResponses[i].result.isError,
@@ -382,6 +452,7 @@ section(flange, 0.0)
   assert.ok(pngContent[0].text.includes("NOTE: exported last part 'p1' only (parts=3); pass scene=true for all parts"), pngContent[0].text);
   assert.equal(pngContent[1].type, "image");
   assert.equal(pngContent[1].mimeType, "image/png");
+  assert.deepEqual(sceneNodeNames(mcpSceneGlb), ["p0", "p1", "p2"]);
   assert.ok(Buffer.from(pngContent[1].data, "base64").subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])));
   assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpSceneGlb).size > 200 && statSync(mcpPng).size > 1000 && statSync(mcpIsoPng).size > 1000 && statSync(mcpSvg).size > 500);
   // Verify MCP inspect({ lint: true }) reports clean lint
@@ -397,9 +468,10 @@ section(flange, 0.0)
   assert.equal(mcpResponses[11].result.isError, true);
   const partialText = mcpResponses[11].result.content[0].text;
   assert.ok(partialText.includes("- extra:") && partialText.includes("failed after eval succeeded (scene at r"), partialText);
+  assert.match(mcpResponses[12].result.content[0].text, /OK exported [^\n]+ vol=9\.60e-7/);
   // Verify JSONL session journal
   const journal = readFileSync(mcpLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.equal(journal.length, 10);
+  assert.equal(journal.length, 11);
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
