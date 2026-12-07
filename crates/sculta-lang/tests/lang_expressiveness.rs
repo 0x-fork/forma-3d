@@ -607,3 +607,37 @@ fn gpu_batch_round_trip_preserves_each_world_space_box() {
         assert!((actual.min - expected.min).len() < 1e-5 && (actual.max - expected.max).len() < 1e-5);
     }
 }
+
+#[test]
+fn test_sphere_rings_low_poly() {
+    // rings= sets the latitude bands, so a faceted low-poly ball is one call.
+    let (s, obs) = eval_strict("ball = sphere(1, segs=6, rings=4)");
+    assert!(obs.warnings.is_empty(), "unexpected warnings: {:?}", obs.warnings);
+    let m = s.get_part("ball").unwrap();
+    // 2 poles + (rings - 1) * segs ring vertices; 2 caps of segs triangles + (rings - 2) * segs quads.
+    assert_eq!(m.verts.len(), 2 + 3 * 6);
+    assert_eq!(m.faces.len(), 6 * 4);
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
+    let sz = m.aabb().size();
+    assert!((sz.z - 2.0).abs() < 1e-9, "poles stay at +/-r: {sz:?}");
+
+    // Without rings= the default is unchanged: max(segs/2, 12) bands.
+    let (s, _) = eval_strict("ball = sphere(1, segs=8)");
+    assert_eq!(s.get_part("ball").unwrap().verts.len(), 2 + 11 * 8);
+    let (s, _) = eval_strict("ball = sphere(1, segs=64)");
+    assert_eq!(s.get_part("ball").unwrap().verts.len(), 2 + 31 * 64);
+
+    // Out-of-range rings are clamped with a warning, like segs.
+    let (s, obs) = eval_strict("ball = sphere(1, segs=6, rings=2)");
+    assert!(obs.warnings.iter().any(|w| w.contains("sphere: rings=2 clamped to 3")), "{:?}", obs.warnings);
+    assert_eq!(s.get_part("ball").unwrap().faces.len(), 6 * 3);
+
+    // Non-integer rings are rejected like other counts.
+    let mut s2 = Scene::new();
+    assert!(eval_script(&mut s2, Dialect::Pipe, "ball = sphere(1, rings=3.5)").is_err());
+
+    // The core spec advertises the facet controls on cone and sphere.
+    assert!(sculta_lang::SPEC_PIPE.contains("cone(r0,r1,h,segs=32)"));
+    assert!(sculta_lang::SPEC_PIPE.contains("sphere(r,segs=32,rings=)"));
+}
