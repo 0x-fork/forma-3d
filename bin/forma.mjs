@@ -48,9 +48,10 @@ function printHelp() {
   );
 }
 
+class UsageError extends Error {}
+
 function usageErr(msg) {
-  process.stderr.write(`ERR: ${msg}\n`);
-  process.exit(2);
+  throw new UsageError(msg);
 }
 
 function requireVal(args, i, flag, hint) {
@@ -247,26 +248,22 @@ async function main() {
       process.stdout.write(JSON.stringify(payload) + "\n");
     } else {
       process.stdout.write(obs.text + "\n");
-      if (lintRep && lintRep.critique_text) {
-        process.stdout.write(lintRep.critique_text + "\n");
-      } else if (lintRep && lintRep.issues?.length > 0 && lintRep.text) {
-        process.stdout.write(lintRep.text + "\n");
+      for (const { severity, code, part, message } of lintRep?.findings ?? []) {
+        process.stdout.write(`lint[${severity.toUpperCase()}|${code}]: ${part}: ${message}\n`);
       }
     }
     if (strict && !obs.ok) {
-      process.exit(3);
+      process.exitCode = 3;
     }
   } catch (err) {
+    if (err instanceof UsageError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     if (asJson) {
       process.stdout.write(JSON.stringify({ ok: false, error: msg }) + "\n");
     } else {
       process.stderr.write(`ERR: ${msg}\n`);
     }
-    if (strict && msg.includes("invariant violation on '")) {
-      process.exit(3);
-    }
-    process.exit(1);
+    process.exitCode = strict && msg.includes("invariant violation on '") ? 3 : 1;
   } finally {
     session.free();
   }
@@ -274,5 +271,6 @@ async function main() {
 
 main().catch((err) => {
   process.stderr.write(`ERR: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
+  // Let Node finish closing the redirected streams, including on Windows.
+  process.exitCode = err instanceof UsageError ? 2 : 1;
 });

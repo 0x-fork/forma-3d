@@ -5,6 +5,7 @@ use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Smallest `volume / surface_area^1.5` a solid may have; see [`MeshInvariants::compactness`].
 pub(crate) const MIN_COMPACTNESS: f64 = 1e-9;
@@ -25,6 +26,24 @@ pub(crate) fn dsu_union(parent: &mut [u32], a: u32, b: u32) {
     let rb = dsu_find(parent, b);
     if ra != rb {
         parent[rb as usize] = ra;
+    }
+}
+
+pub struct DisplayVolume(pub f64);
+
+impl fmt::Display for DisplayVolume {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = self.0;
+        if f.sign_plus() && value.is_sign_positive() {
+            f.write_str("+")?;
+        }
+        if value != 0.0 && value.abs() < 0.001 {
+            write!(f, "{value:.2e}")
+        } else if value != 0.0 && value.abs() < 0.01 {
+            write!(f, "{value:.5}")
+        } else {
+            write!(f, "{value:.3}")
+        }
     }
 }
 
@@ -383,13 +402,13 @@ impl MeshInvariants {
             "BAD"
         };
         let mut s = format!(
-            "- {name}: V={} F={} WT={wt} NM={} B={} g={} vol={:.3} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
+            "- {name}: V={} F={} WT={wt} NM={} B={} g={} vol={} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
             self.verts,
             self.faces,
             self.non_manifold_edges,
             self.boundary_edges,
             self.genus,
-            self.volume,
+            DisplayVolume(self.volume),
             self.bbox_min[0],
             self.bbox_min[1],
             self.bbox_min[2],
@@ -442,6 +461,13 @@ pub struct LintOptions {
     pub degen_ratio_max: f64,
     /// Scale-relative grazing gap ceiling `0 < clearance < grazing_ratio * pair_diag` (default `5e-4`).
     pub grazing_ratio: f64,
+    /// Absolute `NEAR_GAP` window in model units, overriding `grazing_ratio * pair_diag` when set
+    /// (default `None`). Useful on `mm`/`in` parts where the physical clearance of interest is a
+    /// fixed fraction of a millimetre.
+    pub contact_tolerance: Option<f64>,
+    /// Emit `DISJOINT` pairs in the contact graph (default `false`: only mating/interfering pairs
+    /// are listed).
+    pub report_disjoint: bool,
     /// Opt-in advisory lint for raw un-beveled single 6-face boxes (default `false` in `--critique`, `true` when requested).
     pub include_raw_box: bool,
 }
@@ -453,6 +479,8 @@ impl Default for LintOptions {
             aspect_max: 20.0,
             degen_ratio_max: 0.005,
             grazing_ratio: 5e-4,
+            contact_tolerance: None,
+            report_disjoint: false,
             include_raw_box: false,
         }
     }

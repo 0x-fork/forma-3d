@@ -158,3 +158,62 @@ fn layer_a_lint_detects_all_failure_modes() {
     let critique = r_raw.critique_text().expect("expected critique lines");
     assert!(critique.contains("lint[INFO|RAW_BOX]: b:"), "{critique}");
 }
+
+#[test]
+fn contacts_cover_transformed_instances_and_large_assemblies() {
+    let mut code = String::from("body=box(3,3,3,at=(5,0,0))\n_pin=box(1,1,1)\ninst(_pin, at=(5,0,0), name=\"pin\")\n");
+    for i in 0..64 {
+        code.push_str(&format!("other{i}=box(1,1,1,at=({},0,0))\n", 20 + i * 2));
+    }
+    let report = eval_clean_scene(&code).lint(LintOptions::default());
+    assert_eq!(report.contacts.len(), 1);
+    assert_eq!(
+        (&*report.contacts[0].a, &*report.contacts[0].b, report.contacts[0].kind),
+        ("body", "pin", ContactKind::Intersecting)
+    );
+    assert!(!report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
+
+    let dense = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,3*i,0) for i in range(65)])");
+    let report = dense.lint(LintOptions::default());
+    assert!(!report.clean);
+    assert!(report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
+}
+
+#[test]
+fn contact_tolerance_and_disjoint_reporting() {
+    // Regression: on a `units("mm")` model a 0.05 mm gap is 2.5e-5 of the pair diagonal, so the
+    // default scale-relative window (5e-4) never fires and the pair was silently dropped.
+    let mm_gap = "units(\"mm\")\n\
+                  a = box(10,10,2, z0=0)\n\
+                  b = box(10,10,2, z0=2.05)";
+    let scene = eval_clean_scene(mm_gap);
+    assert!(scene.lint(LintOptions::default()).contacts.is_empty());
+
+    let abs = scene.lint(LintOptions {
+        contact_tolerance: Some(0.1),
+        ..Default::default()
+    });
+    assert_eq!(abs.contacts.len(), 1);
+    assert_eq!(abs.contacts[0].kind, ContactKind::NearGap);
+    assert!((abs.contacts[0].min_distance - 0.05).abs() < 1e-9);
+    assert!(abs.findings.iter().any(|f| f.code == "GRAZING_GAP"));
+
+    // An absolute window also bounds the far side: a 0.5 mm gap stays disjoint at 0.1.
+    let far = eval_clean_scene("units(\"mm\")\na = box(10,10,2, z0=0)\nb = box(10,10,2, z0=2.5)");
+    assert!(far
+        .lint(LintOptions {
+            contact_tolerance: Some(0.1),
+            ..Default::default()
+        })
+        .contacts
+        .is_empty());
+
+    // DISJOINT pairs are opt-in and reported with their true separation.
+    let disjoint = scene.lint(LintOptions {
+        report_disjoint: true,
+        ..Default::default()
+    });
+    assert_eq!(disjoint.contacts.len(), 1);
+    assert_eq!(disjoint.contacts[0].kind, ContactKind::Disjoint);
+    assert!((disjoint.contacts[0].min_distance - 0.05).abs() < 1e-9);
+}
