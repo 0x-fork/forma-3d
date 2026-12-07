@@ -722,3 +722,37 @@ fn issue_187_glb_primitive_without_material_keeps_the_default() {
     assert_eq!(p.materials[0], forma_core::Material::default());
     assert_eq!(p.faces.iter().filter(|f| f.mat_id == 0).count(), 12);
 }
+
+#[test]
+fn issue_281_gear_shell_top_tear() {
+    let gear26 = forma_core::primitives::make_gear(26, 0.81, 0.27, 20.0, 0.0, 1).unwrap();
+    for t in [0.07, 0.08, 0.09, 0.10, 0.105, 0.11, 0.115, 0.12, 0.13, 0.14, 0.15] {
+        let shelled = forma_core::ops::shell_solid(&gear26, t, true, 2).unwrap();
+        let inv = MeshInvariants::compute(&shelled);
+        assert!(
+            inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+            "gear(26)|shell({t}) failed: WT={} CW={} NM={} B={}",
+            inv.watertight,
+            inv.consistent_winding,
+            inv.non_manifold_edges,
+            inv.boundary_edges,
+        );
+        assert!(inv.volume > 0.0, "gear(26)|shell({t}) non-positive volume {}", inv.volume);
+    }
+    for z in [12_usize, 20, 21, 30, 40] {
+        let g = forma_core::primitives::make_gear(z, 0.81, 0.27, 20.0, 0.0, 1).unwrap();
+        for open in [true, false] {
+            let shelled = forma_core::ops::shell_solid(&g, 0.11, open, 2).unwrap();
+            let inv = MeshInvariants::compute(&shelled);
+            assert!(
+                inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+                "gear({z})|shell(0.11, open={open}) failed: WT={} CW={} NM={} B={}",
+                inv.watertight,
+                inv.consistent_winding,
+                inv.non_manifold_edges,
+                inv.boundary_edges,
+            );
+            assert!(inv.volume > 0.0);
+        }
+    }
+}
