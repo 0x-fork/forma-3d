@@ -13,13 +13,13 @@ Build the binary once:
 cargo build --release
 ```
 
-Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) — either zero-install via npm (`sculta`) or pointing directly at the compiled native binary:
+Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) — either zero-install via npm (`sculta-3d`) or pointing directly at the compiled native binary:
 ```json
 {
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
     }
   }
 }

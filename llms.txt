@@ -74,9 +74,9 @@ cargo build --release
 
 ## Supported Runtimes & Deployment Targets
 
-- **Edge & Browsers (zero `node:*` imports):** Cloudflare Workers (zero boilerplate — `workerd` condition auto-imports `sculta.wasm` via `lib/workerd.mjs`), Vercel Edge / Netlify Edge / Fastly (`import wasm from "sculta/sculta.wasm"; await exportMesh(code, "glb", { wasm })`), Deno Deploy, Supabase Edge Functions, and browsers/Web Workers (`loadSculta(fetch("/sculta.wasm"))`).
+- **Edge & Browsers (zero `node:*` imports):** Cloudflare Workers (zero boilerplate — `workerd` condition auto-imports `sculta.wasm` via `lib/workerd.mjs`), Vercel Edge / Netlify Edge / Fastly (`import wasm from "sculta-3d/sculta.wasm"; await exportMesh(code, "glb", { wasm })`), Deno Deploy, Supabase Edge Functions, and browsers/Web Workers (`loadSculta(fetch("/sculta.wasm"))`).
 - **Cloud & Serverless:** AWS Lambda (`x86_64` & `aarch64` via `sculta` Node runtime, static `musl` binary, or Lambda Layer with `sandbox/sculta.py`), AWS ECS/Fargate/App Runner, Cloudflare Containers, Google Cloud Run, Fly.io, Azure Container Apps, Railway, Render (via `< 5 MB` `FROM scratch` `Dockerfile`).
-- **Agent VMs & Notebooks:** `boat.dev`, Modal, E2B, Daytona, Google Colab, Kaggle, Codespaces (`npx -y sculta` or native binary).
+- **Agent VMs & Notebooks:** `boat.dev`, Modal, E2B, Daytona, Google Colab, Kaggle, Codespaces (`npx -y sculta-3d` or native binary).
 - **No-Network Sandboxes (ChatGPT VM / Custom GPTs, air-gapped containers):** Upload `sculta-sandbox-linux-x86_64.zip` from GitHub Releases (static `x86_64-unknown-linux-musl` `sculta` binary + `sandbox/sculta.py` + `SKILL.md`).
 
 ## MCP Tools (`sculta-mcp`, 721 o200k tokens total)

@@ -15,7 +15,7 @@ Add the following entry to your MCP client configuration (`.mcp.json` for Claude
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
     }
   }
 }
@@ -43,7 +43,7 @@ Send an `initialize` and `tools/list` request to confirm the server responds wit
 printf '%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  | npx -y -p sculta sculta-mcp
+  | npx -y -p sculta-3d sculta-mcp
 ```
 
 Expected result: two JSON-RPC response lines where `id: 2` lists `eval`, `inspect`, `tx`, and `export`.
@@ -65,7 +65,7 @@ Expected result: two JSON-RPC response lines where `id: 2` lists `eval`, `inspec
 Agents with terminal access (Claude Code, Codex, `boat.dev`, E2B, Modal, Daytona) can use the drop-in [`SKILL.md`](../../SKILL.md) file directly with no MCP configuration:
 
 1. Copy [`SKILL.md`](../../SKILL.md) into your agent's skill directory (or keep it at the repository root).
-2. Instruct the agent to fetch the compiled language reference once with `npx sculta spec` (or `sculta spec` natively) and run every script through `eval --strict`.
+2. Instruct the agent to fetch the compiled language reference once with `npx sculta-3d spec` (or `sculta spec` natively) and run every script through `eval --strict`.
 3. Inspect the exit code in automation: `0` means valid geometry, `3` means strict invariant failure (`WT!=ok` or `NM>0`).
 
 ## Option C: Air-gapped / no-network sandboxes (ChatGPT VM & Custom GPTs)
@@ -92,7 +92,7 @@ print(sculta.eval_pipe(
 For `llama.cpp`, `vLLM`, or `XGrammar`, export the embedded `Sculta-Pipe` grammar directly from the CLI:
 
 ```bash
-npx sculta spec --gbnf > sculta_pipe.gbnf
+npx sculta-3d spec --gbnf > sculta_pipe.gbnf
 ```
 
 Pass `sculta_pipe.gbnf` to your local sampler (for example `--grammar-file sculta_pipe.gbnf` in `llama-cli` / `llama-server`) so the model emits syntactically valid `Sculta-Pipe` statements on every generation.
