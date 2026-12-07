@@ -13,7 +13,7 @@ use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
 use crate::units::Unit;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
@@ -124,9 +124,16 @@ struct SceneSnapshot {
     part_groups: BTreeMap<String, String>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
+    consumed_operands: BTreeSet<String>,
     last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SceneHistory {
+    snapshots: BTreeMap<String, SceneSnapshot>,
+    undo_stack: Vec<SceneSnapshot>,
 }
 
 /// Full transactional savepoint for `eval_script`, isolated from `undo_stack` and `snapshots`
@@ -135,8 +142,7 @@ struct SceneSnapshot {
 pub struct SceneTransaction {
     pre_snapshot: SceneSnapshot,
     pre_revision: u64,
-    snapshots: BTreeMap<String, SceneSnapshot>,
-    undo_stack: Vec<SceneSnapshot>,
+    history: Box<SceneHistory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,9 +161,9 @@ pub struct Scene {
     part_groups: BTreeMap<String, String>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
+    consumed_operands: BTreeSet<String>,
     last_modified: Option<String>,
-    snapshots: BTreeMap<String, SceneSnapshot>,
-    undo_stack: Vec<SceneSnapshot>,
+    history: Box<SceneHistory>,
     op_counter: u32,
     revision: u64,
     last_rendered_rev: Option<u64>,
@@ -197,9 +203,9 @@ impl Scene {
             part_groups: BTreeMap::new(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
+            consumed_operands: BTreeSet::new(),
             last_modified: None,
-            snapshots: BTreeMap::new(),
-            undo_stack: Vec::new(),
+            history: Box::new(SceneHistory::default()),
             op_counter: 0,
             revision: 0,
             last_rendered_rev: None,
@@ -714,9 +720,36 @@ impl Scene {
             part_groups: self.part_groups.clone(),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
+            consumed_operands: self.consumed_operands.clone(),
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
+        }
+    }
+
+    fn restore_snapshot(&mut self, snap: SceneSnapshot) {
+        self.parts = snap.parts;
+        self.part_groups = snap.part_groups;
+        self.instances = snap.instances;
+        self.scalars = snap.scalars;
+        self.consumed_operands = snap.consumed_operands;
+        self.last_modified = snap.last_modified;
+        self.op_counter = snap.op_counter;
+        self.unit = snap.unit;
+    }
+
+    /// Execute `f` inside an isolated transaction: commits on `Ok`, rolls back completely on `Err`.
+    pub fn with_transaction<T, E>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let tx = self.begin_transaction();
+        match f(self) {
+            Ok(val) => {
+                self.commit_transaction(tx);
+                Ok(val)
+            }
+            Err(err) => {
+                self.abort_transaction(tx);
+                Err(err)
+            }
         }
     }
 
@@ -724,8 +757,7 @@ impl Scene {
         SceneTransaction {
             pre_snapshot: self.capture_snapshot(),
             pre_revision: self.revision,
-            snapshots: self.snapshots.clone(),
-            undo_stack: self.undo_stack.clone(),
+            history: self.history.clone(),
         }
     }
 
@@ -735,81 +767,62 @@ impl Scene {
         }
         // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
         // (e.g. standalone `eval("undo()")`), in which case preserve the user's explicit undo.
-        if self.undo_stack.len() >= tx.undo_stack.len() {
-            self.undo_stack.push(tx.pre_snapshot);
-            if self.undo_stack.len() > 64 {
-                self.undo_stack.remove(0);
+        if self.history.undo_stack.len() >= tx.history.undo_stack.len() {
+            self.history.undo_stack.push(tx.pre_snapshot);
+            if self.history.undo_stack.len() > 64 {
+                self.history.undo_stack.remove(0);
             }
         }
     }
 
     pub fn abort_transaction(&mut self, tx: SceneTransaction) {
-        self.parts = tx.pre_snapshot.parts;
-        self.part_groups = tx.pre_snapshot.part_groups;
-        self.instances = tx.pre_snapshot.instances;
-        self.scalars = tx.pre_snapshot.scalars;
-        self.last_modified = tx.pre_snapshot.last_modified;
-        self.op_counter = tx.pre_snapshot.op_counter;
+        self.restore_snapshot(tx.pre_snapshot);
         self.revision = tx.pre_revision;
-        self.unit = tx.pre_snapshot.unit;
-        self.snapshots = tx.snapshots;
-        self.undo_stack = tx.undo_stack;
+        self.history = tx.history;
         self.query_notes.clear();
         self.eval_warnings.clear();
     }
 
     pub fn push_undo(&mut self) {
         let snap = self.capture_snapshot();
-        self.undo_stack.push(snap);
-        if self.undo_stack.len() > 64 {
-            self.undo_stack.remove(0);
+        self.history.undo_stack.push(snap);
+        if self.history.undo_stack.len() > 64 {
+            self.history.undo_stack.remove(0);
         }
     }
 
     pub fn checkpoint(&mut self, name: &str) {
-        if !self.snapshots.contains_key(name) && self.snapshots.len() >= 64 {
-            if let Some(oldest) = self.snapshots.keys().next().cloned() {
-                self.snapshots.remove(&oldest);
+        if !self.history.snapshots.contains_key(name) && self.history.snapshots.len() >= 64 {
+            if let Some(oldest) = self.history.snapshots.keys().next().cloned() {
+                self.history.snapshots.remove(&oldest);
             }
         }
         let snap = self.capture_snapshot();
-        self.snapshots.insert(name.to_string(), snap);
+        self.history.snapshots.insert(name.to_string(), snap);
     }
 
     pub fn rollback(&mut self, name: &str) -> Result<(), SceneError> {
-        let snap = self.snapshots.get(name).cloned().ok_or_else(|| {
-            let avail = if self.snapshots.is_empty() {
+        let snap = self.history.snapshots.get(name).cloned().ok_or_else(|| {
+            let avail = if self.history.snapshots.is_empty() {
                 String::new()
             } else {
-                let names: Vec<&str> = self.snapshots.keys().map(String::as_str).collect();
+                let names: Vec<&str> = self.history.snapshots.keys().map(String::as_str).collect();
                 format!(" (existing checkpoints: {})", names.join(", "))
             };
             SceneError::UnknownCheckpoint(name.to_string(), avail)
         })?;
         self.push_undo();
-        self.parts = snap.parts;
-        self.part_groups = snap.part_groups;
-        self.instances = snap.instances;
-        self.scalars = snap.scalars;
-        self.last_modified = snap.last_modified;
-        self.op_counter = snap.op_counter;
+        self.restore_snapshot(snap);
         self.revision += 1;
-        self.unit = snap.unit;
         self.query_notes.clear();
         self.eval_warnings.clear();
         Ok(())
     }
 
     pub fn undo(&mut self) -> Result<(), SceneError> {
-        let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
-        self.parts = snap.parts;
-        self.part_groups = snap.part_groups;
-        self.instances = snap.instances;
-        self.scalars = snap.scalars;
-        self.last_modified = snap.last_modified;
-        self.op_counter = snap.op_counter;
+        let snap = self.history.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
+        self.restore_snapshot(snap);
         self.revision += 1;
-        self.unit = snap.unit;
         self.query_notes.clear();
         self.eval_warnings.clear();
         Ok(())
@@ -818,6 +831,108 @@ impl Scene {
     pub fn next_op(&mut self) -> u32 {
         self.op_counter += 1;
         self.op_counter
+    }
+
+    fn validate_strict_solid(
+        name: &str,
+        kind_label: &str,
+        mesh: &PolyMesh,
+        inv: &MeshInvariants,
+    ) -> Result<(Option<OverlapCheck>, Option<OverlapCheck>), SceneError> {
+        if mesh.faces.is_empty() {
+            let reason = if kind_label == "result" {
+                "empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)".to_string()
+            } else {
+                format!("empty {kind_label}")
+            };
+            return Err(SceneError::InvariantViolation {
+                part: name.to_string(),
+                reason,
+            });
+        }
+        if !inv.watertight
+            || !inv.consistent_winding
+            || inv.non_manifold_edges > 0
+            || inv.non_manifold_verts > 0
+            || inv.nan_verts > 0
+        {
+            let diag = crate::boolean::diagnose_bad_edges(mesh)
+                .map(|d| format!("; {d}"))
+                .unwrap_or_default();
+            return Err(SceneError::InvariantViolation {
+                part: name.to_string(),
+                reason: format!(
+                    "non-manifold {kind_label} (WT={}, CW={}, NM={}, NMV={}, B={}, NaN={}){diag}",
+                    inv.watertight,
+                    inv.consistent_winding,
+                    inv.non_manifold_edges,
+                    inv.non_manifold_verts,
+                    inv.boundary_edges,
+                    inv.nan_verts
+                ),
+            });
+        }
+        if inv.has_negligible_volume() {
+            return Err(SceneError::InvariantViolation {
+                part: name.to_string(),
+                reason: format!(
+                    "zero or negligible volume {kind_label} (vol={:.3e}, vol/area^1.5={:.1e}, minimum {:.0e})",
+                    inv.signed_volume,
+                    inv.compactness(),
+                    crate::invariants::MIN_COMPACTNESS
+                ),
+            });
+        }
+        let overlap = if inv.components > 1 {
+            crate::boolean::check_overlapping_components(mesh)
+        } else {
+            OverlapCheck::Clear
+        };
+        if overlap == OverlapCheck::Overlap {
+            return Err(SceneError::InvariantViolation {
+                part: name.to_string(),
+                reason: format!(
+                    "overlapping/self-intersecting multi-shell {kind_label} ({} components overlap; use union=true or separate instances)",
+                    inv.components
+                ),
+            });
+        }
+        if overlap == OverlapCheck::Unverified {
+            return Err(SceneError::InvariantViolation {
+                part: name.to_string(),
+                reason: format!(
+                    "shell overlap check exceeded its work budget ({} shells too densely interleaved to verify; union or split the part, or run without --strict)",
+                    inv.components
+                ),
+            });
+        }
+        match crate::boolean::check_self_intersections_with_witness(
+            mesh,
+            crate::boolean::SELF_INTERSECTION_BUDGET,
+        ) {
+            (OverlapCheck::Clear, _) => Ok((Some(overlap), Some(OverlapCheck::Clear))),
+            (OverlapCheck::Overlap, witness) => {
+                let loc = witness
+                    .filter(|p| p.is_finite())
+                    .map(|p| {
+                        format!(
+                            " near ({:.3}, {:.3}, {:.3}); reduce bevel/shell/solidify thickness or widen overlap/clearance",
+                            p.x, p.y, p.z
+                        )
+                    })
+                    .unwrap_or_default();
+                Err(SceneError::InvariantViolation {
+                    part: name.to_string(),
+                    reason: format!(
+                        "self-intersecting surface on {kind_label} (faces of one shell pass through each other){loc}"
+                    ),
+                })
+            }
+            (OverlapCheck::Unverified, _) => Err(SceneError::InvariantViolation {
+                part: name.to_string(),
+                reason: "self-intersection check exceeded its work budget (mesh too dense to verify; simplify or run without --strict)".into(),
+            }),
+        }
     }
 
     pub fn set_part(&mut self, name: impl Into<String>, mut mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
@@ -834,99 +949,19 @@ impl Scene {
             mesh.flip_winding();
             inv = MeshInvariants::compute(&mesh);
         }
-        let mut cached_overlap = if inv.components <= 1 {
-            Some(OverlapCheck::Clear)
+        let (cached_overlap, cached_self_ix) = if self.strict_manifold {
+            Self::validate_strict_solid(&name, "result", &mesh, &inv)?
         } else {
-            None
-        };
-        let mut cached_self_ix = None;
-        if self.strict_manifold {
-            if mesh.faces.is_empty() {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: "empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)".into(),
-                });
-            }
-            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
-                let diag = crate::boolean::diagnose_bad_edges(&mesh)
-                    .map(|d| format!("; {d}"))
-                    .unwrap_or_default();
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: format!(
-                        "non-manifold result (WT={}, CW={}, NM={}, B={}, NaN={}){diag}",
-                        inv.watertight,
-                        inv.consistent_winding,
-                        inv.non_manifold_edges,
-                        inv.boundary_edges,
-                        inv.nan_verts
-                    ),
-                });
-            }
-            if inv.has_negligible_volume() {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: format!(
-                        "zero or negligible volume solid (vol={:.3e}, vol/area^1.5={:.1e}, minimum {:.0e})",
-                        inv.signed_volume,
-                        inv.compactness(),
-                        crate::invariants::MIN_COMPACTNESS
-                    ),
-                });
-            }
-            let overlap = if inv.components > 1 {
-                crate::boolean::check_overlapping_components(&mesh)
+            let ov = if inv.components <= 1 {
+                Some(OverlapCheck::Clear)
             } else {
-                OverlapCheck::Clear
+                None
             };
-            if overlap == OverlapCheck::Overlap {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: format!(
-                        "overlapping/self-intersecting multi-shell mesh ({} components overlap; use union=true or separate instances)",
-                        inv.components
-                    ),
-                });
-            }
-            if overlap == OverlapCheck::Unverified {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: format!(
-                        "shell overlap check exceeded its work budget ({} shells too densely interleaved to verify; union or split the part, or run without --strict)",
-                        inv.components
-                    ),
-                });
-            }
-            cached_overlap = Some(overlap);
-            match crate::boolean::check_self_intersections_with_witness(&mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
-                (OverlapCheck::Clear, _) => {
-                    cached_self_ix = Some(OverlapCheck::Clear);
-                }
-                (OverlapCheck::Overlap, witness) => {
-                    let loc = witness
-                        .filter(|p| p.is_finite())
-                        .map(|p| {
-                            format!(
-                                " near ({:.3}, {:.3}, {:.3}); reduce bevel/shell/solidify thickness or widen overlap/clearance",
-                                p.x, p.y, p.z
-                            )
-                        })
-                        .unwrap_or_default();
-                    return Err(SceneError::InvariantViolation {
-                        part: name,
-                        reason: format!("self-intersecting surface (faces of one shell pass through each other){loc}"),
-                    });
-                }
-                (OverlapCheck::Unverified, _) => {
-                    return Err(SceneError::InvariantViolation {
-                        part: name,
-                        reason: "self-intersection check exceeded its work budget (mesh too dense to verify; simplify or run without --strict)".into(),
-                    });
-                }
-            }
-        }
+            (ov, None)
+        };
         self.last_modified = Some(name.clone());
         self.scalars.remove(&name);
+        self.consumed_operands.remove(&name);
         let entry = Arc::new(CachedPart::new(
             Arc::new(mesh),
             inv.clone(),
@@ -938,6 +973,33 @@ impl Scene {
         Ok(inv)
     }
 
+    /// Record that `name` was consumed as a boolean or in-place refinement operand of another part.
+    /// Consumed helper parts are skipped by default in `Scene::lint` unless `include_consumed_helpers` is set.
+    pub fn mark_consumed_operand(&mut self, name: &str) {
+        if self.parts.contains_key(name) {
+            self.consumed_operands.insert(name.to_string());
+        }
+    }
+
+    /// Promote a previously consumed helper back to an active scene part.
+    pub fn unmark_consumed_operand(&mut self, name: &str) {
+        self.consumed_operands.remove(name);
+    }
+
+    /// True if `name` has been consumed as a boolean/refinement operand of a downstream part.
+    pub fn is_consumed_operand(&self, name: &str) -> bool {
+        self.consumed_operands.contains(name)
+    }
+
+    /// Sorted names of parts currently in the scene that were consumed as intermediate helpers.
+    pub fn consumed_helper_names(&self) -> Vec<&str> {
+        self.consumed_operands
+            .iter()
+            .filter(|n| self.parts.contains_key(n.as_str()))
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn last_part_name(&self) -> Option<&str> {
         self.last_modified.as_deref().filter(|n| self.parts.contains_key(*n))
     }
@@ -946,6 +1008,7 @@ impl Scene {
         let removed_part = self.parts.remove(name).is_some();
         let removed_inst = self.instances.remove(name).is_some();
         self.part_groups.remove(name);
+        self.consumed_operands.remove(name);
         if removed_part || removed_inst {
             if self.last_modified.as_deref() == Some(name) {
                 self.last_modified = self.parts.keys().next_back().cloned();
@@ -969,6 +1032,7 @@ impl Scene {
             .join("/");
         let mut found = false;
         if self.parts.contains_key(name) {
+            self.consumed_operands.remove(name);
             if clean.is_empty() {
                 self.part_groups.remove(name);
             } else {
@@ -1021,39 +1085,7 @@ impl Scene {
             inv = MeshInvariants::compute(&proto);
         }
         if self.strict_manifold {
-            if proto.faces.is_empty() {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: "empty instance prototype".into(),
-                });
-            }
-            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: format!(
-                        "non-manifold instance prototype (WT={}, CW={}, NM={}, B={}, NaN={})",
-                        inv.watertight,
-                        inv.consistent_winding,
-                        inv.non_manifold_edges,
-                        inv.boundary_edges,
-                        inv.nan_verts
-                    ),
-                });
-            }
-            if inv.has_negligible_volume() {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: format!("zero or negligible volume instance prototype (vol={:.3e})", inv.signed_volume),
-                });
-            }
-            if let OverlapCheck::Overlap =
-                crate::boolean::check_self_intersections(&proto, crate::boolean::SELF_INTERSECTION_BUDGET)
-            {
-                return Err(SceneError::InvariantViolation {
-                    part: name,
-                    reason: "self-intersecting instance prototype".into(),
-                });
-            }
+            let _ = Self::validate_strict_solid(&name, "instance prototype", &proto, &inv)?;
         }
         let clean_group = group.and_then(|g| {
             let s: String = g
@@ -1516,6 +1548,19 @@ impl Scene {
                             DisplayVolume(dv),
                             DisplayVolume(cur.volume)
                         ));
+                    } else if (0..3).any(|k| {
+                        (cur.bbox_min[k] - old.bbox_min[k]).abs() > 1e-5
+                            || (cur.bbox_max[k] - old.bbox_max[k]).abs() > 1e-5
+                    }) {
+                        diff_parts.push(format!(
+                            "{name}: bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}]",
+                            cur.bbox_min[0],
+                            cur.bbox_min[1],
+                            cur.bbox_min[2],
+                            cur.bbox_max[0],
+                            cur.bbox_max[1],
+                            cur.bbox_max[2],
+                        ));
                     }
                 } else {
                     diff_parts.push(format!("+{name} (vol={})", DisplayVolume(cur.volume)));
@@ -1573,13 +1618,76 @@ impl Scene {
         use crate::spatial::{classify_contact, ContactKind, PartContact};
 
         let mut findings: Vec<LintFinding> = Vec::new();
-        let total_parts = self.parts.len();
-        for (name, entry) in &self.parts {
-            lint_part_invariants(name, &entry.inv, total_parts, opts, &mut findings);
+        let active_parts: Vec<(&String, &Arc<CachedPart>)> = self
+            .parts
+            .iter()
+            .filter(|(name, _)| {
+                opts.include_consumed_helpers || !self.consumed_operands.contains(name.as_str())
+            })
+            .collect();
+        let total_parts = active_parts.len();
+        let total_objs = total_parts + self.instances.len();
+        for &(name, entry) in &active_parts {
+            lint_part_invariants(name, &entry.inv, total_objs, opts, &mut findings);
+            if entry.inv.is_valid_solid() {
+                if entry.overlap_check() == OverlapCheck::Overlap {
+                    findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "OVERLAPPING_SHELLS".into(),
+                        part: name.clone(),
+                        message: format!(
+                            "overlapping multi-shell mesh ({} components overlap; boolean-union or split)",
+                            entry.inv.components
+                        ),
+                    });
+                } else if entry.self_ix_check() == OverlapCheck::Overlap {
+                    findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "SELF_INTERSECTION".into(),
+                        part: name.clone(),
+                        message: "self-intersecting surface (faces of one shell pass through each other)".into(),
+                    });
+                }
+            }
+        }
+        for (inst_name, list) in &self.instances {
+            if let Some(first) = list.first() {
+                let inv = MeshInvariants::compute(&first.mesh);
+                lint_part_invariants(inst_name, &inv, total_objs, opts, &mut findings);
+                if inv.is_valid_solid() {
+                    let overlap = if inv.components > 1 {
+                        crate::boolean::check_overlapping_components(&first.mesh)
+                    } else {
+                        OverlapCheck::Clear
+                    };
+                    if overlap == OverlapCheck::Overlap {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "OVERLAPPING_SHELLS".into(),
+                            part: inst_name.clone(),
+                            message: format!(
+                                "instance prototype has overlapping shells ({} components)",
+                                inv.components
+                            ),
+                        });
+                    } else if crate::boolean::check_self_intersections(
+                        &first.mesh,
+                        crate::boolean::SELF_INTERSECTION_BUDGET,
+                    ) == OverlapCheck::Overlap
+                    {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "SELF_INTERSECTION".into(),
+                            part: inst_name.clone(),
+                            message: "self-intersecting instance prototype".into(),
+                        });
+                    }
+                }
+            }
         }
 
         let mut entries = Vec::with_capacity(total_parts + self.total_instance_count());
-        for (name, part) in &self.parts {
+        for &(name, part) in &active_parts {
             entries.push(ContactMesh {
                 name,
                 source: &part.mesh,
@@ -1595,24 +1703,22 @@ impl Scene {
             let Some(first) = instances.first() else { continue };
             let local = first.mesh.aabb();
             for inst in instances {
-                let mut bounds = Aabb::empty();
-                for x in [local.min.x, local.max.x] {
-                    for y in [local.min.y, local.max.y] {
-                        for z in [local.min.z, local.max.z] {
-                            bounds.include(inst.trs.apply_point(Vec3::new(x, y, z)));
-                        }
-                    }
-                }
                 entries.push(ContactMesh {
                     name: &inst.name,
                     source: &inst.mesh,
                     transform: (!inst.trs.is_identity()).then_some(inst.trs),
-                    bounds,
+                    bounds: inst.trs.transform_aabb(local),
                     transformed: Default::default(),
                 });
             }
         }
-        entries.sort_by(|a, b| a.bounds.min.x.total_cmp(&b.bounds.min.x));
+        entries.sort_by(|a, b| {
+            a.bounds
+                .min
+                .x
+                .total_cmp(&b.bounds.min.x)
+                .then_with(|| a.name.cmp(b.name))
+        });
         let mut scene_bounds = Aabb::empty();
         for entry in &entries {
             scene_bounds.include(entry.bounds.min);
@@ -1623,63 +1729,81 @@ impl Scene {
         let margin = if opts.report_disjoint {
             f64::INFINITY
         } else {
-            opts.contact_tolerance
-                .map_or(opts.grazing_ratio * scene_bounds.size().len().max(1e-9), |t| t.max(1e-12))
+            opts.contact_tolerance.map_or(
+                opts.grazing_ratio * scene_bounds.size().len().max(1e-9),
+                |t| t.max(1e-12),
+            )
         };
-        let mut contacts = Vec::new();
-        // Preserve the previous maximum of 64 choose 2 comparisons on dense scenes.
-        let mut remaining = 2016;
+        let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut incomplete = false;
+        let mut remaining = 4096usize;
         'pairs: for (i, a) in entries.iter().enumerate() {
-            for b in &entries[i + 1..] {
+            for (offset, b) in entries[i + 1..].iter().enumerate() {
                 if b.bounds.min.x > a.bounds.max.x + margin {
                     break;
                 }
+                if !opts.report_disjoint && !a.bounds.overlaps(&b.bounds, margin) {
+                    continue;
+                }
                 if remaining == 0 {
-                    findings.push(LintFinding {
-                        severity: LintSeverity::Warn,
-                        code: "CONTACT_CHECK_INCOMPLETE".into(),
-                        part: "scene".into(),
-                        message: "contact check reached its pair budget; some pairs were not checked".into(),
-                    });
+                    incomplete = true;
                     break 'pairs;
                 }
                 remaining -= 1;
-                if !a.bounds.overlaps(&b.bounds, margin) {
-                    continue;
-                }
-                let (na, nb) = if a.name <= b.name {
-                    (a.name, b.name)
+                let j = i + 1 + offset;
+                if a.name <= b.name {
+                    candidate_pairs.push((i, j));
                 } else {
-                    (b.name, a.name)
-                };
-                let (kind, dist) =
-                    classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio, opts.contact_tolerance);
-                if kind != ContactKind::Disjoint || opts.report_disjoint {
-                    contacts.push(PartContact {
-                        a: na.into(),
-                        b: nb.into(),
-                        kind,
-                        min_distance: dist,
-                    });
-                }
-                match kind {
-                    ContactKind::Intersecting => findings.push(LintFinding {
-                        severity: LintSeverity::Warn,
-                        code: "PART_INTERSECTION".into(),
-                        part: format!("{na}<->{nb}"),
-                        message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
-                    }),
-                    ContactKind::NearGap => findings.push(LintFinding {
-                        severity: LintSeverity::Warn,
-                        code: "GRAZING_GAP".into(),
-                        part: format!("{na}<->{nb}"),
-                        message: format!(
-                            "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
-                        ),
-                    }),
-                    ContactKind::FlushContact | ContactKind::Disjoint => {}
+                    candidate_pairs.push((j, i));
                 }
             }
+        }
+        candidate_pairs.sort_by(|&(i1, j1), &(i2, j2)| {
+            entries[i1]
+                .name
+                .cmp(entries[i2].name)
+                .then_with(|| entries[j1].name.cmp(entries[j2].name))
+        });
+
+        let mut contacts = Vec::new();
+        for (ia, ib) in candidate_pairs {
+            let a = &entries[ia];
+            let b = &entries[ib];
+            let (kind, dist) =
+                classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio, opts.contact_tolerance);
+            if kind != ContactKind::Disjoint || opts.report_disjoint {
+                contacts.push(PartContact {
+                    a: a.name.into(),
+                    b: b.name.into(),
+                    kind,
+                    min_distance: dist,
+                });
+            }
+            match kind {
+                ContactKind::Intersecting => findings.push(LintFinding {
+                    severity: LintSeverity::Warn,
+                    code: "PART_INTERSECTION".into(),
+                    part: format!("{}<->{}", a.name, b.name),
+                    message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
+                }),
+                ContactKind::NearGap => findings.push(LintFinding {
+                    severity: LintSeverity::Warn,
+                    code: "GRAZING_GAP".into(),
+                    part: format!("{}<->{}", a.name, b.name),
+                    message: format!(
+                        "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
+                    ),
+                }),
+                ContactKind::FlushContact | ContactKind::Disjoint => {}
+            }
+        }
+        if incomplete {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "CONTACT_CHECK_INCOMPLETE".into(),
+                part: "scene".into(),
+                message: "contact check reached its pair budget; some pairs were not checked".into(),
+            });
         }
 
         LintReport {
@@ -1737,5 +1861,63 @@ mod tests {
             Some(&OverlapCheck::Overlap),
             "self_ix result should be cached after observe()"
         );
+    }
+
+    #[test]
+    fn linear_operator_invariance_and_scene_lint_hardening() {
+        // 1. Negative-determinant Trs::transform_mesh preserves outward winding & positive signed volume
+        let base = primitives::make_box(2.0, 3.0, 4.0, 1);
+        let refl = Trs {
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [-1.0, 1.0, 1.0],
+        };
+        let reflected = refl.transform_mesh(&base);
+        let inv_refl = MeshInvariants::compute(&reflected);
+        assert!(inv_refl.watertight && inv_refl.consistent_winding);
+        assert!((reflected.signed_volume() - 24.0).abs() < 1e-9);
+
+        // 2. Axis-aligned box wall-thickness extraction (zero-direction ray_hits_aabb NaN safety)
+        //    and ULP-safe interpolated wall_p01 on <100-face meshes
+        let feats = extract_features(&base);
+        let wt = feats.wall_thickness.expect("box should report wall thickness");
+        assert!(wt.min.is_finite() && (wt.min - 2.0).abs() < 1e-4, "wt={wt:?}");
+        assert!(wt.p01 >= wt.min && wt.p01 <= wt.median && (wt.median - 3.0).abs() < 1e-4);
+
+        // 3. Micrometer-scale GLB/STL/OBJ import round-trip without weld collapse
+        let um_box = primitives::make_box(50.0, 40.0, 30.0, 1);
+        let glb = crate::export::write_glb_bytes_with_unit(&um_box, true, Unit::Micrometer).unwrap();
+        let re_glb = crate::import::read_glb_bytes(&glb).unwrap();
+        let inv_glb = MeshInvariants::compute(&re_glb);
+        let expected_m3 = 50e-6 * 40e-6 * 30e-6;
+        assert!(inv_glb.watertight && ((inv_glb.volume - expected_m3) / expected_m3).abs() < 1e-3);
+
+        let tiny_m = primitives::make_box(5e-5, 4e-5, 3e-5, 1);
+        let stl = crate::export::write_stl_binary_bytes(&tiny_m).unwrap();
+        let re_stl = crate::import::read_stl_bytes(&stl).unwrap();
+        let inv_stl = MeshInvariants::compute(&re_stl);
+        assert!(inv_stl.watertight && ((inv_stl.volume - expected_m3) / expected_m3).abs() < 1e-3);
+
+        // 4. Rigid move emits bbox delta in observe().diff
+        let mut s = Scene::new();
+        s.add_box("b", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+        let prev = s.invariants_map();
+        s.transform("b", Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::splat(1.0))
+            .unwrap();
+        let obs = s.observe(0.1, Some(&prev));
+        assert!(obs.diff.contains("b: bbox="), "diff={}", obs.diff);
+
+        // 5. Scene::lint catches non-strict SELF_INTERSECTION
+        let mut s_self = Scene::new();
+        let mut bad_m = primitives::make_box(2.0, 2.0, 2.0, 1);
+        let c = bad_m
+            .verts
+            .iter()
+            .position(|v| v.x > 0.0 && v.y > 0.0 && v.z > 0.0)
+            .unwrap();
+        bad_m.verts[c] = Vec3::new(-3.0, -3.0, -0.2);
+        s_self.set_part("self_ix", bad_m).unwrap();
+        let rep_self = s_self.lint(crate::invariants::LintOptions::default());
+        assert!(rep_self.findings.iter().any(|f| f.code == "SELF_INTERSECTION"));
     }
 }

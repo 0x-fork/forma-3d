@@ -224,6 +224,13 @@ function multiPartSingleExportNote(session, part, isScene) {
   return `NOTE: exported last part '${last}' only (parts=${count}); pass scene=true for all parts`;
 }
 
+function consumedHelperExportNote(session, isScene) {
+  if (!isScene) return null;
+  const helpers = session.syncStatus().consumed_helpers;
+  if (!Array.isArray(helpers) || helpers.length === 0) return null;
+  return `note: scene includes ${helpers.length} consumed helper(s) [${helpers.join(", ")}]; prefix with '_' or del() to omit`;
+}
+
 async function preloadLocalAssets(session, code) {
   const re = /\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
   const seen = new Set();
@@ -278,6 +285,8 @@ async function handleToolCall(engine, session, name, args) {
       }
       const note = multiPartSingleExportNote(session, part, isScene);
       if (note) lines.push(note);
+      const helperNote = consumedHelperExportNote(session, isScene);
+      if (helperNote) lines.push(helperNote);
       return [false, lines.join("\n"), pngs];
     }
     if (name === "inspect") {
@@ -318,6 +327,8 @@ async function handleToolCall(engine, session, name, args) {
       }
       const note = multiPartSingleExportNote(session, part, isScene);
       if (note) lines.push(note);
+      const helperNote = consumedHelperExportNote(session, isScene);
+      if (helperNote) lines.push(helperNote);
       return [false, lines.join("\n"), pngs];
     }
     return [true, `ERR: unknown tool '${name}' (valid: eval, inspect, tx, export)`, []];

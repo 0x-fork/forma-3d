@@ -8,9 +8,63 @@
 pub mod compact;
 pub mod pipeline;
 
-use forma_core::{Observation, Scene};
+use forma_core::{Observation, Scene, SceneError};
+use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+/// Typed error returned by `eval_script_typed`, eliminating string-sniffing at CLI/server boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LangError {
+    InvariantViolation {
+        context: String,
+        part: String,
+        reason: String,
+    },
+    Message(String),
+}
+
+impl LangError {
+    pub fn from_scene(context: impl Into<String>, err: SceneError) -> Self {
+        let context = context.into();
+        match err {
+            SceneError::InvariantViolation { part, reason } => Self::InvariantViolation {
+                context,
+                part,
+                reason,
+            },
+            other => Self::Message(format!("{context}: {other}")),
+        }
+    }
+
+    pub fn is_invariant_violation(&self) -> bool {
+        matches!(self, Self::InvariantViolation { .. })
+    }
+}
+
+impl fmt::Display for LangError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvariantViolation {
+                context,
+                part,
+                reason,
+            } => write!(
+                f,
+                "{context}: invariant violation on '{part}': {reason} (auto-rolled back)"
+            ),
+            Self::Message(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LangError {}
+
+impl From<String> for LangError {
+    fn from(s: String) -> Self {
+        Self::Message(s)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -31,7 +85,17 @@ impl Dialect {
 /// Evaluate a script in the chosen dialect against a Scene, returning a compact Observation.
 /// On any error, the Scene is automatically rolled back to its pre-eval state (transactional!).
 pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Observation, String> {
-    eval_script_with_unit(scene, dialect, src, None)
+    eval_script_typed(scene, dialect, src).map_err(|e| e.to_string())
+}
+
+/// Typed variant of [`eval_script`] returning [`LangError`] so callers can distinguish
+/// strict invariant violations without substring sniffing.
+pub fn eval_script_typed(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+) -> Result<Observation, LangError> {
+    eval_script_with_unit_typed(scene, dialect, src, None)
 }
 
 /// Apply an optional starting unit inside the same undo/rollback boundary as the script.
@@ -41,33 +105,45 @@ pub fn eval_script_with_unit(
     src: &str,
     unit: Option<forma_core::Unit>,
 ) -> Result<Observation, String> {
+    eval_script_with_unit_typed(scene, dialect, src, unit).map_err(|e| e.to_string())
+}
+
+/// Typed variant of [`eval_script_with_unit`] using `Scene::with_transaction`.
+pub fn eval_script_with_unit_typed(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    unit: Option<forma_core::Unit>,
+) -> Result<Observation, LangError> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let prev = scene.invariants_map();
-    let tx = scene.begin_transaction();
-    if let Some(unit) = unit {
-        scene.unit = unit;
-    }
-    scene.take_notes();
-    scene.take_warnings();
-    let res = match dialect {
-        Dialect::Pipe => pipeline::eval_pipe(scene, src),
-        Dialect::Compact => compact::eval_compact(scene, src),
-    };
-    match res {
-        Ok(()) => {
-            scene.commit_transaction(tx);
-            #[cfg(not(target_arch = "wasm32"))]
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            #[cfg(target_arch = "wasm32")]
-            let ms = 0.0;
-            Ok(scene.observe(ms, Some(&prev)))
+    scene.with_transaction(|sc| {
+        if let Some(unit) = unit {
+            sc.unit = unit;
         }
-        Err(err) => {
-            scene.abort_transaction(tx);
-            Err(err)
+        sc.take_notes();
+        sc.take_warnings();
+        match dialect {
+            Dialect::Pipe => pipeline::eval_pipe_typed(sc, src),
+            Dialect::Compact => compact::eval_compact(sc, src).map_err(|e| {
+                if is_invariant_violation_err(&e) {
+                    LangError::InvariantViolation {
+                        context: String::new(),
+                        part: String::new(),
+                        reason: e,
+                    }
+                } else {
+                    LangError::Message(e)
+                }
+            }),
         }
-    }
+    })?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let ms = 0.0;
+    Ok(scene.observe(ms, Some(&prev)))
 }
 
 /// Returns true when an `eval_script` error string originated from a strict manifold/invariant

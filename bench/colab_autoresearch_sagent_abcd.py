@@ -364,25 +364,29 @@ def run_track_b(mcp_bin: Path, enc) -> Dict[str, Any]:
 
     # 12-case Error-Scent & Actionable Recovery Battery
     scent_cases = [
-        ("typo_kwarg_box", "eval", {"code": "p = box(1, 1, 1, widht=2)"}, ["widht", "width"]),
-        ("typo_kwarg_bevel", "eval", {"code": "p = box(1,1,1) | bevel(vertical, 0.1, wdth=0.2)"}, ["wdth", "width"]),
-        ("unknown_kwarg", "eval", {"code": "p = box(1, 1, 1, bogus=9)"}, ["unknown", "bogus"]),
-        ("unknown_part_inspect", "inspect", {"part": "ghost_part"}, ["unknown part", "ghost_part"]),
-        ("unknown_topic", "inspect", {"topic": "fluid_sim"}, ["unknown", "deform"]),
-        ("unknown_tx", "tx", {"action": "rebase"}, ["unknown tx", "checkpoint"]),
-        ("missing_export_path", "export", {}, ["missing", "path"]),
-        ("bad_view_name", "export", {"path": "/tmp/x.png", "view": "diagonal_bottom"}, ["ERR"]),
-        ("bad_eval_out", "eval", {"code": "p = box(1,1,1)", "out": [""]}, ["out", "non-empty"]),
-        ("empty_cut_strict", "eval", {"code": "p = box(1,1,1) | cut(box(10,10,10))", "strict": True}, ["empty", "rolled back"]),
-        ("neg_dims_box", "eval", {"code": "p = box(-1, 2, 2)", "strict": True}, ["positive"]),
-        ("unknown_tool", "sculpt_clay", {}, ["unknown tool", "eval, inspect, tx, export"]),
+        ("typo_kwarg_box", [("eval", {"code": "p = box(1, 1, 1, widht=2)"})], ["widht", "width"]),
+        ("typo_kwarg_bevel", [("eval", {"code": "p = box(1,1,1) | bevel(vertical, 0.1, wdth=0.2)"})], ["wdth", "width"]),
+        ("unknown_kwarg", [("eval", {"code": "p = box(1, 1, 1, bogus=9)"})], ["unknown", "bogus"]),
+        ("unknown_part_inspect", [("inspect", {"part": "ghost_part"})], ["unknown part", "ghost_part"]),
+        ("unknown_topic", [("inspect", {"topic": "fluid_sim"})], ["unknown", "deform"]),
+        ("unknown_tx", [("tx", {"action": "rebase"})], ["unknown tx", "checkpoint"]),
+        ("missing_export_path", [("export", {})], ["missing", "path"]),
+        (
+            "bad_view_name",
+            [("eval", {"code": "p = box(1,1,1)"}), ("export", {"path": "/tmp/x.png", "view": "diagonal_bottom"})],
+            ["unknown render view", "diagonal_bottom"],
+        ),
+        ("bad_eval_out", [("eval", {"code": "p = box(1,1,1)", "out": [""]})], ["out", "non-empty"]),
+        ("empty_cut_strict", [("eval", {"code": "p = box(1,1,1) | cut(box(10,10,10))", "strict": True})], ["empty", "rolled back"]),
+        ("neg_dims_box", [("eval", {"code": "p = box(-1, 2, 2)", "strict": True})], ["positive"]),
+        ("unknown_tool", [("sculpt_clay", {})], ["unknown tool", "eval, inspect, tx, export"]),
     ]
 
     passed_scent = 0
     case_results = []
-    for cid, tool, args, expected_substrings in scent_cases:
-        resps, _ = run_mcp_session(mcp_bin, [(tool, args)])
-        res = resps[0]["result"]
+    for cid, calls, expected_substrings in scent_cases:
+        resps, _ = run_mcp_session(mcp_bin, calls)
+        res = resps[-1]["result"]
         txt = res["content"][0]["text"]
         is_err = bool(res.get("isError", False))
         hits = [s for s in expected_substrings if s.lower() in txt.lower()]
@@ -576,15 +580,28 @@ def extract_geom_features(forma_bin: Path, script: str, multi_part: bool = False
             if p.get("faces", 0) == 6 and p.get("verts", 0) == 8 and len(parts) == 1:
                 raw_box_flag = True
 
-        # Parse clearance query if present in text
+        # Query contact graph via `forma lint --json` so deep interpenetration is distinguished
+        # from flush surface contact (both report min_dist=0.0 in `clearance()`).
+        has_part_intersection = False
         min_clearance = None
-        for ln in obs.get("text", "").splitlines():
-            m = re.search(r"clearance\([^)]+\):\s*CLEAR min_dist=([0-9.]+)", ln)
-            if m:
-                d = float(m.group(1))
-                min_clearance = d if min_clearance is None else min(min_clearance, d)
-            elif "INTERSECTING" in ln and "clearance(" in ln:
-                min_clearance = 0.0
+        pl = subprocess.run([str(forma_bin), "lint", "--no-strict", "--json"], input=script, capture_output=True, text=True, timeout=30)
+        if pl.returncode == 0:
+            try:
+                lint_rep = json.loads(pl.stdout)
+                for c in lint_rep.get("contacts", []):
+                    if c.get("kind") == "INTERSECTING":
+                        has_part_intersection = True
+                    elif c.get("kind") == "NEAR_GAP":
+                        d = float(c.get("min_distance", 0.0))
+                        min_clearance = d if min_clearance is None else min(min_clearance, d)
+            except Exception:
+                pass
+        if min_clearance is None:
+            for ln in obs.get("text", "").splitlines():
+                m = re.search(r"clearance\([^)]+\):\s*CLEAR min_dist=([0-9.]+)", ln)
+                if m:
+                    d = float(m.group(1))
+                    min_clearance = d if min_clearance is None else min(min_clearance, d)
 
         return {
             "ok": True,
@@ -596,6 +613,7 @@ def extract_geom_features(forma_bin: Path, script: str, multi_part: bool = False
             "min_wall_proxy": min_wall_proxy,
             "max_aspect": max_aspect,
             "raw_box_flag": raw_box_flag,
+            "has_part_intersection": has_part_intersection,
             "min_clearance": min_clearance,
         }
 
@@ -646,6 +664,8 @@ def run_track_d(forma_bin: Path) -> Dict[str, Any]:
         if f["max_aspect"] > params["aspect_max"]:
             return True
         if f["raw_box_flag"] and params["flag_raw_box"] > 0.5:
+            return True
+        if f.get("has_part_intersection"):
             return True
         mc = f.get("min_clearance")
         if mc is not None and 0.0 < mc < params["grazing_max"]:

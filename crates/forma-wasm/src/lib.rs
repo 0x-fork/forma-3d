@@ -379,6 +379,7 @@ pub extern "C" fn forma_session_sync_status(id: u32) -> u32 {
             "parts": scene.part_names().len(),
             "last_part": scene.last_part_name(),
             "text": scene.sync_status(false).unwrap_or_default(),
+            "consumed_helpers": scene.consumed_helper_names(),
         })
         .to_string();
         s.set_ok_str(payload)

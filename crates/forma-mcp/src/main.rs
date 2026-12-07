@@ -22,14 +22,6 @@ struct ToolCallResult {
 }
 
 impl ToolCallResult {
-    fn ok(text: impl Into<String>) -> Self {
-        Self {
-            is_error: false,
-            text: text.into(),
-            png_blocks: Vec::new(),
-        }
-    }
-
     fn ok_with_pngs(text: impl Into<String>, png_blocks: Vec<Vec<u8>>) -> Self {
         Self {
             is_error: false,
@@ -314,27 +306,65 @@ fn multi_part_single_export_note(scene: &Scene, part: Option<&str>, is_scene: bo
     ))
 }
 
+fn consumed_helper_export_note(scene: &Scene, is_scene: bool) -> Option<String> {
+    if !is_scene {
+        return None;
+    }
+    let helpers = scene.consumed_helper_names();
+    if helpers.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "note: scene includes {} consumed helper(s) [{}]; prefix with '_' or del() to omit",
+        helpers.len(),
+        helpers.join(", ")
+    ))
+}
+
+struct ToolOk {
+    text: String,
+    png_blocks: Vec<Vec<u8>>,
+}
+
+impl ToolOk {
+    fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            png_blocks: Vec::new(),
+        }
+    }
+
+    fn with_pngs(text: impl Into<String>, png_blocks: Vec<Vec<u8>>) -> Self {
+        Self {
+            text: text.into(),
+            png_blocks,
+        }
+    }
+}
+
 fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResult {
+    match handle_tool_call_result(scene, name, args) {
+        Ok(ok) => ToolCallResult::ok_with_pngs(ok.text, ok.png_blocks),
+        Err(msg) => ToolCallResult::err(msg),
+    }
+}
+
+fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Result<ToolOk, String> {
     match name {
         "eval" => {
-            let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
-                return ToolCallResult::err("ERR: missing 'code' string");
-            };
-            let out_paths = match collect_eval_out_paths(args) {
-                Ok(p) => p,
-                Err(e) => return ToolCallResult::err(e),
-            };
+            let code = args
+                .get("code")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "ERR: missing 'code' string".to_string())?;
+            let out_paths = collect_eval_out_paths(args)?;
             scene.strict_manifold = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
-            let obs = match eval_script(scene, Dialect::Pipe, code) {
-                Ok(obs) => obs,
-                Err(e) => return ToolCallResult::err(format!("ERR: {e}")),
-            };
+            let obs = eval_script(scene, Dialect::Pipe, code).map_err(|e| format!("ERR: {e}"))?;
             let mut lines = vec![obs.text];
             if let Some(crit) = scene.lint(forma_core::LintOptions::default()).critique_text() {
                 lines.push(crit);
             }
             if out_paths.is_empty() {
-                return ToolCallResult::ok(lines.join("\n"));
+                return Ok(ToolOk::text(lines.join("\n")));
             }
             let part = args
                 .get("part")
@@ -364,14 +394,17 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                             "ERR: export '{p}' failed after eval succeeded (scene at r{}): {detail}",
                             scene.revision()
                         ));
-                        return ToolCallResult::err(lines.join("\n"));
+                        return Err(lines.join("\n"));
                     }
                 }
             }
             if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
                 lines.push(note);
             }
-            ToolCallResult::ok_with_pngs(lines.join("\n"), pngs)
+            if let Some(note) = consumed_helper_export_note(scene, is_scene) {
+                lines.push(note);
+            }
+            Ok(ToolOk::with_pngs(lines.join("\n"), pngs))
         }
         "inspect" => {
             if let Some(topic) = args
@@ -380,29 +413,24 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match spec_topic(topic) {
-                    Ok(s) => ToolCallResult::ok(s),
-                    Err(e) => ToolCallResult::err(format!("ERR: {e}")),
-                }
+                spec_topic(topic)
+                    .map(ToolOk::text)
+                    .map_err(|e| format!("ERR: {e}"))
             } else if args.get("lint").and_then(|v| v.as_bool()).unwrap_or(false) {
                 let rep = scene.lint(forma_core::LintOptions::default());
-                ToolCallResult::ok(rep.full_text())
+                Ok(ToolOk::text(rep.full_text()))
             } else if let Some(part) = args
                 .get("part")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match scene.observe_part(part) {
-                    Ok(mut text) => {
-                        if let Ok((name, feats)) = scene.features(Some(part)) {
-                            text.push('\n');
-                            text.push_str(&feats.summary(name, scene.unit));
-                        }
-                        ToolCallResult::ok(text)
-                    }
-                    Err(e) => ToolCallResult::err(format!("ERR: {e}")),
+                let mut text = scene.observe_part(part).map_err(|e| format!("ERR: {e}"))?;
+                if let Ok((name, feats)) = scene.features(Some(part)) {
+                    text.push('\n');
+                    text.push_str(&feats.summary(name, scene.unit));
                 }
+                Ok(ToolOk::text(text))
             } else {
                 let mut text = scene.observe(0.0, None).text;
                 if !text.contains("\nsync: ") {
@@ -411,47 +439,43 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                         text.push_str(&sync);
                     }
                 }
-                ToolCallResult::ok(text)
+                Ok(ToolOk::text(text))
             }
         }
         "tx" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("default");
-            let res: Result<String, String> = match action {
+            let msg = match action {
                 "checkpoint" => {
                     scene.checkpoint(tag);
-                    Ok(format!(
+                    format!(
                         "OK checkpoint '{tag}' saved (parts={}, rev=r{})",
                         scene.part_names().len(),
                         scene.revision()
-                    ))
+                    )
                 }
                 "rollback" => scene
                     .rollback(tag)
                     .map(|_| format!("OK rolled back to '{tag}'\n{}", scene.observe(0.0, None).text))
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| format!("ERR: {e}"))?,
                 "undo" => scene
                     .undo()
                     .map(|_| format!("OK undo\n{}", scene.observe(0.0, None).text))
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| format!("ERR: {e}"))?,
                 "reset" => {
                     *scene = Scene::new();
-                    Ok("OK scene reset".into())
+                    "OK scene reset".into()
                 }
-                _ => Err(format!(
-                    "unknown tx action '{action}' (valid: checkpoint, rollback, undo, reset)"
-                )),
+                _ => {
+                    return Err(format!(
+                        "ERR: unknown tx action '{action}' (valid: checkpoint, rollback, undo, reset)"
+                    ))
+                }
             };
-            match res {
-                Ok(msg) => ToolCallResult::ok(msg),
-                Err(e) => ToolCallResult::err(format!("ERR: {e}")),
-            }
+            Ok(ToolOk::text(msg))
         }
         "export" => {
-            let paths = match collect_export_paths(args) {
-                Ok(p) => p,
-                Err(e) => return ToolCallResult::err(e),
-            };
+            let paths = collect_export_paths(args)?;
             let part = args
                 .get("part")
                 .and_then(|v| v.as_str())
@@ -466,25 +490,24 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 .filter(|s| !s.is_empty())
                 .unwrap_or("quad");
 
-            let mut messages = Vec::with_capacity(paths.len() + 1);
+            let mut messages = Vec::with_capacity(paths.len() + 2);
             let mut pngs = Vec::new();
             for p in &paths {
-                match export_single_path(scene, p, part, is_scene, size, view) {
-                    Ok((msg, maybe_png)) => {
-                        messages.push(msg);
-                        if let Some(bytes) = maybe_png {
-                            pngs.push(bytes);
-                        }
-                    }
-                    Err(e) => return ToolCallResult::err(e),
+                let (msg, maybe_png) = export_single_path(scene, p, part, is_scene, size, view)?;
+                messages.push(msg);
+                if let Some(bytes) = maybe_png {
+                    pngs.push(bytes);
                 }
             }
             if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
                 messages.push(note);
             }
-            ToolCallResult::ok_with_pngs(messages.join("\n"), pngs)
+            if let Some(note) = consumed_helper_export_note(scene, is_scene) {
+                messages.push(note);
+            }
+            Ok(ToolOk::with_pngs(messages.join("\n"), pngs))
         }
-        other => ToolCallResult::err(format!(
+        other => Err(format!(
             "ERR: unknown tool '{other}' (valid: eval, inspect, tx, export)"
         )),
     }

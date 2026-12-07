@@ -669,6 +669,41 @@ struct Parser<'a> {
     macros: HashMap<String, MacroDef>,
     last_stmt_bare_selector: Option<(usize, String, String)>,
     pending_group: Option<String>,
+    bool_read_depth: usize,
+    consumed_reads: Vec<String>,
+    refined_reads: Vec<String>,
+    invariant_err: Option<crate::LangError>,
+}
+
+#[inline]
+fn is_boolean_op(name: &str) -> bool {
+    matches!(name, "add" | "union" | "cut" | "sub" | "diff" | "intersect")
+}
+
+#[inline]
+fn is_inplace_refinement_op(name: &str) -> bool {
+    matches!(
+        name,
+        "bevel"
+            | "shell"
+            | "extrude"
+            | "inset"
+            | "subsurf"
+            | "subdiv"
+            | "mat"
+            | "material"
+            | "color"
+            | "decimate"
+            | "lod"
+            | "smooth"
+            | "flat"
+            | "solidify"
+            | "deform"
+            | "unwrap"
+            | "uv"
+            | "remesh"
+            | "bisect"
+    )
 }
 
 impl<'a> Parser<'a> {
@@ -736,10 +771,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn map_scene_err(&mut self, ctx: &str, err: forma_core::SceneError) -> String {
+        let typed = crate::LangError::from_scene(ctx, err);
+        let msg = typed.to_string();
+        if typed.is_invariant_violation() {
+            self.invariant_err = Some(typed);
+        }
+        msg
+    }
+
     fn parse_stmt(&mut self) -> Result<(), String> {
         let stmt_line = self.line();
         self.last_stmt_bare_selector = None;
         self.pending_group = None;
+        self.consumed_reads.clear();
+        self.refined_reads.clear();
         // Check `def name(p1, p2=default) = expr`
         if matches!(self.peek(), Tok::Ident(s) if s == "def")
             && !matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Eq))
@@ -772,13 +818,29 @@ impl<'a> Parser<'a> {
                 let stored_val = match val {
                     Val::Mesh(m) => {
                         if !name.starts_with('_') {
+                            let ctx = format!("line {stmt_line}");
                             self.scene
                                 .set_part(name.clone(), m)
-                                .map_err(|e| format!("line {stmt_line}: {e}"))?;
+                                .map_err(|e| self.map_scene_err(&ctx, e))?;
                             if let Some(grp) = self.pending_group.take() {
                                 self.scene
                                     .set_part_group(&name, grp)
-                                    .map_err(|e| format!("line {stmt_line}: {e}"))?;
+                                    .map_err(|e| self.map_scene_err(&ctx, e))?;
+                            }
+                            for consumed in std::mem::take(&mut self.consumed_reads) {
+                                if consumed != name {
+                                    self.scene.mark_consumed_operand(&consumed);
+                                }
+                            }
+                            let dst_bb = self.scene.get_part(&name).ok().map(|p| p.aabb());
+                            for refined in std::mem::take(&mut self.refined_reads) {
+                                if refined != name {
+                                    if let (Some(dbb), Ok(src)) = (dst_bb, self.scene.get_part(&refined)) {
+                                        if dbb.is_valid() && src.aabb().overlaps(&dbb, 0.0) {
+                                            self.scene.mark_consumed_operand(&refined);
+                                        }
+                                    }
+                                }
                             }
                             // Keep Parser::vars synced with the winding-corrected mesh stored in Scene.
                             Val::Mesh(
@@ -805,12 +867,30 @@ impl<'a> Parser<'a> {
             }
         }
         let val = self.parse_pipe()?;
+        let pending_consumed = std::mem::take(&mut self.consumed_reads);
+        let pending_refined = std::mem::take(&mut self.refined_reads);
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
         if let Val::Mesh(m) = val {
             if self.scene.part_names().is_empty() {
+                let ctx = format!("line {stmt_line}");
                 self.scene
                     .set_part("result", m)
-                    .map_err(|e| format!("line {stmt_line}: {e}"))?;
+                    .map_err(|e| self.map_scene_err(&ctx, e))?;
+                for consumed in pending_consumed {
+                    if consumed != "result" {
+                        self.scene.mark_consumed_operand(&consumed);
+                    }
+                }
+                let dst_bb = self.scene.get_part("result").ok().map(|p| p.aabb());
+                for refined in pending_refined {
+                    if refined != "result" {
+                        if let (Some(dbb), Ok(src)) = (dst_bb, self.scene.get_part(&refined)) {
+                            if dbb.is_valid() && src.aabb().overlaps(&dbb, 0.0) {
+                                self.scene.mark_consumed_operand(&refined);
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -940,7 +1020,19 @@ impl<'a> Parser<'a> {
     fn parse_pipe(&mut self) -> Result<Val, String> {
         self.enter()?;
         let res = (|| {
+            let head_start = self.pos;
             let mut cur = self.parse_add()?;
+            let head_ident = if self.pos == head_start + 1 {
+                if let Tok::Ident(ref id) = self.toks[head_start].0 {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut used_bool_op = false;
+            let mut used_refine_op = false;
             while matches!(self.peek(), Tok::Pipe) {
                 self.bump();
                 let line = self.line();
@@ -948,10 +1040,31 @@ impl<'a> Parser<'a> {
                     Tok::Ident(s) => s,
                     other => return Err(format!("line {line}: expected op name after '|', got {}", other.describe())),
                 };
-                let (pos_args, kw_args) = self.parse_call_args()?;
+                let is_bool = is_boolean_op(&op_name);
+                if is_inplace_refinement_op(&op_name) {
+                    used_refine_op = true;
+                }
+                if is_bool {
+                    self.bool_read_depth += 1;
+                }
+                let args_res = self.parse_call_args();
+                if is_bool {
+                    self.bool_read_depth = self.bool_read_depth.saturating_sub(1);
+                    used_bool_op = true;
+                }
+                let (pos_args, kw_args) = args_res?;
                 let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
                 let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
                 cur = Val::Mesh(next_mesh);
+            }
+            if let Some(id) = head_ident {
+                if self.scene.get_part(&id).is_ok() {
+                    if used_bool_op {
+                        self.consumed_reads.push(id);
+                    } else if used_refine_op {
+                        self.refined_reads.push(id);
+                    }
+                }
             }
             Ok(cur)
         })();
@@ -1051,7 +1164,22 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(id) => {
                 if matches!(self.peek(), Tok::LParen) {
-                    let (pos_args, kw_args, arg_names) = self.parse_call_args_named()?;
+                    let is_bool = is_boolean_op(&id);
+                    if is_bool {
+                        self.bool_read_depth += 1;
+                    }
+                    let args_res = self.parse_call_args_named();
+                    if is_bool {
+                        self.bool_read_depth = self.bool_read_depth.saturating_sub(1);
+                    }
+                    let (pos_args, kw_args, arg_names) = args_res?;
+                    if is_inplace_refinement_op(&id) {
+                        if let Some(Some(src_name)) = arg_names.pos.first() {
+                            if self.scene.get_part(src_name).is_ok() {
+                                self.refined_reads.push(src_name.clone());
+                            }
+                        }
+                    }
                     return self.eval_call(&id, pos_args, kw_args, &arg_names, line);
                 }
                 match id.as_str() {
@@ -1060,8 +1188,14 @@ impl<'a> Parser<'a> {
                     "pi" | "PI" => Ok(Val::Num(PI)),
                     _ => {
                         if let Some(v) = self.vars.get(&id) {
+                            if self.bool_read_depth > 0 && self.scene.get_part(&id).is_ok() {
+                                self.consumed_reads.push(id.clone());
+                            }
                             Ok(v.clone())
                         } else if let Ok(m) = self.scene.get_part(&id) {
+                            if self.bool_read_depth > 0 {
+                                self.consumed_reads.push(id.clone());
+                            }
                             Ok(Val::Mesh((**m).clone()))
                         } else if is_bare_selector_kw(id.as_str()) {
                             Ok(Val::Str(id))
@@ -1687,7 +1821,7 @@ impl<'a> Parser<'a> {
                 let added = self
                     .scene
                     .add_instances(inst_name, proto, transforms, grp)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
+                    .map_err(|e| self.map_scene_err(&ctx, e))?;
                 return Ok(Val::Num(added as f64));
             }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), bevel(nut, top_rim, 0.1)
@@ -1967,7 +2101,7 @@ impl<'a> Parser<'a> {
                     for (part, mesh) in parts {
                         if let Err(err) = self.scene.set_part(part.clone(), mesh) {
                             self.scene.abort_transaction(tx);
-                            return Err(format!("{ctx}: {err}"));
+                            return Err(self.map_scene_err(&ctx, err));
                         }
                         self.vars.remove(&part);
                     }
@@ -2490,7 +2624,11 @@ impl<'a> Parser<'a> {
 }
 
 pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
-    let toks = tokenize(src)?;
+    eval_pipe_typed(scene, src).map_err(|e| e.to_string())
+}
+
+pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangError> {
+    let toks = tokenize(src).map_err(crate::LangError::Message)?;
     let mut vars = HashMap::new();
     for (k, &v) in scene.scalars() {
         vars.insert(k.clone(), Val::Num(v));
@@ -2508,6 +2646,10 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         macros: HashMap::new(),
         last_stmt_bare_selector: None,
         pending_group: None,
+        bool_read_depth: 0,
+        consumed_reads: Vec::new(),
+        refined_reads: Vec::new(),
+        invariant_err: None,
     };
-    p.run()
+    p.run().map_err(|msg| p.invariant_err.take().unwrap_or(crate::LangError::Message(msg)))
 }

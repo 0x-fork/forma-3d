@@ -12,8 +12,8 @@ pub mod units;
 
 pub use bvh::{BvhTri, ClosestPointHit, RayHit, TriBvh};
 pub use dfm::{
-    audit_mesh, audit_scene, DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, FaceSeverity,
-    PrintStats,
+    audit_mesh, audit_scene, CompactDfmIssue, CompactDfmReport, DfmCheckStatus, DfmIssue,
+    DfmOptions, DfmReport, FaceSeverity, PrintStats, SummaryDfmReport,
 };
 pub use export_3mf::{
     export_3mf_bytes, export_3mf_scene_bytes, export_step_mm_bytes, export_step_scaled_mm_bytes,
@@ -44,6 +44,15 @@ use std::io::Read;
 use std::path::Path;
 
 pub const DEFAULT_PRINTER_ID: &str = "bambu_p1s";
+
+/// Canonical length unit written inside exported file coordinates for a given format extension.
+/// glTF 2.0 (`.glb`/`.gltf`) is metres by specification; slicer/CAD formats (`.3mf`/`.step`/`.stl`/`.obj`) are millimetres.
+pub fn export_format_output_unit(ext: &str) -> &'static str {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "glb" | "gltf" => "m",
+        _ => "mm",
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PrintError {

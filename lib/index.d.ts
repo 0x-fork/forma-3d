@@ -31,6 +31,7 @@ export interface FormaSyncStatus {
   parts: number;
   last_part: string | null;
   text: string;
+  consumed_helpers?: string[];
 }
 
 export interface FormaLintFinding {

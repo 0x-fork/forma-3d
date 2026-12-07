@@ -1096,23 +1096,33 @@ struct RayTri {
 }
 
 #[inline]
-fn ray_hits_aabb(orig: Vec3, inv_dir: Vec3, aabb: &Aabb, t_max: f64) -> bool {
-    let tx1 = (aabb.min.x - orig.x) * inv_dir.x;
-    let tx2 = (aabb.max.x - orig.x) * inv_dir.x;
-    let mut tmin = tx1.min(tx2);
-    let mut tmax = tx1.max(tx2);
-
-    let ty1 = (aabb.min.y - orig.y) * inv_dir.y;
-    let ty2 = (aabb.max.y - orig.y) * inv_dir.y;
-    tmin = tmin.max(ty1.min(ty2));
-    tmax = tmax.min(ty1.max(ty2));
-
-    let tz1 = (aabb.min.z - orig.z) * inv_dir.z;
-    let tz2 = (aabb.max.z - orig.z) * inv_dir.z;
-    tmin = tmin.max(tz1.min(tz2));
-    tmax = tmax.min(tz1.max(tz2));
-
-    tmax >= tmin.max(0.0) && tmin <= t_max
+fn ray_hits_aabb(orig: Vec3, dir: Vec3, aabb: &Aabb, t_max: f64) -> bool {
+    let mut tmin = 0.0f64;
+    let mut tmax = t_max;
+    for (o, d, bmin, bmax) in [
+        (orig.x, dir.x, aabb.min.x, aabb.max.x),
+        (orig.y, dir.y, aabb.min.y, aabb.max.y),
+        (orig.z, dir.z, aabb.min.z, aabb.max.z),
+    ] {
+        if d.abs() < 1e-15 {
+            if o < bmin || o > bmax {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (bmin - o) * inv;
+            let mut t2 = (bmax - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[inline]
@@ -1226,16 +1236,11 @@ fn estimate_wall_thickness(
         let fn0 = face_n[fi];
         let dir = -fn0;
         let orig = face_c[fi] + dir * eps;
-        let inv_dir = Vec3::new(
-            if dir.x.abs() > 1e-15 { 1.0 / dir.x } else { f64::INFINITY },
-            if dir.y.abs() > 1e-15 { 1.0 / dir.y } else { f64::INFINITY },
-            if dir.z.abs() > 1e-15 { 1.0 / dir.z } else { f64::INFINITY },
-        );
 
         let mut best_t = f64::INFINITY;
         let mut best_dot = 0.0;
         for tri in &tris {
-            if !ray_hits_aabb(orig, inv_dir, &tri.aabb, best_t) {
+            if !ray_hits_aabb(orig, dir, &tri.aabb, best_t) {
                 continue;
             }
             if let Some(t) = ray_tri_hit(orig, dir, tri, eps, best_t) {
@@ -1252,9 +1257,20 @@ fn estimate_wall_thickness(
         return None;
     }
     distances.sort_by(|a, b| a.total_cmp(b));
+    let quantile = |q: f64| -> f64 {
+        let n = distances.len();
+        if n == 1 {
+            return distances[0];
+        }
+        let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
+        let lo = (pos.floor() as usize).min(n - 1);
+        let hi = (pos.ceil() as usize).min(n - 1);
+        let t = pos - (lo as f64);
+        distances[lo] + (distances[hi] - distances[lo]) * t
+    };
     let min = distances[0];
-    let p01 = distances[(distances.len() / 100).min(distances.len() - 1)];
-    let median = distances[distances.len() / 2];
+    let p01 = quantile(0.01);
+    let median = quantile(0.50);
     Some(WallThicknessReport {
         min,
         p01,

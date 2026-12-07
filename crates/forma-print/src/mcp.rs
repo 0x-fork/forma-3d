@@ -1,6 +1,6 @@
 //! Opt-in JSON-RPC 2.0 stdio MCP server for `forma-print` (`391` `o200k` tokens).
 
-use crate::dfm::{DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, PrintStats};
+use crate::dfm::{CompactDfmIssue, DfmCheckStatus, DfmOptions, DfmReport, PrintStats};
 use crate::export_3mf::Export3mfOptions;
 use crate::orient::OrientCandidate;
 use crate::profiles::{
@@ -12,7 +12,7 @@ use crate::{load_input_or_inline, parse_tech, LoadedInput, PrintError, DEFAULT_P
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 pub fn tools_list_json() -> Value {
@@ -88,7 +88,7 @@ struct McpCheckOutput {
     part_count: usize,
     unit_scale: UnitScale,
     checks: BTreeMap<String, DfmCheckStatus>,
-    issues: Vec<DfmIssue>,
+    issues: Vec<CompactDfmIssue>,
     stats: PrintStats,
     ams_swaps: usize,
     purge_grams: f64,
@@ -105,6 +105,7 @@ impl McpCheckOutput {
     ) -> Self {
         let ams_swaps = report.stats.ams_swap_count;
         let purge_grams = report.stats.purge_mass_g;
+        let issues = report.issues.iter().map(CompactDfmIssue::from).collect();
         Self {
             printable: report.printable,
             printer_id: report.printer_id,
@@ -112,7 +113,7 @@ impl McpCheckOutput {
             part_count,
             unit_scale,
             checks: report.checks,
-            issues: report.issues,
+            issues,
             stats: report.stats,
             ams_swaps,
             purge_grams,
@@ -139,6 +140,7 @@ struct McpExportOutput {
     ok: bool,
     out: String,
     format: String,
+    output_unit: String,
     bytes: usize,
     printer_id: String,
     material_id: String,
@@ -240,29 +242,21 @@ fn resolve_common(args: &Value) -> std::result::Result<CommonResolved, String> {
     })
 }
 
-fn handle_print_check(args: &Value) -> (bool, String) {
-    let resolved = match resolve_common(args) {
-        Ok(r) => r,
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
-    let heatmap_out = match opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out") {
-        Ok(v) => v.map(str::to_string),
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
+fn handle_print_check(args: &Value) -> std::result::Result<String, String> {
+    let resolved = resolve_common(args)?;
+    let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
 
     let report = resolved
         .loaded_mm
         .audit(resolved.printer, resolved.material, &DfmOptions::default());
 
     if let Some(ref hm_path) = heatmap_out {
-        match resolved.loaded_mm.render_heatmap_png(&report, 512) {
-            Ok(png) => {
-                if let Err(e) = std::fs::write(hm_path, &png) {
-                    return (true, format!("ERR: failed writing heatmap '{hm_path}': {e}"));
-                }
-            }
-            Err(e) => return (true, format!("ERR: {e}")),
-        }
+        let png = resolved
+            .loaded_mm
+            .render_heatmap_png(&report, 512)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(hm_path, &png)
+            .map_err(|e| format!("failed writing heatmap '{hm_path}': {e}"))?;
     }
 
     let out = McpCheckOutput::from_report(
@@ -271,34 +265,18 @@ fn handle_print_check(args: &Value) -> (bool, String) {
         resolved.unit_scale,
         heatmap_out,
     );
-    match serde_json::to_string_pretty(&out) {
-        Ok(text) => (false, text),
-        Err(e) => (true, format!("ERR: json serialization failed: {e}")),
-    }
+    serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_print_prep(args: &Value) -> (bool, String) {
-    let resolved = match resolve_common(args) {
-        Ok(r) => r,
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
-    let out_path = match opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out") {
-        Ok(v) => v.map(str::to_string),
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
-    let heatmap_out = match opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out") {
-        Ok(v) => v.map(str::to_string),
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
+fn handle_print_prep(args: &Value) -> std::result::Result<String, String> {
+    let resolved = resolve_common(args)?;
+    let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?.map(str::to_string);
+    let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
 
-    let (oriented, mut orient_res) = match resolved.loaded_mm.auto_orient_mm(
-        resolved.printer,
-        resolved.material,
-        &DfmOptions::default(),
-    ) {
-        Ok(v) => v,
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
+    let (oriented, mut orient_res) = resolved
+        .loaded_mm
+        .auto_orient_mm(resolved.printer, resolved.material, &DfmOptions::default())
+        .map_err(|e| e.to_string())?;
 
     if let Some(ref path_str) = out_path {
         let p = Path::new(path_str);
@@ -308,29 +286,21 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
             scale_to_mm: 1.0,
             ..Default::default()
         };
-        match oriented.export_to_format_bytes(ext, resolved.printer, resolved.material, &opts_3mf) {
-            Ok(bytes) => {
-                if let Err(e) = std::fs::write(p, &bytes) {
-                    return (true, format!("ERR: failed writing '{path_str}': {e}"));
-                }
-            }
-            Err(e) => return (true, format!("ERR: {e}")),
-        }
+        let bytes = oriented
+            .export_to_format_bytes(ext, resolved.printer, resolved.material, &opts_3mf)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(p, &bytes).map_err(|e| format!("failed writing '{path_str}': {e}"))?;
     }
 
     if let Some(ref hm_path) = heatmap_out {
-        match oriented.render_heatmap_png(&orient_res.report, 512) {
-            Ok(png) => {
-                if let Err(e) = std::fs::write(hm_path, &png) {
-                    return (true, format!("ERR: failed writing heatmap '{hm_path}': {e}"));
-                }
-            }
-            Err(e) => return (true, format!("ERR: {e}")),
-        }
+        let png = oriented
+            .render_heatmap_png(&orient_res.report, 512)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(hm_path, &png)
+            .map_err(|e| format!("failed writing heatmap '{hm_path}': {e}"))?;
     }
 
-    let top_candidates: Vec<OrientCandidate> =
-        orient_res.candidates.drain(..).take(5).collect();
+    let top_candidates: Vec<OrientCandidate> = orient_res.candidates.drain(..).take(5).collect();
     let report = McpCheckOutput::from_report(
         orient_res.report,
         oriented.part_count(),
@@ -346,36 +316,22 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
         out: out_path,
         heatmap_out,
     };
-    match serde_json::to_string_pretty(&out) {
-        Ok(text) => (false, text),
-        Err(e) => (true, format!("ERR: json serialization failed: {e}")),
-    }
+    serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_print_export(args: &Value) -> (bool, String) {
-    let out_path = match opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out") {
-        Ok(Some(v)) => v.to_string(),
-        Ok(None) => return (true, "ERR: missing 'out' path".into()),
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
-    let orient = match opt_bool_arg(args, "orient", false) {
-        Ok(b) => b,
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
-    let resolved = match resolve_common(args) {
-        Ok(r) => r,
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
+fn handle_print_export(args: &Value) -> std::result::Result<String, String> {
+    let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?
+        .ok_or_else(|| "missing 'out' path".to_string())?
+        .to_string();
+    let orient = opt_bool_arg(args, "orient", false)?;
+    let resolved = resolve_common(args)?;
 
     let target = if orient {
-        match resolved.loaded_mm.auto_orient_mm(
-            resolved.printer,
-            resolved.material,
-            &DfmOptions::default(),
-        ) {
-            Ok((oriented, _)) => oriented,
-            Err(e) => return (true, format!("ERR: {e}")),
-        }
+        resolved
+            .loaded_mm
+            .auto_orient_mm(resolved.printer, resolved.material, &DfmOptions::default())
+            .map_err(|e| e.to_string())?
+            .0
     } else {
         resolved.loaded_mm
     };
@@ -392,20 +348,19 @@ fn handle_print_export(args: &Value) -> (bool, String) {
         ..Default::default()
     };
 
-    let bytes = match target.export_to_format_bytes(&ext, resolved.printer, resolved.material, &opts_3mf) {
-        Ok(b) => b,
-        Err(e) => return (true, format!("ERR: {e}")),
-    };
-    if let Err(e) = std::fs::write(p, &bytes) {
-        return (true, format!("ERR: failed writing '{out_path}': {e}"));
-    }
+    let bytes = target
+        .export_to_format_bytes(&ext, resolved.printer, resolved.material, &opts_3mf)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(p, &bytes).map_err(|e| format!("failed writing '{out_path}': {e}"))?;
 
     let bb = target.aabb();
     let sz = bb.size();
+    let output_unit = crate::export_format_output_unit(&ext).to_string();
     let out = McpExportOutput {
         ok: true,
         out: out_path,
         format: ext,
+        output_unit,
         bytes: bytes.len(),
         printer_id: resolved.printer.id.to_string(),
         material_id: resolved.material.id.to_string(),
@@ -416,42 +371,32 @@ fn handle_print_export(args: &Value) -> (bool, String) {
         bbox_max_mm: bb.max.to_array(),
         size_mm: sz.to_array(),
     };
-    match serde_json::to_string_pretty(&out) {
-        Ok(text) => (false, text),
-        Err(e) => (true, format!("ERR: json serialization failed: {e}")),
-    }
+    serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_print_profiles(args: &Value) -> (bool, String) {
-    let tech = match opt_str_arg(args, &["tech", "technology"]) {
-        Ok(Some(t)) => match parse_tech(t) {
-            Ok(parsed) => Some(parsed),
-            Err(e) => return (true, format!("ERR: {e}")),
-        },
-        Ok(None) => None,
-        Err(e) => return (true, format!("ERR: {e}")),
+fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
+    let tech = match opt_str_arg(args, &["tech", "technology"])? {
+        Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
+        None => None,
     };
     let payload = json!({
         "printers": list_printers(tech),
         "materials": list_materials(tech),
         "heat_inserts": list_heat_inserts(),
     });
-    match serde_json::to_string_pretty(&payload) {
-        Ok(text) => (false, text),
-        Err(e) => (true, format!("ERR: json serialization failed: {e}")),
-    }
+    serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_tool_call(name: &str, args: &Value) -> (bool, String) {
+fn handle_tool_call(name: &str, args: &Value) -> std::result::Result<String, String> {
     if !args.is_object() {
-        return (true, "ERR: 'arguments' must be an object".into());
+        return Err("'arguments' must be an object".into());
     }
     match name {
         "print_check" => handle_print_check(args),
         "print_prep" => handle_print_prep(args),
         "print_export" => handle_print_export(args),
         "print_profiles" => handle_print_profiles(args),
-        other => (true, format!("ERR: unknown tool '{other}'")),
+        other => Err(format!("unknown tool '{other}'")),
     }
 }
 
@@ -517,7 +462,20 @@ pub fn handle_jsonrpc_value(req: &Value) -> Option<Value> {
                 None | Some(Value::Null) => json!({}),
                 Some(v) => v.clone(),
             };
-            let (is_err, text) = handle_tool_call(name, &args);
+            let (is_err, text) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_tool_call(name, &args)
+            })) {
+                Ok(Ok(text)) => (false, text),
+                Ok(Err(e)) => (true, format!("ERR: {e}")),
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("internal panic");
+                    (true, format!("ERR: internal panic in tool '{name}': {msg}"))
+                }
+            };
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -564,11 +522,15 @@ pub fn handle_jsonrpc_request(line: &str) -> Option<String> {
 pub fn run_mcp_stdio() -> crate::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    loop {
+        let mut line = String::new();
+        let n = stdin.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
         if let Some(resp) = handle_jsonrpc_request(&line) {
+            let mut out = io::BufWriter::new(stdout.lock());
             writeln!(out, "{resp}")?;
             out.flush()?;
         }

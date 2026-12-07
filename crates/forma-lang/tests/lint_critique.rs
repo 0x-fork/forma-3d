@@ -173,7 +173,13 @@ fn contacts_cover_transformed_instances_and_large_assemblies() {
     );
     assert!(!report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
 
-    let dense = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,3*i,0) for i in range(65)])");
+    // 65 disjoint instances along Y pass cleanly via AABB overlap filtering before budget decrement!
+    let disjoint_y = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,3*i,0) for i in range(65)])");
+    let rep_y = disjoint_y.lint(LintOptions::default());
+    assert!(rep_y.clean && rep_y.findings.is_empty(), "{:?}", rep_y.findings);
+
+    // Pathological overlapping cluster (>4096 overlapping AABB pairs) cleanly triggers CONTACT_CHECK_INCOMPLETE
+    let dense = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,0.01*i,0) for i in range(95)])");
     let report = dense.lint(LintOptions::default());
     assert!(!report.clean);
     assert!(report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
@@ -216,4 +222,82 @@ fn contact_tolerance_and_disjoint_reporting() {
     assert_eq!(disjoint.contacts.len(), 1);
     assert_eq!(disjoint.contacts[0].kind, ContactKind::Disjoint);
     assert!((disjoint.contacts[0].min_distance - 0.05).abs() < 1e-9);
+}
+
+#[test]
+fn dag_provenance_profiles_and_text3d_zero_false_positives() {
+    // Boolean consumed helpers (plate, wall, h1, h2) excluded from default lint
+    let s = eval_clean_scene(
+        "plate = box(2.0, 1.0, 0.4, at=(0, 0, -0.8))\n\
+         wall = box(0.4, 1.0, 2.0, at=(-0.8, 0, 0))\n\
+         h1 = cyl(0.25, 0.8, segs=32, at=(0.4, 0, -0.8))\n\
+         h2 = cyl(0.25, 0.8, segs=32, axis=x, at=(-0.8, 0, 0.4))\n\
+         bracket = plate | add(wall) | cut(h1) | cut(h2)",
+    );
+    assert!(s.is_consumed_operand("plate") && s.is_consumed_operand("wall"));
+    assert!(s.is_consumed_operand("h1") && s.is_consumed_operand("h2"));
+    assert!(!s.is_consumed_operand("bracket"));
+    let rep = s.lint(LintOptions::default());
+    assert!(rep.clean && rep.findings.is_empty(), "{:?}", rep.findings);
+    let rep_all = s.lint(LintOptions {
+        include_consumed_helpers: true,
+        ..LintOptions::default()
+    });
+    assert!(rep_all.findings.iter().any(|f| f.code == "PART_INTERSECTION"));
+
+    // Unary in-place refinement chain (raw -> bevel -> cut) suppresses superseded ancestors
+    let s_chain = eval_clean_scene(
+        "raw = box(4, 2, 0.5)\n\
+         bev = raw | bevel(vertical, 0.2, segs=2)\n\
+         out = bev | cut(cyl(0.4, 2))",
+    );
+    assert!(s_chain.is_consumed_operand("raw") && s_chain.is_consumed_operand("bev"));
+    assert_eq!(s_chain.consumed_helper_names(), vec!["bev", "raw"]);
+    assert!(s_chain.lint(LintOptions::default()).clean);
+
+    // Disjoint sibling copy keeps source active; accidental overlapping move still catches clash
+    let s_sib = eval_clean_scene(
+        "leg_l = cyl(0.4, 3, segs=20) | move(-2, 0, 0)\n\
+         leg_r = leg_l | move(4, 0, 0)\n\
+         leg_c = leg_l | bevel(top_rim, 0.05) | move(0, 3, 0)",
+    );
+    assert!(!s_sib.is_consumed_operand("leg_l"));
+    assert!(s_sib.lint(LintOptions::default()).clean);
+
+    let s_ov = eval_clean_scene("a = box(2, 2, 2)\nb = a | move(0.5, 0, 0)");
+    assert!(!s_ov.is_consumed_operand("a"));
+    assert!(s_ov
+        .lint(LintOptions::default())
+        .findings
+        .iter()
+        .any(|f| f.code == "PART_INTERSECTION"));
+
+    // Bare expression with existing parts does NOT mark existing part consumed
+    let s_bare = eval_clean_scene("a = box(2, 2, 2)\na | add(box(2, 2, 2, at=(0.5, 0, 0)))");
+    assert!(!s_bare.is_consumed_operand("a"));
+
+    // text3d multi-glyph solids must not false-positive FLOATING_SHELL
+    let s_text = eval_clean_scene("lbl = text3d(\"FORMA\", height=1.0, depth=0.2)");
+    assert!(!s_text
+        .lint(LintOptions::default())
+        .findings
+        .iter()
+        .any(|f| f.code == "FLOATING_SHELL"));
+
+    // Flat PCB/card clean under General, thin card guarded under Print
+    let s_pcb = eval_clean_scene("units(\"mm\")\npcb = box(100, 80, 1.6)");
+    assert!(s_pcb.lint(LintOptions::default()).clean);
+    let s_card = eval_clean_scene("units(\"mm\")\ncard = box(120, 80, 1.0)");
+    assert!(s_card.lint(LintOptions::default()).clean);
+    assert!(!s_card
+        .lint(LintOptions::for_profile(forma_core::LintProfile::Print))
+        .clean);
+
+    // 3:1 meshing spur gear pair clean under General
+    let s_gears = eval_clean_scene(
+        "units(\"mm\")\nm = 1.5\n\
+         p = gear(12, module=m, h=8, bore=3, z0=0)\n\
+         w = gear(36, module=m, h=8, bore=6, z0=0) | rot(0, 0, 180/36) | move(m*(12+36)/2, 0, 0)",
+    );
+    assert!(s_gears.lint(LintOptions::default()).clean);
 }

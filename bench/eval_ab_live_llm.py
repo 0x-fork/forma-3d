@@ -82,7 +82,7 @@ def run_single_trial(
     task_id: str,
     prompt: str,
     ref_glb: Path,
-    expected_bbox: Tuple[float, float, float],
+    expected_bbox: Tuple[Tuple[float, float, float], Tuple[float, float, float]],
     iou_threshold: float,
     max_turns: int = 3,
 ) -> Dict[str, Any]:

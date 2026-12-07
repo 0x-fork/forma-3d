@@ -392,26 +392,50 @@ def run_mcp(cmd: List[str], calls: List[Tuple[str, Dict[str, Any]]], log_path: O
     return resps, dt_ms
 
 
+def _glb_is_forma_yup(path: Path) -> bool:
+    if path.suffix.lower() != ".glb":
+        return False
+    try:
+        data = path.read_bytes()
+        if len(data) < 20 or data[:4] != b"glTF":
+            return False
+        jlen = int.from_bytes(data[12:16], "little")
+        meta = json.loads(data[20 : 20 + jlen].decode("utf-8"))
+        return bool(meta.get("asset", {}).get("extras", {}).get("forma_yup"))
+    except Exception:
+        return False
+
+
 def verify_with_trimesh(mesh_path: Path, is_scene: bool) -> Dict[str, Any]:
     loaded = trimesh.load(str(mesh_path), force=None)
     meshes: List[trimesh.Trimesh] = []
     if isinstance(loaded, trimesh.Scene):
-        for g in loaded.geometry.values():
-            if isinstance(g, trimesh.Trimesh):
+        for g in loaded.dump():
+            if isinstance(g, trimesh.Trimesh) and len(g.faces) > 0:
                 meshes.append(g)
     elif isinstance(loaded, trimesh.Trimesh):
         meshes.append(loaded)
     assert len(meshes) >= 1, f"no meshes loaded from {mesh_path}"
+    yup_to_zup = (
+        np.array(
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        if _glb_is_forma_yup(mesh_path)
+        else None
+    )
     all_wt = True
     total_vol = 0.0
     total_faces = 0
     for m in meshes:
+        if yup_to_zup is not None:
+            m.apply_transform(yup_to_zup)
         m.merge_vertices(merge_tex=True, merge_norm=True)
         if not m.is_watertight or not m.is_volume:
             all_wt = False
         total_vol += abs(float(m.volume))
         total_faces += len(m.faces)
-    # 5-layer Z sliceability check on largest mesh
+    # 5-layer Z sliceability check on largest mesh (now in true Z-up model space)
     biggest = max(meshes, key=lambda m: len(m.faces))
     z0, z1 = float(biggest.bounds[0][2]), float(biggest.bounds[1][2])
     slice_ok = 0

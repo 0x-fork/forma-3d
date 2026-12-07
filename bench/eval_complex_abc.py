@@ -63,8 +63,17 @@ class ComplexTask:
     complexity_tags: List[str]
     prompt: str
     ref_forma: str
-    expected_bbox: Tuple[float, float, float]
+    expected_bbox: Tuple[Tuple[float, float, float], Tuple[float, float, float]]
     iou_threshold: float = 0.85
+
+    @property
+    def expected_size(self) -> Tuple[float, float, float]:
+        lo, hi = self.expected_bbox
+        return (
+            round(hi[0] - lo[0], 4),
+            round(hi[1] - lo[1], 4),
+            round(hi[2] - lo[2], 4),
+        )
 
 
 COMPLEX_TASKS: List[ComplexTask] = [
@@ -72,7 +81,7 @@ COMPLEX_TASKS: List[ComplexTask] = [
         id="hydraulic_manifold",
         title="Hydraulic Valve Manifold (8 intersecting/batch bores + beveled corners)",
         complexity_tags=["bevel", "cross-bore", "8-boolean", "manifold"],
-        expected_bbox=(4.0, 2.4, 1.6),
+        expected_bbox=((-2.0, -1.2, 0.0), (2.0, 1.2, 1.6)),
         prompt=(
             "Model a watertight hydraulic valve manifold block in right-handed Z-up meters:\n"
             "- Outer block: 4.0 m (X) x 2.4 m (Y) x 1.6 m (Z), centered in X/Y, resting on Z=0 (Z from 0.0 to 1.6).\n"
@@ -94,7 +103,7 @@ COMPLEX_TASKS: List[ComplexTask] = [
         id="flanged_reducer",
         title="Dual-Flange Concentric Pipe Reducer (tapered bore + 8 rotated bolt holes)",
         complexity_tags=["cone-frustum", "dual-flange", "8-bolt-circle", "through-bore"],
-        expected_bbox=(2.8, 2.8, 2.0),
+        expected_bbox=((-1.4, -1.4, 0.0), (1.4, 1.4, 2.0)),
         prompt=(
             "Model a watertight dual-flange concentric pipe reducer in right-handed Z-up meters (centered at X=0, Y=0, resting on Z=0, total height 2.0 m):\n"
             "- Bottom circular flange: radius 1.40 m, height 0.20 m (Z from 0.00 to 0.20), with 4 vertical bolt through-holes of radius 0.12 m on a 1.12 m bolt-circle at angles 0, 90, 180, 270 deg: (±1.12, 0) and (0, ±1.12).\n"
@@ -103,14 +112,14 @@ COMPLEX_TASKS: List[ComplexTask] = [
             "- Continuous central hollow through-passage from Z=0 to Z=2.0: tapered conical inner bore (bottom radius 0.72 m at Z=0.0, top radius 0.42 m at Z=2.0) cleanly piercing both flanges and the central cone.\n"
             "- Final mesh must be a single watertight manifold solid."
         ),
-        ref_forma="""bot_flange = cyl(1.40, 0.20, segs=48, z0=0.0)
-body_cone = cone(0.90, 0.58, 1.64, segs=48, z0=0.18)
-top_flange = cyl(0.95, 0.20, segs=48, z0=1.80)
-inner_bore = cone(0.75, 0.40, 2.40, segs=48, z0=-0.20)
-reducer = bot_flange
-  | add(body_cone)
-  | add(top_flange)
-  | cut(inner_bore)
+        ref_forma="""_bot_flange = cyl(1.40, 0.20, segs=48, z0=0.0)
+_body_cone = cone(0.90, 0.58, 1.64, segs=48, z0=0.18)
+_top_flange = cyl(0.95, 0.20, segs=48, z0=1.80)
+_inner_bore = cone(0.75, 0.39, 2.40, segs=48, z0=-0.20)
+reducer = _bot_flange
+  | add(_body_cone)
+  | add(_top_flange)
+  | cut(_inner_bore)
   | cut(cyl(0.12, 0.60, segs=24), at=[(1.12, 0, 0.10), (-1.12, 0, 0.10), (0, 1.12, 0.10), (0, -1.12, 0.10)])
   | cut(cyl(0.10, 0.60, segs=24), at=[(0.5374, 0.5374, 1.90), (-0.5374, 0.5374, 1.90), (-0.5374, -0.5374, 1.90), (0.5374, -0.5374, 1.90)])
   | mat("cast_bronze", color=(0.76, 0.52, 0.30), metallic=0.88, roughness=0.32)
@@ -120,7 +129,7 @@ reducer = bot_flange
         id="sensor_housing",
         title="Rugged Sensor Enclosure (beveled shell + 4 drilled standoffs + side port)",
         complexity_tags=["bevel", "shell", "4-bosses", "4-bores", "side-port"],
-        expected_bbox=(4.4, 3.0, 1.6),
+        expected_bbox=((-2.2, -1.5, 0.0), (2.2, 1.5, 1.6)),
         prompt=(
             "Model a watertight open-top rugged electronics enclosure in right-handed Z-up meters (centered in X/Y, resting on Z=0):\n"
             "- Outer body: 4.4 m (X) x 3.0 m (Y) x 1.6 m (Z) resting at Z=0, with all 4 vertical outer corners beveled by width 0.30 m (3 segments).\n"
@@ -143,7 +152,7 @@ reducer = bot_flange
         id="threaded_bolt",
         title="Machined Helical Hex Bolt (hex head + flange collar + shank + 6-turn thread)",
         complexity_tags=["hex-prism", "collar", "helical-thread", "multi-part-union"],
-        expected_bbox=(1.84, 1.84, 2.06),
+        expected_bbox=((-0.92, -0.92, 0.0), (0.92, 0.92, 2.06)),
         prompt=(
             "Model a watertight machined hex-head bolt with bearing collar and helical screw thread in right-handed Z-up meters (centered at X=0, Y=0, resting on Z=0):\n"
             "- Hexagonal head: 6-sided cylinder (radius 0.80 m, vertices at k*60 deg), height 0.45 m (Z from 0.00 to 0.45).\n"
@@ -152,11 +161,11 @@ reducer = bot_flange
             "- Helical screw thread on top of the shank: minor radius 0.32 m, major radius 0.42 m, pitch 0.16 m, 6 full turns (total thread height 0.96 m), starting at Z=1.10 up to Z=2.06.\n"
             "- Final mesh must be a single watertight manifold solid."
         ),
-        ref_forma="""head = cyl(0.80, 0.45, segs=6, z0=0.0)
-collar = cyl(0.92, 0.12, segs=48, z0=0.43)
-shank = cyl(0.40, 0.60, segs=36, z0=0.53)
-th = thread(0.32, 0.42, 0.16, 6) | align_z0(1.10)
-bolt = head | add(collar) | add(shank) | add(th)
+        ref_forma="""_head = cyl(0.80, 0.45, segs=6, z0=0.0)
+_collar = cyl(0.92, 0.12, segs=48, z0=0.43)
+_shank = cyl(0.40, 0.60, segs=36, z0=0.53)
+_th = thread(0.32, 0.42, 0.16, 6) | align_z0(1.10)
+bolt = _head | add(_collar) | add(_shank) | add(_th)
   | mat("titanium", color=(0.74, 0.78, 0.84), metallic=0.92, roughness=0.22)
 """,
     ),
@@ -164,7 +173,7 @@ bolt = head | add(collar) | add(shank) | add(th)
         id="arch_viaduct",
         title="3-Span Arched Viaduct Bridge (6 compound arch cuts + twin deck parapets)",
         complexity_tags=["3-arch", "6-boolean", "parapets", "architectural"],
-        expected_bbox=(9.0, 2.4, 2.83),
+        expected_bbox=((-4.5, -1.2, 0.0), (4.5, 1.2, 2.83)),
         prompt=(
             "Model a watertight 3-span stone arch viaduct bridge in right-handed Z-up meters (centered in X/Y, resting on Z=0):\n"
             "- Main masonry body: box 9.0 m (X) x 2.4 m (Y) x 2.4 m (Z), resting at Z=0 (Z from 0.0 to 2.4).\n"
@@ -421,9 +430,9 @@ def eval_arm_ab_single(api_key: str, arm: str, model: str, task: ComplexTask, ma
             })
             continue
 
-        v = verify_mesh(out_glb, ref_glb)
+        v = verify_mesh(out_glb, ref_glb, expected_bbox=task.expected_bbox)
         best_v = v
-        geom_pass = bool(v.watertight and v.non_manifold_edges == 0 and v.volumetric_iou >= task.iou_threshold and v.bbox_err <= 0.15)
+        geom_pass = bool(v.watertight and v.is_volume and v.non_manifold_edges == 0 and v.volumetric_iou >= task.iou_threshold and v.bbox_err <= 0.15)
         if geom_pass:
             passed_turn = turn
             break
@@ -432,7 +441,7 @@ def eval_arm_ab_single(api_key: str, arm: str, model: str, task: ComplexTask, ma
         diag = (
             f"Verification failed on turn {turn}: WT={v.watertight}, NM={v.non_manifold_edges}, "
             f"IoU={v.volumetric_iou:.3f} (need >= {task.iou_threshold}), "
-            f"bbox_size={bsize} (expected {list(task.expected_bbox)}), bbox_err={v.bbox_err:.3f}, "
+            f"bbox_size={bsize} (expected {list(task.expected_size)}), bbox_err={v.bbox_err:.3f}, "
             f"vol={v.volume:.3f}. Engine output:\n{out_txt[:500]}\n"
             "Fix the geometry/dimensions/manifoldness and output ONLY the corrected code block."
         )

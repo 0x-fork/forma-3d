@@ -1448,3 +1448,42 @@ fn print_step_keeps_cavities_and_disjoint_solids() {
         assert_eq!(step.matches("=ORIENTED_CLOSED_SHELL(").count(), hollow);
     }
 }
+
+#[test]
+fn test_compact_json_detail_modes_and_output_unit() {
+    let sphere_src = b"units(\"mm\")\ns = sphere(20, segs=64, z0=0)\n";
+    let compact = run_cli(&["check", "-", "--json"], Some(sphere_src));
+    assert_eq!(compact.status.code(), Some(3));
+    let compact_json: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert!(compact_json.get("face_severities").is_none());
+    let issues = compact_json["issues"].as_array().unwrap();
+    assert!(!issues.is_empty());
+    for iss in issues {
+        assert!(
+            iss.get("affected_faces").is_none(),
+            "compact CLI JSON must omit affected_faces: {iss}"
+        );
+    }
+
+    let full = run_cli(&["check", "-", "--json", "--include-faces"], Some(sphere_src));
+    assert_eq!(full.status.code(), Some(3));
+    let full_json: Value = serde_json::from_slice(&full.stdout).unwrap();
+    assert!(full_json["face_severities"].as_array().unwrap().len() > 100);
+    assert!(compact.stdout.len() * 4 < full.stdout.len());
+
+    let summary = run_cli(&["check", "-", "--json", "--detail", "summary"], Some(sphere_src));
+    assert_eq!(summary.status.code(), Some(3));
+    let summary_json: Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert_eq!(summary_json["printable"], json!(false));
+    assert!(summary_json["issue_count"].as_u64().unwrap() >= 1);
+    assert!(summary_json.get("issues").is_none());
+    assert!(summary.stdout.len() < compact.stdout.len());
+
+    let bad_detail = run_cli(&["check", "-", "--json", "--detail", "verbose"], Some(sphere_src));
+    assert_eq!(bad_detail.status.code(), Some(2));
+
+    let (glb_sum, _) = export_fixture("units(\"mm\")\np = box(40, 20, 10, z0=0)\n", "glb", &[]);
+    assert_eq!(glb_sum["output_unit"], json!("m"));
+    let (tm_sum, _) = export_fixture("units(\"mm\")\np = box(40, 20, 10, z0=0)\n", "3mf", &[]);
+    assert_eq!(tm_sum["output_unit"], json!("mm"));
+}

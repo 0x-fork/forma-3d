@@ -210,6 +210,14 @@ async function main() {
         `NOTE: scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.\n`
       );
     }
+    if (exportScene && wroteAny) {
+      const helpers = session.syncStatus().consumed_helpers;
+      if (Array.isArray(helpers) && helpers.length > 0) {
+        process.stderr.write(
+          `NOTE: --scene includes ${helpers.length} consumed helper part(s) [${helpers.join(", ")}]; prefix helpers with '_' or call del() to omit them from multi-part exports.\n`
+        );
+      }
+    }
 
     if (outPath) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
