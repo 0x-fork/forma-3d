@@ -153,11 +153,13 @@ section(flange, 0.0)
   es.free();
 
   // Browser Response + WebAssembly.Instance loading paths
-  const fakeRes = new Response(wasmBytes, { headers: { "content-type": "application/wasm" } });
-  const resEngine = await loadEdgeSculta(fakeRes, { fresh: true });
-  const rs = resEngine.createSession();
-  assert.equal(rs.eval("a = box(1,1,1)", { strict: true }).ok, true);
-  rs.free();
+  for (const contentType of ["application/wasm", "application/wasm; charset=utf-8", "Application/Wasm"]) {
+    const response = new Response(wasmBytes, { headers: { "content-type": contentType } });
+    const resEngine = await loadEdgeSculta(response, { fresh: true });
+    const rs = resEngine.createSession();
+    assert.equal(rs.eval("a = box(1,1,1)", { strict: true }).ok, true, contentType);
+    rs.free();
+  }
 
   const rawInstance = new WebAssembly.Instance(wasmModule, {});
   const instEngine = await loadSculta(rawInstance, { fresh: true });
