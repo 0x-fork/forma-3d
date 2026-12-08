@@ -277,6 +277,24 @@ impl Val {
 
 const MAX_PARSE_DEPTH: usize = 128;
 const MAX_BATCH_POINTS: usize = 512;
+
+/// Every item of a non-empty list as a mesh (a list piped or passed where a mesh is expected).
+fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
+    if items.is_empty() {
+        return Err(format!("{ctx}: expected mesh, got an empty list"));
+    }
+    if items.len() > MAX_BATCH_POINTS {
+        return Err(format!("{ctx}: list of {} meshes exceeds limit ({MAX_BATCH_POINTS})", items.len()));
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            Val::Mesh(m) => Ok(m),
+            _ => Err(format!("{ctx}: expected mesh or list of meshes (item {i} is not a mesh)")),
+        })
+        .collect()
+}
 const MAX_COMP_ITERS: usize = 512;
 const MAX_TOTAL_COMP_STEPS: usize = 8192;
 const MAX_MACRO_DEPTH: usize = 16;
@@ -1053,7 +1071,7 @@ impl<'a> Parser<'a> {
                     used_bool_op = true;
                 }
                 let (pos_args, kw_args) = args_res?;
-                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
+                let base = self.mesh_or_union(cur, &format!("line {line}: pipe into '{op_name}'"))?;
                 let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
                 cur = Val::Mesh(next_mesh);
             }
@@ -1836,7 +1854,13 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
                 let mut rest = pos;
-                let base = rest.remove(0).as_mesh(&ctx)?;
+                let first = rest.remove(0);
+                let was_list = matches!(first, Val::List(_));
+                let base = self.mesh_or_union(first, &ctx)?;
+                // `union([a, b, c])` / `add([a, b, c])`: the list is the whole operation.
+                if was_list && rest.is_empty() && kw.is_empty() && matches!(name, "add" | "union") {
+                    return Ok(Val::Mesh(base));
+                }
                 let out = self.apply_pipe_op(base, name, rest, kw, line)?;
                 return Ok(Val::Mesh(out));
             }
@@ -2203,6 +2227,24 @@ impl<'a> Parser<'a> {
         Ok(Val::Mesh(mesh))
     }
 
+    /// A mesh, or a list of meshes taken as their boolean union, so
+    /// `[cyl(...) for i in range(n)] | flat()` and `add([a, b])` work.
+    fn mesh_or_union(&mut self, v: Val, ctx: &str) -> Result<PolyMesh, String> {
+        match v {
+            Val::List(items) => {
+                let mut meshes = mesh_list(items, ctx)?;
+                let first = meshes.remove(0);
+                if meshes.is_empty() {
+                    return Ok(first);
+                }
+                let op_id = self.scene.next_op();
+                sculta_core::boolean::boolean_batch(&first, &meshes, BoolOp::Union, None, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
+            }
+            other => other.as_mesh(ctx),
+        }
+    }
+
     fn apply_pipe_op(
         &mut self,
         mesh: PolyMesh,
@@ -2236,7 +2278,19 @@ impl<'a> Parser<'a> {
                     "intersect" => BoolOp::Intersect,
                     _ => BoolOp::Difference,
                 };
-                let other_mesh = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing operand"))?.as_mesh(&ctx)?;
+                let operand = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing operand"))?;
+                // A list operand stands for its union: add/cut take every mesh as a tool;
+                // intersect keeps what lies inside any of them.
+                let mut others: Vec<PolyMesh> = match operand {
+                    Val::List(items) => mesh_list(items.clone(), &ctx)?,
+                    v => vec![v.as_mesh(&ctx)?],
+                };
+                if kind == BoolOp::Intersect && others.len() > 1 {
+                    let first = others.remove(0);
+                    let u = sculta_core::boolean::boolean_batch(&first, &others, BoolOp::Union, None, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    others = vec![u];
+                }
                 let placements = if let Some(at) = kw.get("at") {
                     let pts = at.as_vec3_list(&ctx)?;
                     if pts.len() > MAX_BATCH_POINTS {
@@ -2246,21 +2300,30 @@ impl<'a> Parser<'a> {
                 } else {
                     vec![Vec3::ZERO]
                 };
-                if placements.len() > 1 {
+                if placements.len() * others.len() > MAX_BATCH_POINTS {
+                    return Err(format!(
+                        "{ctx}: {} tools x {} placements exceeds limit ({MAX_BATCH_POINTS})",
+                        others.len(),
+                        placements.len()
+                    ));
+                }
+                if placements.len() * others.len() > 1 {
                     let tools: Vec<PolyMesh> = placements
-                        .into_iter()
-                        .map(|p| {
-                            let mut inst = other_mesh.clone();
-                            if p.len_sq() > 1e-12 {
-                                inst.translate(p);
-                            }
-                            inst
+                        .iter()
+                        .flat_map(|&p| {
+                            others.iter().map(move |o| {
+                                let mut inst = o.clone();
+                                if p.len_sq() > 1e-12 {
+                                    inst.translate(p);
+                                }
+                                inst
+                            })
                         })
                         .collect();
                     mesh = sculta_core::boolean::boolean_batch(&mesh, &tools, kind, None, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
-                } else if let Some(&p) = placements.first() {
-                    let mut inst = other_mesh;
+                } else if let (Some(&p), Some(o)) = (placements.first(), others.pop()) {
+                    let mut inst = o;
                     if p.len_sq() > 1e-12 {
                         inst.translate(p);
                     }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -522,7 +522,80 @@ section(flange, 0.0)
     assert.ok(n1.includes("note: scene includes") && n1.includes("consumed helper"), `native missing helper note:\n${n1}`);
     assert.ok(n2.includes("lint[WARN|PART_INTERSECTION]"), `native missing clash:\n${n2}`);
   }
-  console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity)");
+  // Issue #144, #168, #171: tagless rollback, stale render preserved on PNG write error, clamped preview size text
+  const mcpRegDir = join(tmp, "mcp-regressions");
+  mkdirSync(mcpRegDir, { recursive: true });
+  const regOldPng = join(mcpRegDir, "original.png");
+  const regBlockedPng = join(mcpRegDir, "nested", "revised.png");
+  mkdirSync(regBlockedPng, { recursive: true }); // directory blocks writeFile with EISDIR
+  const regGlb = join(mcpRegDir, "revised.glb");
+  const regClampedPng = join(mcpRegDir, "clamped.png");
+  const regControlPng = join(mcpRegDir, "control.png");
+  const regReqs = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+    // #168 step 1: initial eval + PNG render at r1
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: 'units("mm")\nshim = box(12, 8, 2)', out: [regOldPng] } } },
+    // #168 step 2: edit at r2 with GLB ok + blocked PNG write (EISDIR)
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "shim = box(17, 8, 2)", out: [regGlb, regBlockedPng] } } },
+    // #168 step 3: both inspect modes must report render=r1(stale) export=r2(ok)
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "inspect", arguments: {} } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "inspect", arguments: { part: "shim" } } },
+    // #171: size=96 clamps to 128x128 in both text and PNG IHDR; size=192 stays 192x192
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { paths: [regClampedPng], scene: true, view: "top", size: 96 } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "export", arguments: { paths: [regControlPng], scene: true, view: "top", size: 192 } } },
+    // #144: tx rollback without tag restores latest named checkpoint ("before")
+    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "before" } } },
+    { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "eval", arguments: { code: "extra = sphere(3)" } } },
+    { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "tx", arguments: { action: "rollback" } } },
+  ];
+  const regResps = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`MCP reg exited ${code}: ${err}`));
+      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+    });
+    child.stdin.write(regReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    child.stdin.end();
+  });
+  assert.equal(regResps[1].result.isError, false, JSON.stringify(regResps[1]));
+  assert.equal(regResps[2].result.isError, true, "blocked PNG write must error");
+  assert.ok(readFileSync(regGlb).subarray(0, 4).equals(Buffer.from("glTF")), "GLB persisted before PNG failure");
+  assert.ok(
+    regResps[3].result.content[0].text.includes("sync: rev=r2 render=r1(stale) export=r2(ok)"),
+    regResps[3].result.content[0].text
+  );
+  assert.ok(
+    regResps[4].result.content[0].text.includes("sync: rev=r2 render=r1(stale) export=r2(ok)"),
+    regResps[4].result.content[0].text
+  );
+  const clampedPngBuf = readFileSync(regClampedPng);
+  assert.equal(clampedPngBuf.readUInt32BE(16), 128);
+  assert.equal(clampedPngBuf.readUInt32BE(20), 128);
+  assert.ok(
+    regResps[5].result.content[0].text.includes("OK rendered 128x128 scene top preview"),
+    regResps[5].result.content[0].text
+  );
+  const controlPngBuf = readFileSync(regControlPng);
+  assert.equal(controlPngBuf.readUInt32BE(16), 192);
+  assert.equal(controlPngBuf.readUInt32BE(20), 192);
+  assert.ok(
+    regResps[6].result.content[0].text.includes("OK rendered 192x192 scene top preview"),
+    regResps[6].result.content[0].text
+  );
+  assert.equal(regResps[9].result.isError, false, JSON.stringify(regResps[9]));
+  assert.ok(
+    regResps[9].result.content[0].text.includes("OK rolled back to 'before'") &&
+      regResps[9].result.content[0].text.includes("parts=1"),
+    regResps[9].result.content[0].text
+  );
+  console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity, #144/#168/#171)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

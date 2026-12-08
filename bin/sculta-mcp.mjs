@@ -151,6 +151,25 @@ function collectExportPaths(args) {
   return out;
 }
 
+function pngDimensions(bytes, fallback) {
+  if (
+    bytes instanceof Uint8Array &&
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[12] === 0x49 &&
+    bytes[13] === 0x48 &&
+    bytes[14] === 0x44 &&
+    bytes[15] === 0x52
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return [view.getUint32(16, false), view.getUint32(20, false)];
+  }
+  return [fallback, fallback];
+}
+
 async function exportSinglePath(session, p, { part, isScene, size, view }) {
   const parent = dirname(p);
   if (parent && parent !== ".") {
@@ -161,11 +180,14 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
     const partsCount = Object.keys(session.inspect().parts ?? {}).length;
     if (ext === "png") {
       const t0 = performance.now();
-      const bytes = session.exportViewPngBytes({ size, view, scene: true });
+      const deferMark = typeof session.canMarkRendered === "function" && session.canMarkRendered();
+      const bytes = session.exportViewPngBytes({ size, view, scene: true, markRendered: !deferMark });
       await writeFile(p, bytes);
+      if (deferMark) session.markRendered();
+      const [w, h] = pngDimensions(bytes, size);
       const ms = performance.now() - t0;
       return [
-        `OK rendered ${size}x${size} scene ${view} preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
+        `OK rendered ${w}x${h} scene ${view} preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
         bytes,
       ];
     }
@@ -191,10 +213,13 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
 
   const t0 = performance.now();
   if (ext === "png") {
-    const bytes = session.exportViewPngBytes({ part, size, view, scene: false });
+    const deferMark = typeof session.canMarkRendered === "function" && session.canMarkRendered();
+    const bytes = session.exportViewPngBytes({ part, size, view, scene: false, markRendered: !deferMark });
     await writeFile(p, bytes);
+    if (deferMark) session.markRendered();
+    const [w, h] = pngDimensions(bytes, size);
     const ms = performance.now() - t0;
-    return [`OK rendered ${size}x${size} ${view} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
+    return [`OK rendered ${w}x${h} ${view} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
   }
   if (ext === "blend") {
     await writeBlendFromGlbBytes(session.exportBytes("glb", { part }), p);
@@ -267,7 +292,7 @@ async function handleToolCall(engine, session, name, args) {
       }
       const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
-      const size = Number.isInteger(args.size) ? args.size : 512;
+      const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;
       const view =
         typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
       const pngs = [];
@@ -307,7 +332,7 @@ async function handleToolCall(engine, session, name, args) {
     }
     if (name === "tx") {
       const action = typeof args?.action === "string" ? args.action : "";
-      const tag = typeof args?.tag === "string" ? args.tag : "default";
+      const tag = typeof args?.tag === "string" ? args.tag : "";
       const msg = session.tx(action, tag);
       return [false, msg, []];
     }
@@ -315,7 +340,7 @@ async function handleToolCall(engine, session, name, args) {
       const paths = collectExportPaths(args);
       const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
-      const size = Number.isInteger(args.size) ? args.size : 512;
+      const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;
       const view =
         typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
       const lines = [];
