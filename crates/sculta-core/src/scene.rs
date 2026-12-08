@@ -2,7 +2,7 @@
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
 use crate::boolean::{boolean_op, BoolOp, OverlapCheck};
-use crate::export::{export_mesh_with_name, export_mesh_with_unit, write_named_glb_bytes};
+use crate::export_opts::{export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions};
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
@@ -130,6 +130,7 @@ struct SceneSnapshot {
     last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
+    export_settings: ExportSettings,
     /// Monotonic checkpoint save order (0 for undo/tx snapshots; >0 for saved checkpoints).
     saved_seq: u64,
 }
@@ -170,13 +171,18 @@ pub struct Scene {
     history: Box<SceneHistory>,
     op_counter: u32,
     revision: u64,
-    last_rendered_rev: Option<u64>,
-    last_exported_rev: Option<u64>,
+    last_rendered_rev: u64,
+    last_exported_rev: u64,
     /// Length unit of model coordinates (default metre); declared/converted by unit-aware exporters.
     pub unit: Unit,
+    /// glTF export defaults (pivot, auto-smooth), set by `pivot(...)` / `smooth(...)` statements or CLI flags.
+    pub export_settings: ExportSettings,
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
+    /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
+    /// Boxed to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
+    fs_import_roots: Option<Box<[std::path::PathBuf]>>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
@@ -212,12 +218,14 @@ impl Scene {
             history: Box::new(SceneHistory::default()),
             op_counter: 0,
             revision: 0,
-            last_rendered_rev: None,
-            last_exported_rev: None,
+            last_rendered_rev: u64::MAX,
+            last_exported_rev: u64::MAX,
             unit: Unit::default(),
+            export_settings: ExportSettings::default(),
             strict_manifold: false,
             allow_fs_import: true,
             fs_import_root: None,
+            fs_import_roots: None,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             assets: BTreeMap::new(),
@@ -242,32 +250,46 @@ impl Scene {
 
     /// Record that the current scene revision has been visually rendered (e.g. PNG preview).
     pub fn mark_rendered(&mut self) {
-        self.last_rendered_rev = Some(self.revision);
+        self.last_rendered_rev = self.revision;
     }
 
     /// Record that the current scene revision has been exported (e.g. GLB/STEP/3MF/STL/OBJ/SVG/BLEND).
     pub fn mark_exported(&mut self) {
-        self.last_exported_rev = Some(self.revision);
+        self.last_exported_rev = self.revision;
     }
 
     /// Revision number of the most recent recorded render, if any.
     pub fn last_rendered_revision(&self) -> Option<u64> {
-        self.last_rendered_rev
+        (self.last_rendered_rev != u64::MAX).then_some(self.last_rendered_rev)
     }
 
     /// Revision number of the most recent recorded export, if any.
     pub fn last_exported_revision(&self) -> Option<u64> {
-        self.last_exported_rev
+        (self.last_exported_rev != u64::MAX).then_some(self.last_exported_rev)
     }
 
     /// True if a render was previously recorded and the scene has mutated since then.
     pub fn is_stale_since_render(&self) -> bool {
-        self.last_rendered_rev.is_some_and(|r| r < self.revision)
+        self.last_rendered_revision().is_some_and(|r| r < self.revision)
     }
 
     /// True if an export was previously recorded and the scene has mutated since then.
     pub fn is_stale_since_export(&self) -> bool {
-        self.last_exported_rev.is_some_and(|r| r < self.revision)
+        self.last_exported_revision().is_some_and(|r| r < self.revision)
+    }
+
+    /// Configure multiple allowed root directories for filesystem imports (`load()`/`import()`).
+    pub fn set_fs_import_roots(&mut self, roots: Vec<std::path::PathBuf>) {
+        self.fs_import_roots = if roots.is_empty() {
+            None
+        } else {
+            Some(roots.into_boxed_slice())
+        };
+    }
+
+    /// Additional allowed root directories for filesystem imports.
+    pub fn fs_import_roots(&self) -> &[std::path::PathBuf] {
+        self.fs_import_roots.as_deref().unwrap_or(&[])
     }
 
     /// Compact verification/export freshness summary for agents and supervising Watchers.
@@ -286,8 +308,8 @@ impl Scene {
         Some(format!(
             "sync: rev=r{} {} {}",
             self.revision,
-            fmt_slot("render", self.last_rendered_rev),
-            fmt_slot("export", self.last_exported_rev),
+            fmt_slot("render", self.last_rendered_revision()),
+            fmt_slot("export", self.last_exported_revision()),
         ))
     }
 
@@ -350,20 +372,42 @@ impl Scene {
             ));
         }
         let target = Path::new(path_or_key);
-        let Some(root) = &self.fs_import_root else {
+        let extra_roots = self.fs_import_roots();
+        if self.fs_import_root.is_none() && extra_roots.is_empty() {
             return Ok(target.to_owned());
-        };
-        let canon_root = std::fs::canonicalize(root)
-            .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+        }
         let canon_file = std::fs::canonicalize(target)
             .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
-        if !canon_file.starts_with(&canon_root) {
-            return Err(format!(
-                "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
-                root.display()
-            ));
+        if let Some(root) = &self.fs_import_root {
+            let canon_root = std::fs::canonicalize(root)
+                .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+            if canon_file.starts_with(&canon_root) {
+                return Ok(canon_file);
+            }
+            if extra_roots.is_empty() {
+                return Err(format!(
+                    "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
+                    root.display()
+                ));
+            }
         }
-        Ok(canon_file)
+        for root in extra_roots {
+            if let Ok(canon_root) = std::fs::canonicalize(root) {
+                if canon_file.starts_with(&canon_root) {
+                    return Ok(canon_file);
+                }
+            }
+        }
+        let list: Vec<String> = self
+            .fs_import_root
+            .iter()
+            .chain(extra_roots.iter())
+            .map(|r| r.display().to_string())
+            .collect();
+        Err(format!(
+            "filesystem import path '{path_or_key}' is outside the allowed --root folder(s): {}",
+            list.join(", ")
+        ))
     }
 
     /// Read a GLB as named, static CAD parts. Positions use the current scene's unit.
@@ -506,7 +550,27 @@ impl Scene {
     /// Export `mesh` (typically from [`Scene::merged_mesh`]) to in-memory bytes by extension,
     /// using this scene's model unit.
     pub fn export_mesh_bytes(&self, mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
-        crate::export::export_mesh_bytes_with_unit(mesh, ext, self.unit)
+        crate::export_opts::export_mesh_bytes_opts(mesh, ext, &self.glb_options(true))
+    }
+
+    /// Per-node glTF `extras`: the part's validity and size (in model units) and its export pivot, so a
+    /// downstream importer or QA step can trust the asset without re-checking it.
+    fn node_extras(&self, mesh: &PolyMesh, inv: &MeshInvariants) -> serde_json::Value {
+        serde_json::json!({
+            "sculta": {
+                "watertight": inv.watertight,
+                "non_manifold_edges": inv.non_manifold_edges,
+                "components": inv.components,
+                "tris": inv.tris,
+                "size": inv.size,
+                "pivot": mesh.pivot.unwrap_or(self.export_settings.pivot).label(),
+            }
+        })
+    }
+
+    /// glTF writer options for this scene: model unit plus the scene's export settings.
+    pub fn glb_options(&self, yup: bool) -> GlbOptions {
+        GlbOptions::new(yup, self.unit).with_settings(self.export_settings)
     }
 
     /// Export the selected or last modified part as GLB, preserving its name.
@@ -514,7 +578,7 @@ impl Scene {
     pub fn export_part_glb_bytes(&self, part: Option<&str>) -> Result<Vec<u8>, SceneError> {
         if let Some(name) = part.or_else(|| self.last_part_name()) {
             let mesh = self.get_part(name)?;
-            return write_named_glb_bytes(mesh, true, self.unit, name)
+            return write_glb_bytes_opts_named(mesh, &self.glb_options(true), name)
                 .map_err(SceneError::OpFailed);
         }
         let mesh = self.merged_scene_mesh()?;
@@ -532,9 +596,49 @@ impl Scene {
     /// Export ALL named scene parts and lightweight instances with explicit `GlbSceneOptions`
     /// (including opt-in `EXT_mesh_gpu_instancing` via the quantized `int4` packaging policy).
     pub fn export_scene_glb_bytes_with_options(&self, opts: GlbSceneOptions) -> Result<Vec<u8>, SceneError> {
-        let nodes: Vec<_> = self.placed_nodes().collect();
-        crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
-            .map_err(SceneError::OpFailed)
+        // Each part is written relative to its pivot (its own, else the scene default) and its node
+        // is moved there, so world placement is unchanged. Instances keep their prototype's origin.
+        let prepared: Vec<(Arc<PolyMesh>, crate::math::Vec3)> = self
+            .parts
+            .values()
+            .map(|entry| crate::export_opts::prepare_part(&entry.mesh, &self.export_settings))
+            .collect();
+        let mut nodes: Vec<SceneExportNode<'_>> = Vec::with_capacity(
+            self.parts.len() + self.instances.values().map(Vec::len).sum::<usize>(),
+        );
+        for (name, (mesh, pivot)) in self.parts.keys().zip(&prepared) {
+            nodes.push(SceneExportNode {
+                name: name.as_str(),
+                group: self.part_groups.get(name).map(String::as_str),
+                mesh,
+                trs: Trs::from_translation(*pivot),
+            });
+        }
+        for inst_list in self.instances.values() {
+            for inst in inst_list {
+                nodes.push(SceneExportNode {
+                    name: inst.name.as_str(),
+                    group: inst.group.as_deref(),
+                    mesh: &inst.mesh,
+                    trs: inst.trs,
+                });
+            }
+        }
+        // Deduplication re-derives each node's transform from a shared prototype, which would move
+        // the node origin off the pivot that was asked for, so a scene that uses pivots keeps one
+        // mesh per part. Explicit `inst(...)` instances still share their prototype.
+        let mut opts = opts;
+        if self.export_settings.pivot != crate::mesh::Pivot::Origin || self.parts.values().any(|e| e.mesh.pivot.is_some()) {
+            opts.deduplicate = false;
+        }
+        let glb = crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
+            .map_err(SceneError::OpFailed)?;
+        let extras: Vec<(&str, serde_json::Value)> = self
+            .parts
+            .iter()
+            .map(|(name, entry)| (name.as_str(), self.node_extras(&entry.mesh, &entry.inv)))
+            .collect();
+        crate::export_opts::add_glb_provenance(&glb, self.unit, &extras).map_err(SceneError::OpFailed)
     }
 
     /// Iterate named parts followed by lightweight instances, including each world placement.
@@ -567,6 +671,7 @@ impl Scene {
         out.max_faces_per_part = 0;
         out.allow_fs_import = self.allow_fs_import;
         out.fs_import_root = self.fs_import_root.clone();
+        out.fs_import_roots = self.fs_import_roots.clone();
         out.max_statements = self.max_statements;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
@@ -728,6 +833,7 @@ impl Scene {
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
+            export_settings: self.export_settings,
             saved_seq: 0,
         }
     }
@@ -741,6 +847,7 @@ impl Scene {
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
+        self.export_settings = snap.export_settings;
     }
 
     /// Execute `f` inside an isolated transaction: commits on `Ok`, rolls back completely on `Err`.
@@ -767,7 +874,10 @@ impl Scene {
     }
 
     pub fn commit_transaction(&mut self, tx: SceneTransaction) {
-        if self.revision > tx.pre_revision || self.unit != tx.pre_snapshot.unit {
+        if self.revision > tx.pre_revision
+            || self.unit != tx.pre_snapshot.unit
+            || self.export_settings != tx.pre_snapshot.export_settings
+        {
             self.revision = tx.pre_revision + 1;
         }
         // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
@@ -1433,11 +1543,11 @@ impl Scene {
                 .parts
                 .get(p)
                 .ok_or_else(|| SceneError::UnknownPart(p.to_string(), self.part_list_str()))?;
-            export_mesh_with_name(&entry.mesh, path, self.unit, p).map_err(SceneError::OpFailed)?;
+            export_mesh_with_options_named(&entry.mesh, path, &self.glb_options(true), p).map_err(SceneError::OpFailed)?;
             return Ok(entry.inv.clone());
         }
         let mesh = self.merged_scene_mesh()?;
-        export_mesh_with_unit(&mesh, path, self.unit).map_err(SceneError::OpFailed)?;
+        export_mesh_with_options(&mesh, path, &self.glb_options(true)).map_err(SceneError::OpFailed)?;
         Ok(MeshInvariants::compute(&mesh))
     }
 

@@ -13,7 +13,136 @@ use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
+
+/// Opt-in file-access roots (`--root DIR`, repeatable, or `SCULTA_MCP_ROOT=DIR[:DIR]`).
+/// Empty = unrestricted (previous behaviour).
+static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Resolve symlinks (including dangling links) on the path and its ancestors so neither
+/// existing nor newly-created files can escape `--root`.
+fn canonical_path(p: &Path) -> Result<PathBuf, String> {
+    let mut abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let mut cur = abs.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let next = loop {
+            if let Ok(real) = std::fs::canonicalize(cur) {
+                let mut out = real;
+                for part in tail.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(normalize_lexically(&out));
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(cur) {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(cur)
+                        .map_err(|e| format!("ERR: cannot read symlink '{}': {e}", cur.display()))?;
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().unwrap_or_else(|| Path::new("")).join(target)
+                    };
+                    for part in tail.iter().rev() {
+                        next.push(part);
+                    }
+                    break normalize_lexically(&next);
+                }
+            }
+            match (cur.parent(), cur.components().next_back()) {
+                (Some(parent), Some(std::path::Component::Normal(name))) => {
+                    tail.push(name.to_os_string());
+                    cur = parent;
+                }
+                (Some(parent), Some(std::path::Component::ParentDir)) => {
+                    tail.push(std::ffi::OsString::from(".."));
+                    cur = parent;
+                }
+                (Some(parent), Some(std::path::Component::CurDir)) => {
+                    cur = parent;
+                }
+                _ => return Ok(normalize_lexically(&abs)),
+            }
+        };
+        abs = next;
+    }
+    Err(format!(
+        "ERR: path '{}' exceeds symlink resolution limit",
+        p.display()
+    ))
+}
+
+/// Collapse `.` and `..` that remain in the not-yet-existing tail of a path.
+fn normalize_lexically(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn parse_roots_from<I, S>(args: I, env_root: Option<String>) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut raw: Vec<String> = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--root" {
+            if let Some(val) = iter.next() {
+                raw.push(val.as_ref().to_string());
+            }
+        } else if let Some(rest) = s.strip_prefix("--root=") {
+            raw.push(rest.to_string());
+        }
+    }
+    if let Some(env) = env_root {
+        raw.extend(std::env::split_paths(&env).map(|p| p.to_string_lossy().into_owned()));
+    }
+    raw.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| canonical_path(Path::new(s)).unwrap_or_else(|_| normalize_lexically(Path::new(s))))
+        .collect()
+}
+
+fn check_inside_roots(roots: &[PathBuf], p: &str, what: &str) -> Result<(), String> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let real = canonical_path(Path::new(p))?;
+    if roots.iter().any(|root| real.starts_with(root)) {
+        return Ok(());
+    }
+    let list: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    Err(format!(
+        "ERR: {what} '{p}' is outside the allowed --root folder(s): {}",
+        list.join(", ")
+    ))
+}
+
+fn check_out_paths(paths: &[String]) -> Result<(), String> {
+    let roots = ROOTS.get().map(Vec::as_slice).unwrap_or(&[]);
+    for p in paths {
+        check_inside_roots(roots, p, "output path")?;
+    }
+    Ok(())
+}
 
 struct ToolCallResult {
     is_error: bool,
@@ -368,6 +497,7 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "ERR: missing 'code' string".to_string())?;
             let out_paths = collect_eval_out_paths(args)?;
+            check_out_paths(&out_paths)?;
             scene.strict_manifold = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
             let obs = eval_script(scene, Dialect::Pipe, code).map_err(|e| format!("ERR: {e}"))?;
             let mut lines = vec![obs.text];
@@ -484,7 +614,12 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                     .map(|_| format!("OK undo\n{}", scene.observe(0.0, None).text))
                     .map_err(|e| format!("ERR: {e}"))?,
                 "reset" => {
+                    // A fresh scene keeps the --root limit on load()/import().
+                    let roots = scene.fs_import_roots().to_vec();
+                    let allow = scene.allow_fs_import;
                     *scene = Scene::new();
+                    scene.set_fs_import_roots(roots);
+                    scene.allow_fs_import = allow;
                     "OK scene reset".into()
                 }
                 _ => {
@@ -497,6 +632,7 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
         }
         "export" => {
             let paths = collect_export_paths(args)?;
+            check_out_paths(&paths)?;
             let part = args
                 .get("part")
                 .and_then(|v| v.as_str())
@@ -614,20 +750,96 @@ fn write_line(out: &io::Stdout, payload: &Value) -> bool {
     writeln!(lock, "{payload}").is_ok() && lock.flush().is_ok()
 }
 
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // matches sculta-server's request cap
+
+enum Frame {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Read one newline-delimited JSON-RPC frame, fenced by `max_bytes`.
+/// An oversized frame is drained up to its newline so the next call starts on
+/// a fresh request; the caller can report the error and keep the session.
+fn read_frame<R: io::BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Frame> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |p| p + 1);
+        if !too_long {
+            if raw.len() + take > max_bytes {
+                too_long = true;
+                raw = Vec::new(); // drop the oversized prefix instead of buffering it
+            } else {
+                raw.extend_from_slice(&avail[..take]);
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            return frame_from_bytes(raw, too_long);
+        }
+    }
+    frame_from_bytes(raw, too_long)
+}
+
+fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<Frame> {
+    if too_long {
+        return Ok(Frame::TooLong);
+    }
+    if raw.is_empty() {
+        return Ok(Frame::Eof);
+    }
+    let line = String::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 in frame"))?;
+    Ok(Frame::Line(line))
+}
+
 fn main() {
     let log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
+    let roots = parse_roots_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_ROOT").ok());
+    let _ = ROOTS.set(roots.clone());
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut scene = Scene::new();
+    scene.set_fs_import_roots(roots);
     let mut rec_seq: u64 = 0;
 
     loop {
-        let mut line = String::new();
-        match stdin.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
+        // Lock stdin per frame: no stdin/stdout lock is held across handle_tool_call.
+        let frame = {
+            let mut reader = stdin.lock();
+            match read_frame(&mut reader, MAX_FRAME_BYTES) {
+                Ok(frame) => frame,
+                Err(_) => break,
+            }
+        };
+        let line = match frame {
+            Frame::Eof => break,
+            Frame::TooLong => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request exceeds {MAX_FRAME_BYTES}-byte frame limit")
+                    }
+                });
+                if !write_line(&stdout, &err) {
+                    break;
+                }
+                continue;
+            }
+            Frame::Line(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -727,6 +939,71 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn root_confinement_refuses_outside_paths() {
+        let base = std::env::temp_dir().join(format!("sculta_mcp_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let roots = parse_roots_from(["--root", root.to_str().unwrap()], None);
+        assert_eq!(roots.len(), 1);
+        let inside = root.join("nested").join("a.stl");
+        assert!(check_inside_roots(&roots, inside.to_str().unwrap(), "output path").is_ok());
+        let dotdot = root.join("..").join("outside").join("b.stl");
+        assert!(check_inside_roots(&roots, dotdot.to_str().unwrap(), "output path").is_err());
+        let abs_out = outside.join("c.stl");
+        let err = check_inside_roots(&roots, abs_out.to_str().unwrap(), "output path").unwrap_err();
+        assert!(err.contains("outside the allowed --root"), "{err}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            let via_link = root.join("link").join("d.stl");
+            assert!(check_inside_roots(&roots, via_link.to_str().unwrap(), "output path").is_err());
+            // Dangling symlink pointing to a not-yet-existing file outside --root must also be refused.
+            let dangling = root.join("dangling.stl");
+            std::os::unix::fs::symlink(outside.join("new_outside.stl"), &dangling).unwrap();
+            assert!(check_inside_roots(&roots, dangling.to_str().unwrap(), "output path").is_err());
+        }
+        // Native Scene::fs_import_roots confines load() inside eval as well.
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        let inside_obj = root.join("in.obj");
+        let outside_obj = outside.join("out.obj");
+        std::fs::write(&inside_obj, obj).unwrap();
+        std::fs::write(&outside_obj, obj).unwrap();
+        let mut scene = Scene::new();
+        scene.set_fs_import_roots(roots);
+        let blocked = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": format!("p = load({:?})", outside_obj.to_string_lossy()) }),
+        );
+        assert!(blocked.is_error, "outside load() must fail: {}", blocked.text);
+        assert!(blocked.text.contains("outside the allowed --root"), "{}", blocked.text);
+        let allowed = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": format!("p = load({:?})", inside_obj.to_string_lossy()) }),
+        );
+        assert!(!allowed.is_error, "inside load() must succeed: {}", allowed.text);
+        // tx reset keeps the limit: a fresh scene must not read outside --root.
+        let reset = handle_tool_call(&mut scene, "tx", &json!({ "action": "reset" }));
+        assert!(!reset.is_error, "{}", reset.text);
+        let after_reset = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": format!("p = load({:?})", outside_obj.to_string_lossy()) }),
+        );
+        assert!(after_reset.is_error, "outside load() after tx reset must fail: {}", after_reset.text);
+        assert!(after_reset.text.contains("outside the allowed --root"), "{}", after_reset.text);
+
+        assert!(check_inside_roots(&[], abs_out.to_str().unwrap(), "output path").is_ok());
+        assert!(parse_roots_from(Vec::<String>::new(), None).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn base64_matches_rfc4648_vectors() {
@@ -1467,5 +1744,59 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         assert!(r4.text.contains("OK rendered 192x192 scene top preview"), "{}", r4.text);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn reader(input: &[u8], cap: usize) -> BufReader<Cursor<Vec<u8>>> {
+        BufReader::with_capacity(cap, Cursor::new(input.to_vec()))
+    }
+
+    fn read<R: io::BufRead>(reader: &mut R, max: usize) -> Frame {
+        read_frame(reader, max).expect("frame read")
+    }
+
+    fn assert_line(frame: Frame, expected: &str) {
+        match frame {
+            Frame::Line(line) => assert_eq!(line, expected),
+            Frame::TooLong => panic!("expected a line, got an oversized frame"),
+            Frame::Eof => panic!("expected a line, got eof"),
+        }
+    }
+
+    #[test]
+    fn frames_within_limit_and_eof() {
+        let mut r = reader(b"{\"a\":1}\n{\"b\":2}\n", 3);
+        assert_line(read(&mut r, 64), "{\"a\":1}\n");
+        assert_line(read(&mut r, 64), "{\"b\":2}\n");
+        assert!(matches!(read(&mut r, 64), Frame::Eof));
+    }
+
+    #[test]
+    fn frame_limit_includes_the_newline() {
+        let mut r = reader(b"abcd\n", 16);
+        assert_line(read(&mut r, 5), "abcd\n");
+        let mut r = reader(b"abcd\n", 16);
+        assert!(matches!(read(&mut r, 4), Frame::TooLong));
+    }
+
+    #[test]
+    fn oversized_frame_is_drained_and_the_session_recovers() {
+        let mut input = vec![b'x'; 128];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"ok\":true}\n");
+        let mut r = reader(&input, 7);
+        assert!(matches!(read(&mut r, 64), Frame::TooLong));
+        assert_line(read(&mut r, 64), "{\"ok\":true}\n");
+        assert!(matches!(read(&mut r, 64), Frame::Eof));
+    }
+
+    #[test]
+    fn unterminated_final_frame_behaves_like_read_line() {
+        let mut r = reader(b"last", 2);
+        assert_line(read(&mut r, 16), "last");
+        assert!(matches!(read(&mut r, 16), Frame::Eof));
+
+        let mut r = reader(b"0123456789", 4);
+        assert!(matches!(read(&mut r, 8), Frame::TooLong));
+        assert!(matches!(read(&mut r, 8), Frame::Eof));
     }
 }

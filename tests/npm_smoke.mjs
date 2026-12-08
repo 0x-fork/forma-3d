@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,8 @@ function sceneNodeNames(path) {
 }
 
 try {
+  await import("./wasm_loader_retry.mjs");
+
   // 1. JS / WASM ESM Library API
   const specPipe = await getSpec();
   assert.ok(specPipe.includes("Sculta-Pipe"), "specPipe contains Sculta-Pipe");
@@ -344,6 +346,46 @@ section(flange, 0.0)
   }
   assert.equal(syntaxErrCode, 1, "syntax error must exit with code 1");
 
+  // pow's last bit can differ between native and WASM, so rand rejects such a value instead of moving
+  // the part: 2^1.5 is not whole, and 3^33.2 is whole on both targets but a different number and beyond 2^32.
+  // crates/sculta-lang/tests/expression_maths.rs pins the same text on native.
+  for (const expr of ["pow(2,1.5)", "pow(3,33.2)"]) {
+    let randErr = "";
+    try {
+      execFileSync(process.execPath, [cli, "eval", "--strict", "-"], {
+        input: `_p = box(0.05,0.05,0.05)\ninst(_p, at=[(rand(${expr}),0,0)], name="sample")\n`,
+        stdio: "pipe",
+      });
+    } catch (err) {
+      randErr = String(err.stderr);
+    }
+    assert.equal(
+      randErr.trim(),
+      "ERR: line 2: rand(): i must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed",
+      `rand(${expr}) must fail the same way on every target`
+    );
+  }
+
+  // --render always writes PNG and --draw always writes SVG: a path with another extension exits 2 and writes nothing
+  for (const [args, msg, file] of [
+    [["eval", "--render", join(tmp, "shot.jpg")], "--render expects a .png path", "shot.jpg"],
+    [["eval", "--draw", join(tmp, "sheet.png")], "--draw expects a .svg path", "sheet.png"],
+    [["render", "--out", join(tmp, "r.jpg")], "--out expects a .png path", "r.jpg"],
+    [["draw", "--out", join(tmp, "d.png")], "--out expects a .svg path", "d.png"],
+  ]) {
+    let code = 0;
+    let stderr = "";
+    try {
+      execFileSync(process.execPath, [cli, ...args, "-"], { input: "a = box(1, 1, 1)\n", stdio: "pipe" });
+    } catch (err) {
+      code = err.status;
+      stderr = String(err.stderr);
+    }
+    assert.equal(code, 2, `${args.join(" ")} must exit with code 2`);
+    assert.ok(stderr.includes(msg), `${args.join(" ")}: ${stderr}`);
+    assert.throws(() => statSync(join(tmp, file)), `${args.join(" ")} must not write ${file}`);
+  }
+
   // Issue #58: --scene renders & draws all named parts, and --view selects single-angle camera
   const twoPartCode = "a = box(1, 1, 1)\nb = sphere(0.5) | move(3, 0, 0)\n";
   const singlePng = join(tmp, "single.png");
@@ -638,6 +680,77 @@ section(flange, 0.0)
     regResps[9].result.content[0].text
   );
   console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity, #144/#168/#171)");
+
+  // 6. Opt-in --root confinement: refuse writes/loads outside the root (all-or-nothing), follow symlinks (including dangling)
+  const rootDir = join(tmp, "root");
+  const outsideDir = join(tmp, "outside");
+  mkdirSync(rootDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  symlinkSync(outsideDir, join(rootDir, "link"));
+  symlinkSync(join(outsideDir, "dangling-target.stl"), join(rootDir, "dangling.stl"));
+  const rootReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)", out: [join(rootDir, "in.stl"), join(outsideDir, "out.stl")] } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "link", "via-link.stl") } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "..", "outside", "dotdot.stl") } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "eval", arguments: { code: `l = load("${join(outsideDir, "t.obj")}")` } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { path: join(rootDir, "dangling.stl") } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { paths: [join(rootDir, "nested", "ok.glb")] } } },
+  ];
+  const rootResponses = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`MCP --root exited ${code}: ${err}`));
+      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+    });
+    child.stdin.write(rootReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    child.stdin.end();
+  });
+  for (const i of [0, 1, 2, 3, 4]) {
+    assert.equal(rootResponses[i].result.isError, true, rootResponses[i].result.content[0].text);
+    assert.ok(rootResponses[i].result.content[0].text.includes("outside the allowed --root"), rootResponses[i].result.content[0].text);
+  }
+  assert.equal(existsSync(join(rootDir, "in.stl")), false, "mixed in/out request must write nothing");
+  assert.equal(existsSync(join(outsideDir, "via-link.stl")), false);
+  assert.equal(existsSync(join(outsideDir, "dangling-target.stl")), false);
+  assert.equal(rootResponses[5].result.isError, true); // scene empty after refused eval, but path accepted
+  assert.ok(rootResponses[5].result.content[0].text.includes("no parts"), rootResponses[5].result.content[0].text);
+  // A .blend goes where the root check said it would: root/deep links to root/x/y/z, so
+  // root/deep/../../newdir is root/x/newdir on disk, not tmp/newdir as read on paper.
+  // A stand-in Blender writes the file named in save_as_mainfile.
+  mkdirSync(join(rootDir, "x", "y", "z"), { recursive: true });
+  symlinkSync(join(rootDir, "x", "y", "z"), join(rootDir, "deep"));
+  const fakeBlender = join(tmp, "fake-blender.cjs");
+  writeFileSync(
+    fakeBlender,
+    "#!/usr/bin/env node\nconst m = process.argv.at(-1).match(/save_as_mainfile\\(filepath=(\".*\")\\)/);\nrequire(\"fs\").writeFileSync(JSON.parse(m[1]), \"BLEND\");\n",
+    { mode: 0o755 }
+  );
+  const blendReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)" } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/deep/../../newdir/b.blend" } } },
+    // root/link/.. is tmp on disk, though it reads as root on paper.
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/link/../escape.stl" } } },
+  ];
+  const blendRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir], {
+    input: blendReqs.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    env: { ...process.env, BLENDER_BIN: fakeBlender },
+    encoding: "utf-8",
+  });
+  const [, blendResp, escapeResp] = blendRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  const blendText = blendResp.result.content[0].text;
+  const escapeText = escapeResp.result.content[0].text;
+  assert.ok(escapeText.includes("outside the allowed --root"), escapeText);
+  assert.equal(existsSync(join(tmp, "escape.stl")), false, escapeText);
+  assert.equal(existsSync(join(tmp, "newdir")), false, `.blend export left the root: ${blendText}`);
+  assert.ok(existsSync(join(rootDir, "x", "newdir", "b.blend")), blendText);
+  console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

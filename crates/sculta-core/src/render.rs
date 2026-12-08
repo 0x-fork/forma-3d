@@ -654,7 +654,7 @@ fn render_framebuffer(
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
-        let (base_rgb, emissive_rgb, alpha, double_sided) =
+        let (mut base_rgb, emissive_rgb, mut alpha, double_sided) =
             if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
                 let raw_a = mat.color[3].clamp(0.0, 1.0);
                 let trans = mat.transmission.clamp(0.0, 1.0);
@@ -674,6 +674,22 @@ fn render_framebuffer(
             } else {
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
+        if !f.colors.is_empty() && f.colors.len() == f.verts.len() {
+            let inv_n = 1.0 / (f.colors.len() as f32);
+            let mut avg = [0.0f32; 4];
+            for c in &f.colors {
+                for k in 0..4 {
+                    avg[k] += c[k].clamp(0.0, 1.0) * inv_n;
+                }
+            }
+            if mesh.materials.get(f.mat_id as usize).is_some() {
+                base_rgb = [base_rgb[0] * avg[0], base_rgb[1] * avg[1], base_rgb[2] * avg[2]];
+                alpha = (alpha * avg[3]).clamp(0.0, 1.0);
+            } else {
+                base_rgb = [avg[0], avg[1], avg[2]];
+                alpha = avg[3].clamp(0.0, 1.0);
+            }
+        }
         let is_trans = alpha < 0.995;
         face_translucent.push(is_trans);
         let nv_f = f.verts.len();
@@ -1456,6 +1472,9 @@ pub fn render_blueprint_svg_string_with_unit(
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
     let cos_thresh = 22.0f64.to_radians().cos();
     let mut feature_edges: Vec<(Vec3, Vec3)> = Vec::new();
+    // Smooth manifold edges with their two face normals: drawn per view where they form the
+    // outline (one face toward the viewer, one away), so spheres and cylinder sides show (#188).
+    let mut smooth_edges: Vec<(Vec3, Vec3, Vec3, Vec3)> = Vec::new();
     let mut ei = 0usize;
     while ei < edge_runs.len() {
         let key = edge_runs[ei].0;
@@ -1463,10 +1482,17 @@ pub fn render_blueprint_svg_string_with_unit(
         while ej < edge_runs.len() && edge_runs[ej].0 == key {
             ej += 1;
         }
+        let u = (key >> 32) as usize;
+        let v = (key & 0xFFFF_FFFF) as usize;
         if ej - ei != 2 || face_normals[edge_runs[ei].1 as usize].dot(face_normals[edge_runs[ei + 1].1 as usize]) < cos_thresh {
-            let u = (key >> 32) as usize;
-            let v = (key & 0xFFFF_FFFF) as usize;
             feature_edges.push((mesh.verts[u], mesh.verts[v]));
+        } else {
+            smooth_edges.push((
+                mesh.verts[u],
+                mesh.verts[v],
+                face_normals[edge_runs[ei].1 as usize],
+                face_normals[edge_runs[ei + 1].1 as usize],
+            ));
         }
         ei = ej;
     }
@@ -1511,21 +1537,25 @@ pub fn render_blueprint_svg_string_with_unit(
         ));
         svg.push('\n');
 
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
+        // Dimensions span the whole projected model, not only the lines drawn (#188).
+        let min_x = cx + (u_min - u_mid) * scale;
+        let max_x = cx + (u_max - u_mid) * scale;
+        let min_y = cy - (v_max - v_mid) * scale;
+        let max_y = cy - (v_min - v_mid) * scale;
+
+        let silhouette = smooth_edges.iter().filter_map(|&(a, b, n1, n2)| {
+            let (s1, s2) = (n1.dot(cam.fwd), n2.dot(cam.fwd));
+            ((s1 > 1e-9 && s2 <= 1e-9) || (s2 > 1e-9 && s1 <= 1e-9) || (s1 < -1e-9 && s2 >= -1e-9) || (s2 < -1e-9 && s1 >= -1e-9))
+                .then_some((a, b))
+        });
+        let view_edges: Vec<(Vec3, Vec3)> = feature_edges.iter().copied().chain(silhouette).collect();
 
         svg.push_str(r##"<g stroke="#0f172a" stroke-width="1.35" stroke-linecap="round">"##);
-        for &(a, b) in &feature_edges {
+        for &(a, b) in &view_edges {
             let x0 = cx + (a.dot(cam.right) - u_mid) * scale;
             let y0 = cy - (a.dot(cam.up) - v_mid) * scale;
             let x1 = cx + (b.dot(cam.right) - u_mid) * scale;
             let y1 = cy - (b.dot(cam.up) - v_mid) * scale;
-            min_x = min_x.min(x0).min(x1);
-            max_x = max_x.max(x0).max(x1);
-            min_y = min_y.min(y0).min(y1);
-            max_y = max_y.max(y0).max(y1);
             if (x1 - x0).hypot(y1 - y0) > 0.3 {
                 svg.push_str(&format!(
                     r#"<line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#

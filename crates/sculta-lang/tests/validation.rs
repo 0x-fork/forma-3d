@@ -114,6 +114,59 @@ fn pipe_valid_deform_argument_forms_still_shape_the_part() {
 }
 
 #[test]
+fn pipe_rejects_a_second_expression_on_the_same_line() {
+    for (src, tok) in [
+        ("x = 5 [2]", "'['"),
+        ("def p(a) = (a, 0, 1)\nz = p(30)[2]", "'['"),
+        ("a = box(1,1,1) box(2,2,2)", "identifier 'box'"),
+        ("box(1,1,1) sphere(1)", "identifier 'sphere'"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains("unexpected") && e.contains(tok) && e.contains("end of statement"), "{src:?} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+    let e = pipe_err("a = box(1,1,1)\nz = (1, 2, 3)[2]");
+    assert!(e.starts_with("line 2:"), "{e}");
+
+    // A newline or ';' still separates statements, and a rejected line rolls back.
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1); b = box(2,2,2)\nc = sphere(1)").unwrap();
+    assert!(eval_script(&mut s, Dialect::Pipe, "d = box(1,1,1) [2]").is_err());
+    assert_eq!(s.part_names(), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+}
+
+#[test]
+fn pipe_rejects_duplicate_keyword_arguments() {
+    for (src, key) in [
+        ("p = box(sx=1, sx=2)", "sx"),
+        (
+            "p = box(1,1,1) | mat(\"m\", metallic=0.1, metallic=0.9)",
+            "metallic",
+        ),
+    ] {
+        let e = pipe_err(src);
+        assert!(
+            e.contains("duplicate keyword argument") && e.contains(key),
+            "{src} -> {e}"
+        );
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1)").unwrap();
+    let e = eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "b = box(1,1,1) | mat(\"m\", metallic=0.1, metallic=0.9)",
+    )
+    .unwrap_err();
+    assert!(e.contains("duplicate keyword argument 'metallic'"), "{e}");
+    assert_eq!(s.part_names(), vec!["a".to_string()]);
+}
+
+#[test]
 fn pipe_valid_forms_from_the_spec_evaluate() {
     for src in [
         "p = box(1,2,3)",
@@ -141,6 +194,7 @@ fn pipe_valid_forms_from_the_spec_evaluate() {
         "p = cut(box(2,2,2), cyl(0.5,3))",
         "p = box(1,1,1) | subsurf(1)",
         "p = box(1,1,1) | mat(\"steel\", color=(0.5,0.5,0.5))",
+        "p = box(1,1,1) | mat(\"steel\", metallic=0.9, roughness=0.4)",
         "p = text3d(\"AB-12\", height=0.5, depth=0.1)",
     ] {
         let mut s = Scene::new();
@@ -409,6 +463,18 @@ fn valid_primitive_axes_orient_the_part() {
 }
 
 #[test]
+fn pipe_rejects_duplicate_loft_elevations() {
+    let e = pipe_err(
+        "p = loft([(0,[(-1,-1),(1,-1),(1,1),(-1,1)]),(1,[(-1,-1),(1,-1),(1,1),(-1,1)]),(1,[(-1,-1),(1,-1),(1,1),(-1,1)])])",
+    );
+    assert!(
+        e.contains("distinct section elevations") && e.contains("z=1 is repeated"),
+        "{e}"
+    );
+    assert!(e.lines().count() == 1, "one-line message expected: {e}");
+}
+
+#[test]
 fn pipe_count_arguments_must_be_whole_and_non_negative() {
     for src in [
         "p = cyl(1,1,segs=-5)",
@@ -502,4 +568,25 @@ fn finite_numbers_still_parse_in_every_notation() {
     eval_script(&mut s, Dialect::Compact, "new a box 1e0 2/4 3*0.5").unwrap();
     let inv = sculta_core::MeshInvariants::compute(s.get_part("a").unwrap());
     assert!((inv.volume - 0.75).abs() < 1e-9, "1 x 0.5 x 1.5 box, got vol={}", inv.volume);
+}
+
+#[test]
+fn pipe_vcolor_and_bake_color_export_glb_color0() {
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "rock = sphere(1.0) | vcolor(low=(0.2,0.25,0.3), high=(0.7,0.75,0.8), sun=(0.4,-0.5,0.8), steps=3, ao=0.3)\n\
+         cap = box(1,1,1) | bake_color((0.9,0.4,0.2), faces=\"top\")",
+    )
+    .expect("vcolor & bake_color in pipe");
+    assert!(s.get_invariants("rock").expect("rock inv").watertight);
+    let rock = s.get_part("rock").expect("rock");
+    assert!(rock.faces.iter().all(|f| f.colors.len() == f.verts.len()));
+
+    let err = pipe_err("p = box(1,1,1) | vcolor(low=(0.1,0.2,0.3))");
+    assert!(err.contains("both low= and high="), "{err}");
+    let err = pipe_err("p = box(1,1,1) | vcolor(steps=1)");
+    assert!(err.contains("steps must be 0"), "{err}");
 }

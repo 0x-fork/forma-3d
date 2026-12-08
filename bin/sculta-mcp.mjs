@@ -6,9 +6,9 @@
  * named `view`, single-part `inspect(part=...)`, staleness tracking, and `--log`/`SCULTA_MCP_LOG`.
  */
 
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, extname } from "node:path";
+import { delimiter, dirname, extname, isAbsolute, join, parse, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadSculta } from "../lib/index.mjs";
@@ -88,6 +88,98 @@ function buildToolsSchema(specPipe) {
       },
     },
   ];
+}
+
+function parseRoots(argv, envRoot) {
+  const roots = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--root" && i + 1 < argv.length) {
+      roots.push(argv[++i]);
+    } else if (argv[i].startsWith("--root=")) {
+      roots.push(argv[i].slice("--root=".length));
+    }
+  }
+  if (typeof envRoot === "string") roots.push(...envRoot.split(delimiter));
+  const given = roots.map((r) => r.trim()).filter(Boolean);
+  // A root that cannot be resolved allows nothing, as in the native server.
+  return { limited: given.length > 0, dirs: given.map((r) => realPath(r)).filter((r) => r !== null) };
+}
+
+/** Most symlinks followed while resolving one path, as Linux's own limit. */
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Where `p` really points: symlinks (dangling ones too) resolved on the nearest existing
+ * ancestor, then the missing tail appended. Returns null for a symlink loop, an unreadable
+ * link, or a ".." after a missing folder: collapsing that on paper would skip any symlink
+ * before it, so the caller refuses it rather than guess. Uses realpath(3), not Node's
+ * JS realpath, which collapses ".." before looking at the disk.
+ *
+ * A path is checked, then opened again by name, so a symlink swapped inside a root between
+ * the two can escape. Exploiting that needs a second writer inside the root.
+ */
+function realPath(p, hops = 0) {
+  // A drive-relative path ("D:foo" on Windows) is relative to that drive's own folder, not ours.
+  if (!isAbsolute(p) && parse(p).root !== "") return null;
+  const abs = isAbsolute(p) ? p : process.cwd() + sep + p;
+  // Split by hand: path.join and path.resolve would collapse ".." on paper.
+  const top = parse(abs).root;
+  const parts = abs
+    .slice(top.length)
+    .split(sep === "\\" ? /[\\/]/ : "/")
+    .filter((s) => s !== "" && s !== ".");
+  const tail = [];
+  for (;;) {
+    const cur = top + parts.join(sep);
+    try {
+      return join(realpathSync.native(cur), ...tail);
+    } catch {
+      // Not resolvable as it stands: a dangling link, or a part that does not exist yet.
+    }
+    let isLink = false;
+    try {
+      isLink = lstatSync(cur).isSymbolicLink();
+    } catch {
+      // Does not exist yet.
+    }
+    if (isLink) {
+      if (hops >= MAX_LINK_HOPS) return null;
+      let target;
+      try {
+        target = readlinkSync(cur);
+      } catch {
+        return null;
+      }
+      if (!isAbsolute(target) && parse(target).root !== "") return null;
+      // A rooted target with no drive (\foo on Windows) stays on the link's drive.
+      const noDrive = sep === "\\" && /^[\\/](?![\\/])/.test(target);
+      const next = !isAbsolute(target)
+        ? top + [...parts.slice(0, -1), target].join(sep)
+        : noDrive
+          ? top.replace(/[\\/]+$/, "") + target
+          : target;
+      return realPath([next, ...tail].join(sep), hops + 1);
+    }
+    if (parts.length === 0 || parts[parts.length - 1] === "..") return null;
+    tail.unshift(parts.pop());
+  }
+}
+
+// Opt-in file-access roots (`--root DIR`, repeatable, or `SCULTA_MCP_ROOT=DIR[:DIR]`).
+// Empty = unrestricted (previous behaviour).
+const ROOTS = parseRoots(process.argv.slice(2), process.env.SCULTA_MCP_ROOT);
+
+function assertInsideRoots(p, what) {
+  if (!ROOTS.limited) return;
+  const real = realPath(p);
+  if (
+    real !== null &&
+    ROOTS.dirs.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))
+  ) {
+    return;
+  }
+  if (ROOTS.dirs.length === 0) throw new Error(`${what} '${p}' refused: no --root folder could be resolved`);
+  throw new Error(`${what} '${p}' is outside the allowed --root folder(s): ${ROOTS.dirs.join(", ")}`);
 }
 
 function parseLogPath(argv, envLog) {
@@ -263,6 +355,7 @@ async function preloadLocalAssets(session, code) {
     const key = m[1].trim();
     if (!key || seen.has(key)) continue;
     seen.add(key);
+    assertInsideRoots(key, "load() path");
     try {
       const bytes = await readFile(key);
       session.insertAsset(key, bytes);
@@ -279,6 +372,7 @@ async function handleToolCall(engine, session, name, args) {
         return [true, "ERR: missing 'code' string", []];
       }
       const outPaths = collectEvalOutPaths(args);
+      for (const p of outPaths) assertInsideRoots(p, "output path");
       const strict = args.strict == null ? true : Boolean(args.strict);
       await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
@@ -338,6 +432,7 @@ async function handleToolCall(engine, session, name, args) {
     }
     if (name === "export") {
       const paths = collectExportPaths(args);
+      for (const p of paths) assertInsideRoots(p, "output path");
       const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
       const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;

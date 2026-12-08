@@ -1,7 +1,7 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--draw SVG] [file|-]
 //!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
@@ -13,7 +13,7 @@ use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
 };
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 mod camera;
@@ -38,7 +38,7 @@ fn print_help() {
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
@@ -63,6 +63,8 @@ fn print_help() {
            --contact-tolerance L Absolute NEAR_GAP window in model units (default: 5e-4 * scene diagonal)\n\
            --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
            --json                Emit machine-readable JSON observation to stdout\n\
+           --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
+           --smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)\n\
          \n\
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
@@ -259,6 +261,7 @@ fn main() {
     let is_draw_cmd = args[0] == "draw";
     let mut dialect = Dialect::Pipe;
     let mut unit: Option<Unit> = None;
+    let mut export_settings = sculta_core::ExportSettings::default();
     let mut strict = true;
     let mut allow_fs_import = true;
     let mut fs_import_root: Option<PathBuf> = None;
@@ -434,6 +437,26 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            "--pivot" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --pivot requires value (origin|center|base)");
+                    process::exit(2);
+                }
+                export_settings.pivot = sculta_core::Pivot::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--smooth" => {
+                let deg = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|d| d.is_finite() && *d >= 0.0);
+                let Some(deg) = deg else {
+                    eprintln!("ERR: --smooth requires an angle in degrees (e.g. 35; 0 = flat)");
+                    process::exit(2);
+                };
+                export_settings.smooth_deg = Some(deg.min(180.0));
+                i += 2;
+            }
             arg if arg.starts_with('-') && arg != "-" => {
                 eprintln!("ERR: unknown flag '{arg}'. Run `sculta --help`.");
                 process::exit(2);
@@ -460,6 +483,12 @@ fn main() {
     if is_draw_cmd && draw_path.is_none() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
+    }
+    if let Some(ref png) = render_path {
+        require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
+    }
+    if let Some(ref svg) = draw_path {
+        require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
     }
 
     let fail_io = |msg: String| -> ! {
@@ -489,6 +518,8 @@ fn main() {
     scene.strict_manifold = strict;
     scene.allow_fs_import = allow_fs_import;
     scene.fs_import_root = fs_import_root;
+    // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
+    scene.export_settings = export_settings;
     if let Some(u) = unit {
         scene.unit = u;
     }
@@ -612,5 +643,14 @@ fn main() {
             }
             process::exit(1);
         }
+    }
+}
+
+/// Exit with a usage error unless `path` ends in `.{ext}` (any case): the render path always
+/// gets PNG bytes and the draw path always gets SVG, whatever the file is called.
+fn require_extension(flag: &str, path: &Path, ext: &str) {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
+        process::exit(2);
     }
 }

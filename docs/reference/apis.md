@@ -6,10 +6,12 @@ Exact interface contracts verified against `wrong-nebula/sculta` `v0.4.6` (`crat
 
 - **Executables**: native `sculta-mcp` (`crates/sculta-mcp`) or npm WASM `sculta-mcp` / `sculta mcp` (`bin/sculta-mcp.mjs`).
 - **Transport**: newline-delimited JSON-RPC 2.0 over stdin/stdout.
+- **Frame limit** (native server): a single request line larger than 16 MiB is rejected with JSON-RPC error `-32600`; the rest of the line is drained and the session stays usable.
 - **Protocol version**: `"2024-11-05"`.
 - **Server identity**: `{ "name": "sculta-mcp", "version": "0.4.6" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
 - **Token budget**: The contributor ceiling is fewer than 800 `o200k` tokens across all four tool definitions.
+- **File-access roots (opt-in)**: start either server with `--root DIR` (repeatable) or `SCULTA_MCP_ROOT=DIR[:DIR]` to confine `eval.out`, `export.path`/`paths`, and `load()`/`import()` files to those folders. Symlinks (including dangling links) are resolved and `..` is collapsed before the check; a request with any path outside the roots is refused whole, before anything is written. Without a root the servers keep their unrestricted behaviour. Recommended whenever an agent can be steered by untrusted content.
 
 ### MCP tools
 
