@@ -805,7 +805,7 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut scene = Scene::new();
-    scene.fs_import_roots = roots;
+    scene.set_fs_import_roots(roots);
     let mut rec_seq: u64 = 0;
 
     loop {
@@ -970,7 +970,7 @@ mod tests {
         std::fs::write(&inside_obj, obj).unwrap();
         std::fs::write(&outside_obj, obj).unwrap();
         let mut scene = Scene::new();
-        scene.fs_import_roots = roots;
+        scene.set_fs_import_roots(roots);
         let blocked = handle_tool_call(
             &mut scene,
             "eval",
