@@ -685,6 +685,25 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
 }
 
 
+#[test]
+fn issue_188_blueprint_draws_outlines_of_smooth_surfaces() {
+    use sculta_core::primitives::{make_cylinder, make_sphere};
+    use sculta_core::render::render_blueprint_svg_string;
+    let geometry_lines = |svg: &str| {
+        let g = svg.split(r##"<g stroke="#0f172a""##).skip(1).map(|chunk| chunk.split("</g>").next().unwrap_or(""));
+        g.map(|c| c.matches("<line").count()).collect::<Vec<_>>()
+    };
+    let sphere = render_blueprint_svg_string(&make_sphere(1.0, 32, 16, 1), "a").unwrap();
+    let per_view = geometry_lines(&sphere);
+    assert_eq!(per_view.len(), 4);
+    assert!(per_view.iter().all(|&n| n >= 16), "every view outlines the sphere: {per_view:?}");
+    let cyl_old_style = render_blueprint_svg_string(&make_cylinder(0.5, 2.0, 32, 1), "a").unwrap();
+    let front = geometry_lines(&cyl_old_style)[0];
+    // Front view: two cap edges (seen edge-on) plus the two side outlines.
+    assert!(front >= 4, "cylinder front view has side outlines: {front}");
+}
+
+
 /// Two unit cubes as two GLB primitives: the first has no material, the second is red.
 fn mixed_material_glb() -> Vec<u8> {
     let faces: [[u16; 3]; 12] = [[0,2,1],[1,2,3],[4,5,6],[5,7,6],[0,1,4],[1,5,4],[2,6,3],[3,6,7],[0,4,2],[2,4,6],[1,3,5],[3,7,5]];
