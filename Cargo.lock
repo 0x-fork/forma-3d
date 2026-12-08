@@ -68,6 +68,7 @@ name = "sculta-lang"
 version = "0.4.6"
 dependencies = [
  "sculta-core",
+ "serde_json",
 ]
 
 [[package]]
