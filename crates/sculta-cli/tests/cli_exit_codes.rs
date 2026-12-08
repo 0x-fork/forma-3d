@@ -10,12 +10,14 @@ fn run_sculta(args: &[&str], stdin_data: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn sculta binary");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin piped")
-        .write_all(stdin_data.as_bytes())
-        .expect("write stdin to sculta");
+    if let Some(mut stdin) = child.stdin.take() {
+        match stdin.write_all(stdin_data.as_bytes()) {
+            Ok(()) => {}
+            // Commands that reject bad flags or paths exit before reading stdin.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("write stdin to sculta: {e}"),
+        }
+    }
     let out = child.wait_with_output().expect("wait for sculta process");
     let code = out.status.code().unwrap_or(-1);
     (
@@ -201,4 +203,37 @@ fn missing_script_serializes_error_in_json_mode() {
     assert!(out_text.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out_text.stderr);
     assert!(stderr.starts_with("ERR: cannot read "), "{stderr}");
+}
+
+#[test]
+fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
+    let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    // --render always writes PNG and --draw always writes SVG, so any other name is a usage error.
+    let cases: Vec<(Vec<String>, &str, &str)> = vec![
+        (vec!["eval".into(), "--render".into(), p("shot.jpg")], "--render expects a .png path", "shot.jpg"),
+        (vec!["eval".into(), "--render".into(), p("shot")], "--render expects a .png path", "shot"),
+        (vec!["eval".into(), "--draw".into(), p("sheet.png")], "--draw expects a .svg path", "sheet.png"),
+        (vec!["eval".into(), "--scene".into(), "--draw".into(), p("scene.pdf")], "--draw expects a .svg path", "scene.pdf"),
+        (vec!["render".into(), "--out".into(), p("r.jpg")], "--out expects a .png path", "r.jpg"),
+        (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg path", "d.png"),
+    ];
+    for (args, msg, file) in cases {
+        let args: Vec<&str> = args.iter().map(String::as_str).chain(["-"]).collect();
+        let (code, _, stderr) = run_sculta(&args, "a = box(1, 1, 1)\n");
+        assert_eq!(code, 2, "{args:?}: stderr={stderr}");
+        assert!(stderr.contains(msg), "{args:?}: stderr={stderr}");
+        assert!(!dir.join(file).exists(), "{args:?} still wrote {file}");
+    }
+
+    // The matching extension is accepted in any case.
+    let (code, _, stderr) = run_sculta(
+        &["eval", "--render", &p("ok.PNG"), "--draw", &p("ok.Svg"), "-"],
+        "a = box(1, 1, 1)\n",
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(std::fs::read(dir.join("ok.PNG")).unwrap().starts_with(b"\x89PNG"));
+    assert!(std::fs::read_to_string(dir.join("ok.Svg")).unwrap().contains("<svg"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

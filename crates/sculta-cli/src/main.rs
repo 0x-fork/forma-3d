@@ -13,7 +13,7 @@ use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
 };
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 mod camera;
@@ -461,6 +461,12 @@ fn main() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
+    if let Some(ref png) = render_path {
+        require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
+    }
+    if let Some(ref svg) = draw_path {
+        require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
+    }
 
     let fail_io = |msg: String| -> ! {
         if as_json {
@@ -612,5 +618,14 @@ fn main() {
             }
             process::exit(1);
         }
+    }
+}
+
+/// Exit with a usage error unless `path` ends in `.{ext}` (any case): the render path always
+/// gets PNG bytes and the draw path always gets SVG, whatever the file is called.
+fn require_extension(flag: &str, path: &Path, ext: &str) {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
+        process::exit(2);
     }
 }

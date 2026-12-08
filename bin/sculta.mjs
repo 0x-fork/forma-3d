@@ -188,6 +188,12 @@ async function main() {
   if (cmd === "draw" && !drawPath) {
     usageErr("'sculta draw' requires '--out blueprint.svg'");
   }
+  // The render path always gets PNG bytes and the draw path always gets SVG, whatever the file is called.
+  const requireExt = (flag, p, ext) => {
+    if (extname(p).toLowerCase() !== `.${ext}`) usageErr(`${flag} expects a .${ext} path (got '${p}')`);
+  };
+  if (renderPath) requireExt(cmd === "render" ? "--out" : "--render", renderPath, "png");
+  if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
 
   let session;
   try {
