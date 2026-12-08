@@ -687,7 +687,7 @@ impl ParsedStep {
                     }
                 }
             }
-            if pts.len() >= 2 && (pts[0] - *pts.last().unwrap()).len() <= 1e-7 {
+            if pts.len() >= 2 && pts.last().is_some_and(|&last| (pts[0] - last).len() <= 1e-7) {
                 pts.pop();
             }
             if pts.len() >= 3 {
@@ -1122,7 +1122,10 @@ fn tessellate_planar_face(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "analytic STEP face tessellator takes surface frame, bounds, and target mesh metadata"
+)]
 fn tessellate_cylinder_face(
     mesh: &mut PolyMesh,
     origin: Vec3,
@@ -1183,7 +1186,10 @@ fn tessellate_cylinder_face(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "analytic STEP face tessellator takes surface frame, bounds, and target mesh metadata"
+)]
 fn tessellate_cone_face(
     mesh: &mut PolyMesh,
     origin: Vec3,
@@ -1252,7 +1258,10 @@ fn tessellate_cone_face(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "analytic STEP face tessellator takes surface frame, bounds, and target mesh metadata"
+)]
 fn tessellate_sphere_face(
     mesh: &mut PolyMesh,
     center: Vec3,
@@ -1324,7 +1333,10 @@ fn tessellate_sphere_face(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "analytic STEP face tessellator takes surface frame, bounds, and target mesh metadata"
+)]
 fn tessellate_torus_face(
     mesh: &mut PolyMesh,
     center: Vec3,
@@ -1520,7 +1532,9 @@ fn strip_step_comments(input: &str) -> String {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         if ch == '\'' {
             in_str = !in_str;
         }

@@ -24,6 +24,8 @@ pub enum SceneError {
     UnknownPart(String, String),
     #[error("unknown checkpoint '{0}'{1}")]
     UnknownCheckpoint(String, String),
+    #[error("no checkpoints saved (save one with tx checkpoint, or use undo)")]
+    NoCheckpoints,
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("scene has no parts to export")]
@@ -128,6 +130,8 @@ struct SceneSnapshot {
     last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
+    /// Monotonic checkpoint save order (0 for undo/tx snapshots; >0 for saved checkpoints).
+    saved_seq: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -724,6 +728,7 @@ impl Scene {
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
+            saved_seq: 0,
         }
     }
 
@@ -793,12 +798,46 @@ impl Scene {
 
     pub fn checkpoint(&mut self, name: &str) {
         if !self.history.snapshots.contains_key(name) && self.history.snapshots.len() >= 64 {
-            if let Some(oldest) = self.history.snapshots.keys().next().cloned() {
+            if let Some(oldest) = self
+                .history
+                .snapshots
+                .iter()
+                .min_by_key(|(k, s)| (s.saved_seq, k.as_str()))
+                .map(|(k, _)| k.clone())
+            {
                 self.history.snapshots.remove(&oldest);
             }
         }
-        let snap = self.capture_snapshot();
+        let next_seq = self
+            .history
+            .snapshots
+            .values()
+            .map(|s| s.saved_seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut snap = self.capture_snapshot();
+        snap.saved_seq = next_seq;
         self.history.snapshots.insert(name.to_string(), snap);
+    }
+
+    /// Tag of the most recently saved checkpoint, if any.
+    pub fn latest_checkpoint_tag(&self) -> Option<&str> {
+        self.history
+            .snapshots
+            .iter()
+            .max_by_key(|(k, s)| (s.saved_seq, k.as_str()))
+            .map(|(k, _)| k.as_str())
+    }
+
+    /// Roll back to the most recently saved checkpoint and return its tag name.
+    pub fn rollback_latest(&mut self) -> Result<String, SceneError> {
+        let tag = self
+            .latest_checkpoint_tag()
+            .map(str::to_owned)
+            .ok_or(SceneError::NoCheckpoints)?;
+        self.rollback(&tag)?;
+        Ok(tag)
     }
 
     pub fn rollback(&mut self, name: &str) -> Result<(), SceneError> {
@@ -1919,5 +1958,47 @@ mod tests {
         s_self.set_part("self_ix", bad_m).unwrap();
         let rep_self = s_self.lint(crate::invariants::LintOptions::default());
         assert!(rep_self.findings.iter().any(|f| f.code == "SELF_INTERSECTION"));
+    }
+
+    #[test]
+    fn checkpoint_rollback_latest_and_fifo_eviction() {
+        let mut s = Scene::new();
+        assert!(matches!(s.rollback_latest(), Err(SceneError::NoCheckpoints)));
+
+        s.add_box("p", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+        s.checkpoint("before");
+        s.add_box("q", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+        s.checkpoint("middle");
+        s.add_box("r", 3.0, 3.0, 3.0, Vec3::ZERO).unwrap();
+
+        assert_eq!(s.latest_checkpoint_tag(), Some("middle"));
+        let tag = s.rollback_latest().unwrap();
+        assert_eq!(tag, "middle");
+        assert_eq!(s.part_names(), vec!["p".to_string(), "q".to_string()]);
+
+        // Re-saving an existing tag moves it to the most-recent position.
+        s.checkpoint("before");
+        assert_eq!(s.latest_checkpoint_tag(), Some("before"));
+
+        // Aborted transactions restore checkpoint recency order too.
+        let tx = s.begin_transaction();
+        s.checkpoint("transient");
+        assert_eq!(s.latest_checkpoint_tag(), Some("transient"));
+        s.abort_transaction(tx);
+        assert_eq!(s.latest_checkpoint_tag(), Some("before"));
+
+        // Eviction drops the oldest saved checkpoint (not alphabetically first).
+        let mut s_evict = Scene::new();
+        s_evict.add_box("p", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+        s_evict.checkpoint("zzz_oldest");
+        for i in 0..64 {
+            s_evict.checkpoint(&format!("ckpt_{i:02}"));
+        }
+        assert!(matches!(
+            s_evict.rollback("zzz_oldest"),
+            Err(SceneError::UnknownCheckpoint(_, _))
+        ));
+        assert!(s_evict.rollback("ckpt_00").is_ok());
+        assert_eq!(s_evict.latest_checkpoint_tag(), Some("ckpt_63"));
     }
 }
