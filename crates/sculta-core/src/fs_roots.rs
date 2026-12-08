@@ -86,7 +86,13 @@ pub fn normalize_lexically(p: &Path) -> PathBuf {
 
 /// Collect roots from `--root DIR` / `--root=DIR` arguments (other arguments are skipped)
 /// plus the `SCULTA_MCP_ROOT` value, resolved to canonical folders.
-pub fn parse_roots_from<I, S>(args: I, env_root: Option<String>) -> Vec<PathBuf>
+///
+/// This fails closed: a bare `--root`, a blank value, a blank piece of a non-empty
+/// `SCULTA_MCP_ROOT` (`":"`, `"dir:"`, `"a::b"`) or a value that is not an existing folder is
+/// an error, never a dropped root. Dropping one used to start the server with no limit at all,
+/// or with a limit that looked set but allowed nothing. No `--root` and an unset or empty
+/// `SCULTA_MCP_ROOT` give an empty list: unrestricted, as before.
+pub fn parse_roots_from<I, S>(args: I, env_root: Option<String>) -> Result<Vec<PathBuf>, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -96,20 +102,25 @@ where
     while let Some(arg) = iter.next() {
         let s = arg.as_ref();
         if s == "--root" {
-            if let Some(val) = iter.next() {
-                raw.push(val.as_ref().to_string());
+            match iter.next() {
+                Some(val) => raw.push(val.as_ref().to_string()),
+                None => return Err("--root needs a folder".into()),
             }
         } else if let Some(rest) = s.strip_prefix("--root=") {
             raw.push(rest.to_string());
         }
     }
-    if let Some(env) = env_root {
+    if let Some(env) = env_root.filter(|e| !e.is_empty()) {
         raw.extend(std::env::split_paths(&env).map(|p| p.to_string_lossy().into_owned()));
     }
     raw.iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| canonical_path(Path::new(s)).unwrap_or_else(|_| normalize_lexically(Path::new(s))))
+        .map(|s| {
+            let dir = s.trim();
+            if dir.is_empty() || !Path::new(dir).is_dir() {
+                return Err(format!("--root '{dir}' is not a folder"));
+            }
+            canonical_path(Path::new(dir)).map_err(|e| format!("--root '{dir}' cannot be resolved: {e}"))
+        })
         .collect()
 }
 
@@ -137,7 +148,7 @@ pub fn parse_mcp_root_args<S: AsRef<str>>(
             return Err(format!("--mcp only accepts --root DIR (got '{s}')"));
         }
     }
-    Ok(parse_roots_from(args.iter().map(AsRef::as_ref), env_root))
+    parse_roots_from(args.iter().map(AsRef::as_ref), env_root)
 }
 
 /// Refuse `p` when roots are set and it does not resolve inside one of them.
@@ -185,5 +196,44 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn roots_fail_closed() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().unwrap();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let missing = std::env::temp_dir().join("sculta-no-such-root-folder");
+        let missing = missing.to_str().unwrap();
+
+        // Unset or empty: unrestricted, as before.
+        assert!(parse_roots_from::<_, &str>([], None).unwrap().is_empty());
+        assert!(parse_roots_from::<_, &str>([], Some(String::new())).unwrap().is_empty());
+        assert_eq!(parse_roots_from(["--root", dir], None).unwrap().len(), 1);
+        assert_eq!(parse_roots_from::<_, &str>([], Some(dir.into())).unwrap().len(), 1);
+
+        // Every way of naming no folder is an error, never a dropped root.
+        for (args, env) in [
+            (vec!["--root"], None),
+            (vec!["--root", ""], None),
+            (vec!["--root", " "], None),
+            (vec!["--root="], None),
+            (vec!["--root", missing], None),
+            (vec!["--root", dir, "--root="], None),
+            (vec![], Some(sep.to_string())),
+            (vec![], Some(format!("{dir}{sep}"))),
+            (vec![], Some(format!("{dir}{sep}{sep}{dir}"))),
+            (vec![], Some(missing.to_string())),
+        ] {
+            assert!(
+                parse_roots_from(args.iter(), env.clone()).is_err(),
+                "{args:?} env={env:?} must be refused"
+            );
+            // sculta-print and sculta-cad read the same environment variable.
+            if args.is_empty() {
+                assert!(parse_mcp_root_args::<&str>(&[], env.clone()).is_err(), "--mcp env={env:?}");
+            }
+        }
+        assert!(parse_mcp_root_args(&["--root", missing], None).is_err());
     }
 }
