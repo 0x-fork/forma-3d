@@ -889,3 +889,37 @@ fn test_issue_186_section_loops_scale_invariant() {
     let big = make_cylinder(1000.0, 2000.0, 64, 1);
     assert_eq!(section_z(&big, 0.0).loops, 1, "large cylinder loops");
 }
+
+#[test]
+fn issue_281_gear_shell_top_tear() {
+    let gear26 = sculta_core::primitives::make_gear(26, 0.81, 0.27, 20.0, 0.0, 1).unwrap();
+    for t in [0.07, 0.08, 0.09, 0.10, 0.105, 0.11, 0.115, 0.12, 0.13, 0.14, 0.15] {
+        let shelled = sculta_core::ops::shell_solid(&gear26, t, true, 2).unwrap();
+        let inv = MeshInvariants::compute(&shelled);
+        assert!(
+            inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+            "gear(26)|shell({t}) failed: WT={} CW={} NM={} B={}",
+            inv.watertight,
+            inv.consistent_winding,
+            inv.non_manifold_edges,
+            inv.boundary_edges,
+        );
+        assert!(inv.volume > 0.0, "gear(26)|shell({t}) non-positive volume {}", inv.volume);
+    }
+    for z in [12_usize, 20, 21, 30, 40] {
+        let g = sculta_core::primitives::make_gear(z, 0.81, 0.27, 20.0, 0.0, 1).unwrap();
+        for open in [true, false] {
+            let shelled = sculta_core::ops::shell_solid(&g, 0.11, open, 2).unwrap();
+            let inv = MeshInvariants::compute(&shelled);
+            assert!(
+                inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+                "gear({z})|shell(0.11, open={open}) failed: WT={} CW={} NM={} B={}",
+                inv.watertight,
+                inv.consistent_winding,
+                inv.non_manifold_edges,
+                inv.boundary_edges,
+            );
+            assert!(inv.volume > 0.0);
+        }
+    }
+}
