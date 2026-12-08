@@ -84,7 +84,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `box(sx, sy, sz, at=, z0=)` | Axis-aligned box |
 | `cyl(r, h, segs=32, axis=x\|y\|z, at=, z0=)` | Cylinder (`axis=x`, `y`, or `z` unquoted, default `z`; `segs=6` gives hex vertices at `k*60°`) |
 | `cone(r0, r1, h)` | Frustum / cone |
-| `sphere(r)` | UV sphere |
+| `sphere(r, segs=32, rings=)` | UV sphere (`rings` = latitude bands, default `max(segs/2, 12)`; set both low for a faceted ball) |
 | `torus(R, r)` | Major radius `R`, tube radius `r` |
 | `pipe(ro, ri, h)` | Hollow cylindrical tube |
 | `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0)` | Involute spur gear (tooth 0 on `+X`; mesh pair at center distance `m*(z1+z2)/2` with gear 2 rotated `180/z2` deg if `z2` is even, `0` deg if `z2` is odd) |

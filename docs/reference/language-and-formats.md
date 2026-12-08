@@ -23,8 +23,8 @@ Authoritative specification for Sculta's two modeling dialects, semantic selecto
 | --- | --- | --- |
 | `box` | `box(sx, sy, sz, at=, z0=)` | Centered at origin unless `at` or `z0` is given. |
 | `cyl` | `cyl(r, h, segs=32, axis=z, at=, z0=)` | `segs=6` places vertices at `k * 60` degrees. |
-| `cone` | `cone(r0, r1, h)` | Tapered frustum or cone when `r1=0`. |
-| `sphere` | `sphere(r)` | Closed watertight UV/polyhedral sphere. |
+| `cone` | `cone(r0, r1, h, segs=32)` | Tapered frustum or cone when `r1=0`. |
+| `sphere` | `sphere(r, segs=32, rings=)` | Closed watertight UV/polyhedral sphere. `segs` sets the longitude sectors and `rings` the latitude bands (default `max(segs/2, 12)`, range 3-48), so `sphere(r, segs=6, rings=4)` gives a low-poly ball. |
 | `torus` | `torus(R, r)` | Major radius `R`, minor tube radius `r`. |
 | `revolve` | `revolve([(r, z), ...], segs=32)` | Lathe profile around Z; auto-closes to `r = 0`. |
 | `arc_tube` | `arc_tube(center=(x, y, z), rx=, rz=, start=-90, end=90, r=0.08)` | Swept tube along an XZ elliptical arc (degrees). |
