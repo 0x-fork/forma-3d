@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived benchmark snapshot (v0.1 baseline study).** For current documentation and APIs, see [docs/README.md](README.md).
+
 # Phase 1.2 — Baseline Evaluation Report: Stock Headless Blender 5.3 (`bpy`)
 
 ## 1. Experimental Setup
