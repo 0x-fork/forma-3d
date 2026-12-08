@@ -118,7 +118,10 @@ impl NurbsSurface {
     }
 
     /// Construct from STEP `B_SPLINE_SURFACE_WITH_KNOTS` multiplicity + unique-knot arrays.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors STEP B_SPLINE_SURFACE_WITH_KNOTS parameter list"
+    )]
     pub fn from_step_knots(
         degree_u: usize,
         degree_v: usize,

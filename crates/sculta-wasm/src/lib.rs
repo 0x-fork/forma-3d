@@ -431,9 +431,15 @@ pub unsafe extern "C" fn sculta_session_tx(
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
     // SAFETY: Caller upholds the `# Safety` contract for `tag_ptr`/`tag_len`.
-    let tag = match unsafe { read_utf8(tag_ptr, tag_len) } {
-        Ok(s) if !s.is_empty() => s,
-        Ok(_) => "default".to_string(),
+    let tag_opt = match unsafe { read_utf8(tag_ptr, tag_len) } {
+        Ok(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
     STATE.with(|st| {
@@ -443,16 +449,22 @@ pub unsafe extern "C" fn sculta_session_tx(
         };
         let res: Result<String, String> = match action.as_str() {
             "checkpoint" => {
-                scene.checkpoint(&tag);
+                let tag = tag_opt.as_deref().unwrap_or("default");
+                scene.checkpoint(tag);
                 Ok(format!(
                     "OK checkpoint '{tag}' saved (parts={})",
                     scene.part_names().len()
                 ))
             }
-            "rollback" => scene
-                .rollback(&tag)
-                .map(|_| format!("OK rolled back to '{tag}'\n{}", scene.observe(0.0, None).text))
-                .map_err(|e| e.to_string()),
+            "rollback" => {
+                let rolled = match tag_opt.as_deref() {
+                    Some(tag) => scene.rollback(tag).map(|()| tag.to_string()),
+                    None => scene.rollback_latest(),
+                };
+                rolled
+                    .map(|tag| format!("OK rolled back to '{tag}'\n{}", scene.observe(0.0, None).text))
+                    .map_err(|e| e.to_string())
+            }
             "undo" => scene
                 .undo()
                 .map(|_| format!("OK undo\n{}", scene.observe(0.0, None).text))
@@ -622,7 +634,7 @@ pub unsafe extern "C" fn sculta_session_export_png_view(
     };
     // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
-        Ok(s) if !s.is_empty() => s,
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
         Ok(_) => "quad".to_string(),
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
@@ -725,7 +737,7 @@ pub unsafe extern "C" fn sculta_session_export_scene_png_view(
 ) -> u32 {
     // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
-        Ok(s) if !s.is_empty() => s,
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
         Ok(_) => "quad".to_string(),
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
@@ -739,6 +751,19 @@ pub unsafe extern "C" fn sculta_session_export_scene_png_view(
             Ok(bytes) => s.set_ok_bytes(bytes),
             Err(e) => s.set_err(e.to_string()),
         }
+    })
+}
+
+/// Record that the current scene revision has been visually rendered (e.g. after writing a PNG to disk).
+#[no_mangle]
+pub extern "C" fn sculta_session_mark_rendered(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.mark_rendered();
+        s.set_ok_str("OK")
     })
 }
 

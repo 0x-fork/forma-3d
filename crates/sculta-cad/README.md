@@ -1,6 +1,6 @@
 # `sculta-cad` — Opt-In Pure-Rust CAD, STEP/NURBS, CNC DFM & Spatial Probing Plugin
 
-`sculta-cad` is an optional companion crate, CLI binary, and stdio MCP server for [Sculta](../../README.md) (mirroring [`sculta-print`](../sculta-print/README.md)). It stays **out of `workspace.default-members`**, so core `sculta`, `sculta-mcp`, and `sculta.wasm` keep zero extra binary weight or token overhead unless you opt in.
+`sculta-cad` is an optional companion crate, CLI binary, and stdio MCP server for [Sculta](../../README.md) (mirroring [`sculta-print`](../sculta-print/)). It stays **out of `workspace.default-members`**, so core `sculta`, `sculta-mcp`, and `sculta.wasm` keep zero extra binary weight or token overhead unless you opt in.
 
 Core analytic B-Rep STEP AP214 **export** remains built into `sculta-core` (`sculta eval --out part.step`). `sculta-cad` layers the deeper mechanical engineering & interactive CAD workflows on top:
 

@@ -37,6 +37,7 @@ enum Tok {
     Plus,
     Minus,
     Star,
+    Percent,
     Slash,
     Newline,
     Eof,
@@ -58,6 +59,7 @@ impl Tok {
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
             Tok::Star => "'*'".into(),
+            Tok::Percent => "'%'".into(),
             Tok::Slash => "'/'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
@@ -128,6 +130,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             '-' => { out.push((Tok::Minus, line)); i += 1; }
             '*' => { out.push((Tok::Star, line)); i += 1; }
             '/' => { out.push((Tok::Slash, line)); i += 1; }
+            '%' => { out.push((Tok::Percent, line)); i += 1; }
             ';' => { out.push((Tok::Newline, line)); i += 1; }
             '"' | '\'' => {
                 let q = c;
@@ -277,6 +280,24 @@ impl Val {
 
 const MAX_PARSE_DEPTH: usize = 128;
 const MAX_BATCH_POINTS: usize = 512;
+
+/// Every item of a non-empty list as a mesh (a list piped or passed where a mesh is expected).
+fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
+    if items.is_empty() {
+        return Err(format!("{ctx}: expected mesh, got an empty list"));
+    }
+    if items.len() > MAX_BATCH_POINTS {
+        return Err(format!("{ctx}: list of {} meshes exceeds limit ({MAX_BATCH_POINTS})", items.len()));
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            Val::Mesh(m) => Ok(m),
+            _ => Err(format!("{ctx}: expected mesh or list of meshes (item {i} is not a mesh)")),
+        })
+        .collect()
+}
 const MAX_COMP_ITERS: usize = 512;
 const MAX_TOTAL_COMP_STEPS: usize = 8192;
 const MAX_MACRO_DEPTH: usize = 16;
@@ -349,6 +370,54 @@ fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
     Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"))
 }
 
+/// A result of `-0.0` becomes `0.0`, so it never prints or exports as `-0`.
+fn no_negative_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Result of a new maths function: an error if not finite (as `sqrt`), and `0.0` for `-0.0`.
+fn finite_result(v: f64, ctx: &str) -> Result<Val, String> {
+    Ok(Val::Num(no_negative_zero(check_finite(v, ctx)?)))
+}
+
+/// `a % b` as in Python: the remainder takes the sign of `b`, so `-1 % 3` is 2. `None` when `b` is 0.
+fn floored_rem(a: f64, b: f64) -> Option<f64> {
+    if b == 0.0 {
+        return None;
+    }
+    let r = a % b;
+    let r = if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r };
+    Some(no_negative_zero(r))
+}
+
+/// SplitMix64 finaliser: every input bit affects every output bit.
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// A `rand` argument must be a whole number within 2^32. Platform maths (`sin`, `cos`, `atan2`, `pow`)
+/// can differ in the last bit between native and WASM; below 2^32 that cannot turn one whole number into
+/// another, so such a value passed straight in fails on at least one target (from 2^52 up every double is
+/// whole). A whole number computed from it (`round`, a subtraction) can still differ between targets.
+/// The message leaves the value out: the targets print it with different digits.
+fn rand_arg(v: f64, arg: &str, ctx: &str) -> Result<f64, String> {
+    if v.fract() == 0.0 && v.abs() <= 4_294_967_296.0 {
+        Ok(v)
+    } else {
+        Err(format!("{ctx}: {arg} must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed"))
+    }
+}
+
+/// `rand(i, seed)`: a number in `[0, 1)` fixed by its two arguments. There is no generator state,
+/// so the same arguments give the same number on every run and platform, whatever the call order.
+fn seeded_rand(i: f64, seed: f64) -> f64 {
+    let h = mix64(no_negative_zero(i).to_bits() ^ mix64(no_negative_zero(seed).to_bits()));
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let ab: Vec<char> = a.chars().collect();
     let bb: Vec<char> = b.chars().collect();
@@ -410,6 +479,9 @@ fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => 1,
         "atan2" => 2,
+        "floor" | "ceil" | "round" => 1,
+        "pow" | "rand" => 2,
+        "clamp" => 3,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -490,7 +562,7 @@ const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
-    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
+    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow", "rand",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -566,6 +638,11 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => &["x"],
         "atan2" => &["y", "x"],
+        "floor" | "ceil" | "round" => &["x"],
+        "min" | "max" => &[],
+        "clamp" => &["x", "lo", "hi"],
+        "pow" => &["base", "exp"],
+        "rand" => &["i", "seed"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -579,7 +656,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
         "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
-        "sphere" => &["r", "radius", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "sphere" => &["r", "radius", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
         "torus" => &["R", "major", "r", "minor", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
@@ -753,6 +830,13 @@ impl<'a> Parser<'a> {
                 return Err(format!("script exceeds maximum statement limit ({max_stmts})"));
             }
             self.parse_stmt()?;
+            if !matches!(self.peek(), Tok::Newline | Tok::Eof) {
+                return Err(format!(
+                    "line {}: unexpected {} after end of statement (one statement per line, or separate with ';')",
+                    self.line(),
+                    self.peek().describe()
+                ));
+            }
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
             }
@@ -1053,7 +1137,7 @@ impl<'a> Parser<'a> {
                     used_bool_op = true;
                 }
                 let (pos_args, kw_args) = args_res?;
-                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
+                let base = self.mesh_or_union(cur, &format!("line {line}: pipe into '{op_name}'"))?;
                 let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
                 cur = Val::Mesh(next_mesh);
             }
@@ -1089,14 +1173,18 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::Star | Tok::Slash) {
+        while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent) {
             let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
             let ctx = format!("line {line}: arithmetic");
             let a = lhs.as_num(&ctx)?;
             let b = rhs.as_num(&ctx)?;
-            let r = if op == Tok::Star { a * b } else { a / b };
+            let r = match op {
+                Tok::Star => a * b,
+                Tok::Slash => a / b,
+                _ => floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
+            };
             lhs = Val::Num(check_finite(r, &ctx)?);
         }
         Ok(lhs)
@@ -1568,6 +1656,46 @@ impl<'a> Parser<'a> {
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.to_degrees(), "deg")?)),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "floor" | "ceil" | "round" => {
+                let x = get_num(0, "x", None)?;
+                let r = match name {
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
+                    _ => x.round(),
+                };
+                return finite_result(r, &ctx);
+            }
+            "min" | "max" => {
+                if pos.len() < 2 {
+                    return Err(format!("{ctx}: takes at least 2 positional arguments, got {}", pos.len()));
+                }
+                let mut acc = if name == "min" { f64::INFINITY } else { f64::NEG_INFINITY };
+                for v in &pos {
+                    let x = v.as_num(&ctx)?;
+                    acc = if name == "min" { acc.min(x) } else { acc.max(x) };
+                }
+                return finite_result(acc, &ctx);
+            }
+            "clamp" => {
+                let x = get_num(0, "x", None)?;
+                let lo = get_num(1, "lo", None)?;
+                let hi = get_num(2, "hi", None)?;
+                if lo > hi {
+                    return Err(format!("{ctx}: lo ({lo}) must not be greater than hi ({hi})"));
+                }
+                // max/min rather than f64::clamp, which panics on a NaN bound.
+                return finite_result(x.max(lo).min(hi), &ctx);
+            }
+            "pow" => {
+                let base = get_num(0, "base", None)?;
+                let exp = get_num(1, "exp", None)?;
+                return finite_result(base.powf(exp), &ctx);
+            }
+            "rand" => {
+                let i = rand_arg(get_num(0, "i", None)?, "i", &ctx)?;
+                let seed = rand_arg(get_num(1, "seed", Some(0.0))?, "seed", &ctx)?;
+                return Ok(Val::Num(seeded_rand(i, seed)));
+            }
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
@@ -1836,7 +1964,13 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
                 let mut rest = pos;
-                let base = rest.remove(0).as_mesh(&ctx)?;
+                let first = rest.remove(0);
+                let was_list = matches!(first, Val::List(_));
+                let base = self.mesh_or_union(first, &ctx)?;
+                // `union([a, b, c])` / `add([a, b, c])`: the list is the whole operation.
+                if was_list && rest.is_empty() && kw.is_empty() && matches!(name, "add" | "union") {
+                    return Ok(Val::Mesh(base));
+                }
                 let out = self.apply_pipe_op(base, name, rest, kw, line)?;
                 return Ok(Val::Mesh(out));
             }
@@ -1886,7 +2020,17 @@ impl<'a> Parser<'a> {
                 }
                 let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "sphere", "segs", segs, 4, 96);
-                sculta_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
+                // rings= sets the latitude bands explicitly, so a low-poly ball
+                // (e.g. segs=6, rings=4) is possible; the default keeps at least 12.
+                let rings = match kw.get("rings") {
+                    Some(v) => {
+                        let n = whole_count(v.as_num(&ctx)?, &ctx)?;
+                        warn_if_clamped(self.scene, "sphere", "rings", n, 3, 48);
+                        n
+                    }
+                    None => (segs / 2).max(12),
+                };
+                sculta_core::primitives::make_sphere(r, segs, rings, op_id)
             }
             "torus" => {
                 let maj = get_num_any(0, &["R", "major"], None)?;
@@ -2193,6 +2337,24 @@ impl<'a> Parser<'a> {
         Ok(Val::Mesh(mesh))
     }
 
+    /// A mesh, or a list of meshes taken as their boolean union, so
+    /// `[cyl(...) for i in range(n)] | flat()` and `add([a, b])` work.
+    fn mesh_or_union(&mut self, v: Val, ctx: &str) -> Result<PolyMesh, String> {
+        match v {
+            Val::List(items) => {
+                let mut meshes = mesh_list(items, ctx)?;
+                let first = meshes.remove(0);
+                if meshes.is_empty() {
+                    return Ok(first);
+                }
+                let op_id = self.scene.next_op();
+                sculta_core::boolean::boolean_batch(&first, &meshes, BoolOp::Union, None, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
+            }
+            other => other.as_mesh(ctx),
+        }
+    }
+
     fn apply_pipe_op(
         &mut self,
         mesh: PolyMesh,
@@ -2226,7 +2388,19 @@ impl<'a> Parser<'a> {
                     "intersect" => BoolOp::Intersect,
                     _ => BoolOp::Difference,
                 };
-                let other_mesh = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing operand"))?.as_mesh(&ctx)?;
+                let operand = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing operand"))?;
+                // A list operand stands for its union: add/cut take every mesh as a tool;
+                // intersect keeps what lies inside any of them.
+                let mut others: Vec<PolyMesh> = match operand {
+                    Val::List(items) => mesh_list(items.clone(), &ctx)?,
+                    v => vec![v.as_mesh(&ctx)?],
+                };
+                if kind == BoolOp::Intersect && others.len() > 1 {
+                    let first = others.remove(0);
+                    let u = sculta_core::boolean::boolean_batch(&first, &others, BoolOp::Union, None, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    others = vec![u];
+                }
                 let placements = if let Some(at) = kw.get("at") {
                     let pts = at.as_vec3_list(&ctx)?;
                     if pts.len() > MAX_BATCH_POINTS {
@@ -2236,21 +2410,30 @@ impl<'a> Parser<'a> {
                 } else {
                     vec![Vec3::ZERO]
                 };
-                if placements.len() > 1 {
+                if placements.len() * others.len() > MAX_BATCH_POINTS {
+                    return Err(format!(
+                        "{ctx}: {} tools x {} placements exceeds limit ({MAX_BATCH_POINTS})",
+                        others.len(),
+                        placements.len()
+                    ));
+                }
+                if placements.len() * others.len() > 1 {
                     let tools: Vec<PolyMesh> = placements
-                        .into_iter()
-                        .map(|p| {
-                            let mut inst = other_mesh.clone();
-                            if p.len_sq() > 1e-12 {
-                                inst.translate(p);
-                            }
-                            inst
+                        .iter()
+                        .flat_map(|&p| {
+                            others.iter().map(move |o| {
+                                let mut inst = o.clone();
+                                if p.len_sq() > 1e-12 {
+                                    inst.translate(p);
+                                }
+                                inst
+                            })
                         })
                         .collect();
                     mesh = sculta_core::boolean::boolean_batch(&mesh, &tools, kind, None, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
-                } else if let Some(&p) = placements.first() {
-                    let mut inst = other_mesh;
+                } else if let (Some(&p), Some(o)) = (placements.first(), others.pop()) {
+                    let mut inst = o;
                     if p.len_sq() > 1e-12 {
                         inst.translate(p);
                     }
