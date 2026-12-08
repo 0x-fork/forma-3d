@@ -8,7 +8,7 @@
 
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { delimiter, dirname, extname, resolve, sep } from "node:path";
+import { delimiter, dirname, extname, isAbsolute, join, parse, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadSculta } from "../lib/index.mjs";
@@ -100,46 +100,69 @@ function parseRoots(argv, envRoot) {
     }
   }
   if (typeof envRoot === "string") roots.push(...envRoot.split(delimiter));
-  return roots.map((r) => r.trim()).filter(Boolean).map(canonicalPath);
+  const given = roots.map((r) => r.trim()).filter(Boolean);
+  // A root that cannot be resolved allows nothing, as in the native server.
+  return { limited: given.length > 0, dirs: given.map((r) => realPath(r)).filter((r) => r !== null) };
 }
 
-/** Resolve symlinks (including dangling links) on the path and its ancestors so a link cannot point outside a root. */
-function canonicalPath(p) {
-  let abs = resolve(p);
-  for (let hop = 0; hop < 40; hop++) {
-    let cur = abs;
-    const tail = [];
-    let followed = null;
-    while (true) {
-      try {
-        const base = realpathSync(cur);
-        return tail.length ? resolve(base, ...tail) : base;
-      } catch {
-        // Not directly resolvable: check if `cur` itself is a dangling symlink before walking up.
-      }
-      try {
-        if (lstatSync(cur).isSymbolicLink()) {
-          const target = readlinkSync(cur);
-          followed = resolve(dirname(cur), target, ...tail);
-          break;
-        }
-      } catch {
-        // Path does not exist yet; walk up to parent.
-      }
-      const parent = dirname(cur);
-      if (parent === cur) {
-        return tail.length ? resolve(cur, ...tail) : cur;
-      }
-      tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
-      cur = parent;
+/** Most symlinks followed while resolving one path, as Linux's own limit. */
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Where `p` really points: symlinks (dangling ones too) resolved on the nearest existing
+ * ancestor, then the missing tail appended. Returns null for a symlink loop, an unreadable
+ * link, or a ".." after a missing folder: collapsing that on paper would skip any symlink
+ * before it, so the caller refuses it rather than guess. Uses realpath(3), not Node's
+ * JS realpath, which collapses ".." before looking at the disk.
+ *
+ * A path is checked, then opened again by name, so a symlink swapped inside a root between
+ * the two can escape. Exploiting that needs a second writer inside the root.
+ */
+function realPath(p, hops = 0) {
+  // A drive-relative path ("D:foo" on Windows) is relative to that drive's own folder, not ours.
+  if (!isAbsolute(p) && parse(p).root !== "") return null;
+  const abs = isAbsolute(p) ? p : process.cwd() + sep + p;
+  // Split by hand: path.join and path.resolve would collapse ".." on paper.
+  const top = parse(abs).root;
+  const parts = abs
+    .slice(top.length)
+    .split(sep === "\\" ? /[\\/]/ : "/")
+    .filter((s) => s !== "" && s !== ".");
+  const tail = [];
+  for (;;) {
+    const cur = top + parts.join(sep);
+    try {
+      return join(realpathSync.native(cur), ...tail);
+    } catch {
+      // Not resolvable as it stands: a dangling link, or a part that does not exist yet.
     }
-    if (followed !== null) {
-      abs = followed;
-    } else {
-      break;
+    let isLink = false;
+    try {
+      isLink = lstatSync(cur).isSymbolicLink();
+    } catch {
+      // Does not exist yet.
     }
+    if (isLink) {
+      if (hops >= MAX_LINK_HOPS) return null;
+      let target;
+      try {
+        target = readlinkSync(cur);
+      } catch {
+        return null;
+      }
+      if (!isAbsolute(target) && parse(target).root !== "") return null;
+      // A rooted target with no drive (\foo on Windows) stays on the link's drive.
+      const noDrive = sep === "\\" && /^[\\/](?![\\/])/.test(target);
+      const next = !isAbsolute(target)
+        ? top + [...parts.slice(0, -1), target].join(sep)
+        : noDrive
+          ? top.replace(/[\\/]+$/, "") + target
+          : target;
+      return realPath([next, ...tail].join(sep), hops + 1);
+    }
+    if (parts.length === 0 || parts[parts.length - 1] === "..") return null;
+    tail.unshift(parts.pop());
   }
-  throw new Error(`path '${p}' exceeds symlink resolution limit`);
 }
 
 // Opt-in file-access roots (`--root DIR`, repeatable, or `SCULTA_MCP_ROOT=DIR[:DIR]`).
@@ -147,12 +170,16 @@ function canonicalPath(p) {
 const ROOTS = parseRoots(process.argv.slice(2), process.env.SCULTA_MCP_ROOT);
 
 function assertInsideRoots(p, what) {
-  if (ROOTS.length === 0) return;
-  const real = canonicalPath(p);
-  if (ROOTS.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))) {
+  if (!ROOTS.limited) return;
+  const real = realPath(p);
+  if (
+    real !== null &&
+    ROOTS.dirs.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))
+  ) {
     return;
   }
-  throw new Error(`${what} '${p}' is outside the allowed --root folder(s): ${ROOTS.join(", ")}`);
+  if (ROOTS.dirs.length === 0) throw new Error(`${what} '${p}' refused: no --root folder could be resolved`);
+  throw new Error(`${what} '${p}' is outside the allowed --root folder(s): ${ROOTS.dirs.join(", ")}`);
 }
 
 function parseLogPath(argv, envLog) {

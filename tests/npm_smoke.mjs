@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -721,7 +721,36 @@ section(flange, 0.0)
   assert.equal(existsSync(join(outsideDir, "dangling-target.stl")), false);
   assert.equal(rootResponses[5].result.isError, true); // scene empty after refused eval, but path accepted
   assert.ok(rootResponses[5].result.content[0].text.includes("no parts"), rootResponses[5].result.content[0].text);
-  console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..', load())");
+  // A .blend goes where the root check said it would: root/deep links to root/x/y/z, so
+  // root/deep/../../newdir is root/x/newdir on disk, not tmp/newdir as read on paper.
+  // A stand-in Blender writes the file named in save_as_mainfile.
+  mkdirSync(join(rootDir, "x", "y", "z"), { recursive: true });
+  symlinkSync(join(rootDir, "x", "y", "z"), join(rootDir, "deep"));
+  const fakeBlender = join(tmp, "fake-blender.cjs");
+  writeFileSync(
+    fakeBlender,
+    "#!/usr/bin/env node\nconst m = process.argv.at(-1).match(/save_as_mainfile\\(filepath=(\".*\")\\)/);\nrequire(\"fs\").writeFileSync(JSON.parse(m[1]), \"BLEND\");\n",
+    { mode: 0o755 }
+  );
+  const blendReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)" } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/deep/../../newdir/b.blend" } } },
+    // root/link/.. is tmp on disk, though it reads as root on paper.
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/link/../escape.stl" } } },
+  ];
+  const blendRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir], {
+    input: blendReqs.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    env: { ...process.env, BLENDER_BIN: fakeBlender },
+    encoding: "utf-8",
+  });
+  const [, blendResp, escapeResp] = blendRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  const blendText = blendResp.result.content[0].text;
+  const escapeText = escapeResp.result.content[0].text;
+  assert.ok(escapeText.includes("outside the allowed --root"), escapeText);
+  assert.equal(existsSync(join(tmp, "escape.stl")), false, escapeText);
+  assert.equal(existsSync(join(tmp, "newdir")), false, `.blend export left the root: ${blendText}`);
+  assert.ok(existsSync(join(rootDir, "x", "newdir", "b.blend")), blendText);
+  console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
