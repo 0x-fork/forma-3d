@@ -1,0 +1,12 @@
+[package]
+name = "sculta-lang"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sculta-core = { path = "../sculta-core" }
+
+[lints]
+workspace = true
