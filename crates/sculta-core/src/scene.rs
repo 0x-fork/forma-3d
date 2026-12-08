@@ -171,8 +171,8 @@ pub struct Scene {
     history: Box<SceneHistory>,
     op_counter: u32,
     revision: u64,
-    last_rendered_rev: Option<u64>,
-    last_exported_rev: Option<u64>,
+    last_rendered_rev: u64,
+    last_exported_rev: u64,
     /// Length unit of model coordinates (default metre); declared/converted by unit-aware exporters.
     pub unit: Unit,
     /// glTF export defaults (pivot, auto-smooth), set by `pivot(...)` / `smooth(...)` statements or CLI flags.
@@ -180,6 +180,9 @@ pub struct Scene {
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
+    /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
+    /// Boxed to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
+    fs_import_roots: Option<Box<[std::path::PathBuf]>>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
@@ -215,13 +218,14 @@ impl Scene {
             history: Box::new(SceneHistory::default()),
             op_counter: 0,
             revision: 0,
-            last_rendered_rev: None,
-            last_exported_rev: None,
+            last_rendered_rev: u64::MAX,
+            last_exported_rev: u64::MAX,
             unit: Unit::default(),
             export_settings: ExportSettings::default(),
             strict_manifold: false,
             allow_fs_import: true,
             fs_import_root: None,
+            fs_import_roots: None,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             assets: BTreeMap::new(),
@@ -246,32 +250,46 @@ impl Scene {
 
     /// Record that the current scene revision has been visually rendered (e.g. PNG preview).
     pub fn mark_rendered(&mut self) {
-        self.last_rendered_rev = Some(self.revision);
+        self.last_rendered_rev = self.revision;
     }
 
     /// Record that the current scene revision has been exported (e.g. GLB/STEP/3MF/STL/OBJ/SVG/BLEND).
     pub fn mark_exported(&mut self) {
-        self.last_exported_rev = Some(self.revision);
+        self.last_exported_rev = self.revision;
     }
 
     /// Revision number of the most recent recorded render, if any.
     pub fn last_rendered_revision(&self) -> Option<u64> {
-        self.last_rendered_rev
+        (self.last_rendered_rev != u64::MAX).then_some(self.last_rendered_rev)
     }
 
     /// Revision number of the most recent recorded export, if any.
     pub fn last_exported_revision(&self) -> Option<u64> {
-        self.last_exported_rev
+        (self.last_exported_rev != u64::MAX).then_some(self.last_exported_rev)
     }
 
     /// True if a render was previously recorded and the scene has mutated since then.
     pub fn is_stale_since_render(&self) -> bool {
-        self.last_rendered_rev.is_some_and(|r| r < self.revision)
+        self.last_rendered_revision().is_some_and(|r| r < self.revision)
     }
 
     /// True if an export was previously recorded and the scene has mutated since then.
     pub fn is_stale_since_export(&self) -> bool {
-        self.last_exported_rev.is_some_and(|r| r < self.revision)
+        self.last_exported_revision().is_some_and(|r| r < self.revision)
+    }
+
+    /// Configure multiple allowed root directories for filesystem imports (`load()`/`import()`).
+    pub fn set_fs_import_roots(&mut self, roots: Vec<std::path::PathBuf>) {
+        self.fs_import_roots = if roots.is_empty() {
+            None
+        } else {
+            Some(roots.into_boxed_slice())
+        };
+    }
+
+    /// Additional allowed root directories for filesystem imports.
+    pub fn fs_import_roots(&self) -> &[std::path::PathBuf] {
+        self.fs_import_roots.as_deref().unwrap_or(&[])
     }
 
     /// Compact verification/export freshness summary for agents and supervising Watchers.
@@ -290,8 +308,8 @@ impl Scene {
         Some(format!(
             "sync: rev=r{} {} {}",
             self.revision,
-            fmt_slot("render", self.last_rendered_rev),
-            fmt_slot("export", self.last_exported_rev),
+            fmt_slot("render", self.last_rendered_revision()),
+            fmt_slot("export", self.last_exported_revision()),
         ))
     }
 
@@ -354,20 +372,42 @@ impl Scene {
             ));
         }
         let target = Path::new(path_or_key);
-        let Some(root) = &self.fs_import_root else {
+        let extra_roots = self.fs_import_roots();
+        if self.fs_import_root.is_none() && extra_roots.is_empty() {
             return Ok(target.to_owned());
-        };
-        let canon_root = std::fs::canonicalize(root)
-            .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+        }
         let canon_file = std::fs::canonicalize(target)
             .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
-        if !canon_file.starts_with(&canon_root) {
-            return Err(format!(
-                "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
-                root.display()
-            ));
+        if let Some(root) = &self.fs_import_root {
+            let canon_root = std::fs::canonicalize(root)
+                .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+            if canon_file.starts_with(&canon_root) {
+                return Ok(canon_file);
+            }
+            if extra_roots.is_empty() {
+                return Err(format!(
+                    "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
+                    root.display()
+                ));
+            }
         }
-        Ok(canon_file)
+        for root in extra_roots {
+            if let Ok(canon_root) = std::fs::canonicalize(root) {
+                if canon_file.starts_with(&canon_root) {
+                    return Ok(canon_file);
+                }
+            }
+        }
+        let list: Vec<String> = self
+            .fs_import_root
+            .iter()
+            .chain(extra_roots.iter())
+            .map(|r| r.display().to_string())
+            .collect();
+        Err(format!(
+            "filesystem import path '{path_or_key}' is outside the allowed --root folder(s): {}",
+            list.join(", ")
+        ))
     }
 
     /// Read a GLB as named, static CAD parts. Positions use the current scene's unit.
@@ -631,6 +671,7 @@ impl Scene {
         out.max_faces_per_part = 0;
         out.allow_fs_import = self.allow_fs_import;
         out.fs_import_root = self.fs_import_root.clone();
+        out.fs_import_roots = self.fs_import_roots.clone();
         out.max_statements = self.max_statements;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();

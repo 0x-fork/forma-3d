@@ -6,9 +6,9 @@
  * named `view`, single-part `inspect(part=...)`, staleness tracking, and `--log`/`SCULTA_MCP_LOG`.
  */
 
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, extname } from "node:path";
+import { delimiter, dirname, extname, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadSculta } from "../lib/index.mjs";
@@ -88,6 +88,71 @@ function buildToolsSchema(specPipe) {
       },
     },
   ];
+}
+
+function parseRoots(argv, envRoot) {
+  const roots = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--root" && i + 1 < argv.length) {
+      roots.push(argv[++i]);
+    } else if (argv[i].startsWith("--root=")) {
+      roots.push(argv[i].slice("--root=".length));
+    }
+  }
+  if (typeof envRoot === "string") roots.push(...envRoot.split(delimiter));
+  return roots.map((r) => r.trim()).filter(Boolean).map(canonicalPath);
+}
+
+/** Resolve symlinks (including dangling links) on the path and its ancestors so a link cannot point outside a root. */
+function canonicalPath(p) {
+  let abs = resolve(p);
+  for (let hop = 0; hop < 40; hop++) {
+    let cur = abs;
+    const tail = [];
+    let followed = null;
+    while (true) {
+      try {
+        const base = realpathSync(cur);
+        return tail.length ? resolve(base, ...tail) : base;
+      } catch {
+        // Not directly resolvable: check if `cur` itself is a dangling symlink before walking up.
+      }
+      try {
+        if (lstatSync(cur).isSymbolicLink()) {
+          const target = readlinkSync(cur);
+          followed = resolve(dirname(cur), target, ...tail);
+          break;
+        }
+      } catch {
+        // Path does not exist yet; walk up to parent.
+      }
+      const parent = dirname(cur);
+      if (parent === cur) {
+        return tail.length ? resolve(cur, ...tail) : cur;
+      }
+      tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
+      cur = parent;
+    }
+    if (followed !== null) {
+      abs = followed;
+    } else {
+      break;
+    }
+  }
+  throw new Error(`path '${p}' exceeds symlink resolution limit`);
+}
+
+// Opt-in file-access roots (`--root DIR`, repeatable, or `SCULTA_MCP_ROOT=DIR[:DIR]`).
+// Empty = unrestricted (previous behaviour).
+const ROOTS = parseRoots(process.argv.slice(2), process.env.SCULTA_MCP_ROOT);
+
+function assertInsideRoots(p, what) {
+  if (ROOTS.length === 0) return;
+  const real = canonicalPath(p);
+  if (ROOTS.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))) {
+    return;
+  }
+  throw new Error(`${what} '${p}' is outside the allowed --root folder(s): ${ROOTS.join(", ")}`);
 }
 
 function parseLogPath(argv, envLog) {
@@ -263,6 +328,7 @@ async function preloadLocalAssets(session, code) {
     const key = m[1].trim();
     if (!key || seen.has(key)) continue;
     seen.add(key);
+    assertInsideRoots(key, "load() path");
     try {
       const bytes = await readFile(key);
       session.insertAsset(key, bytes);
@@ -279,6 +345,7 @@ async function handleToolCall(engine, session, name, args) {
         return [true, "ERR: missing 'code' string", []];
       }
       const outPaths = collectEvalOutPaths(args);
+      for (const p of outPaths) assertInsideRoots(p, "output path");
       const strict = args.strict == null ? true : Boolean(args.strict);
       await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
@@ -338,6 +405,7 @@ async function handleToolCall(engine, session, name, args) {
     }
     if (name === "export") {
       const paths = collectExportPaths(args);
+      for (const p of paths) assertInsideRoots(p, "output path");
       const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
       const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;
