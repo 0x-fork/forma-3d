@@ -191,6 +191,15 @@ fn collect_export_paths(args: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    None
+}
+
 fn export_single_path(
     scene: &mut Scene,
     p: &str,
@@ -221,8 +230,9 @@ fn export_single_path(
                 })
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_rendered();
+            let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
             let msg = format!(
-                "OK rendered {size}x{size} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
+                "OK rendered {w}x{h} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
                 scene.part_names().len(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -261,8 +271,9 @@ fn export_single_path(
             })
             .map_err(|e| format!("ERR: {e}"))?;
         scene.mark_rendered();
+        let (w, h) = png_dimensions(&bytes).unwrap_or((size as u32, size as u32));
         let msg = format!(
-            "OK rendered {size}x{size} {view} preview '{p}' [{:.2}ms]",
+            "OK rendered {w}x{h} {view} preview '{p}' [{:.2}ms]",
             t0.elapsed().as_secs_f64() * 1000.0
         );
         Ok((msg, Some(bytes)))
@@ -444,9 +455,14 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
         }
         "tx" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("default");
+            let tag_opt = args
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let msg = match action {
                 "checkpoint" => {
+                    let tag = tag_opt.unwrap_or("default");
                     scene.checkpoint(tag);
                     format!(
                         "OK checkpoint '{tag}' saved (parts={}, rev=r{})",
@@ -454,10 +470,15 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                         scene.revision()
                     )
                 }
-                "rollback" => scene
-                    .rollback(tag)
-                    .map(|_| format!("OK rolled back to '{tag}'\n{}", scene.observe(0.0, None).text))
-                    .map_err(|e| format!("ERR: {e}"))?,
+                "rollback" => {
+                    let rolled = match tag_opt {
+                        Some(tag) => scene.rollback(tag).map(|()| tag.to_string()),
+                        None => scene.rollback_latest(),
+                    };
+                    rolled
+                        .map(|tag| format!("OK rolled back to '{tag}'\n{}", scene.observe(0.0, None).text))
+                        .map_err(|e| format!("ERR: {e}"))?
+                }
                 "undo" => scene
                     .undo()
                     .map(|_| format!("OK undo\n{}", scene.observe(0.0, None).text))
@@ -1356,6 +1377,94 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
             "{}",
             partial.text
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn issue_144_tx_rollback_without_tag_restores_latest_checkpoint() {
+        let mut scene = Scene::new();
+        let empty = handle_tool_call(&mut scene, "tx", &json!({ "action": "rollback" }));
+        assert!(empty.is_error, "rollback with no checkpoints must error");
+        assert!(empty.text.contains("no checkpoints saved"), "{}", empty.text);
+
+        let r1 = handle_tool_call(&mut scene, "eval", &json!({ "code": "p = box(1,1,1)" }));
+        assert!(!r1.is_error, "{}", r1.text);
+        let ckpt = handle_tool_call(
+            &mut scene,
+            "tx",
+            &json!({ "action": "checkpoint", "tag": "before" }),
+        );
+        assert!(!ckpt.is_error, "{}", ckpt.text);
+
+        let r2 = handle_tool_call(&mut scene, "eval", &json!({ "code": "q = sphere(3)" }));
+        assert!(!r2.is_error, "{}", r2.text);
+        assert_eq!(scene.part_names().len(), 2);
+
+        let rb = handle_tool_call(&mut scene, "tx", &json!({ "action": "rollback" }));
+        assert!(!rb.is_error, "{}", rb.text);
+        assert!(rb.text.contains("OK rolled back to 'before'"), "{}", rb.text);
+        assert!(rb.text.contains("parts=1"), "{}", rb.text);
+        assert_eq!(scene.part_names(), vec!["p".to_string()]);
+    }
+
+    #[test]
+    fn issue_171_preview_success_text_reports_clamped_png_dimensions() {
+        let tmp_dir = std::env::temp_dir().join(format!("sculta-mcp-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut scene = Scene::new();
+        let fused = tmp_dir.join("fused.png");
+        let r1 = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "units(\"mm\")\nplate = box(26, 9, 4, z0=0)",
+                "strict": true,
+                "out": [fused.to_str().unwrap()],
+                "scene": true,
+                "view": "top",
+                "size": 96
+            }),
+        );
+        assert!(!r1.is_error, "{}", r1.text);
+        let fused_bytes = std::fs::read(&fused).unwrap();
+        assert_eq!(png_dimensions(&fused_bytes), Some((128, 128)));
+        assert!(r1.text.contains("OK rendered 128x128 scene top preview"), "{}", r1.text);
+
+        let batch = tmp_dir.join("batch.png");
+        let r2 = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "paths": [batch.to_str().unwrap()], "scene": true, "view": "top", "size": 96 }),
+        );
+        assert!(!r2.is_error, "{}", r2.text);
+        let batch_bytes = std::fs::read(&batch).unwrap();
+        assert_eq!(png_dimensions(&batch_bytes), Some((128, 128)));
+        assert!(r2.text.contains("OK rendered 128x128 scene top preview"), "{}", r2.text);
+
+        let single_hi = tmp_dir.join("single_hi.png");
+        let r3 = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": single_hi.to_str().unwrap(), "view": "iso", "size": 4096 }),
+        );
+        assert!(!r3.is_error, "{}", r3.text);
+        let hi_bytes = std::fs::read(&single_hi).unwrap();
+        assert_eq!(png_dimensions(&hi_bytes), Some((2048, 2048)));
+        assert!(r3.text.contains("OK rendered 2048x2048 iso preview"), "{}", r3.text);
+
+        let control = tmp_dir.join("control.png");
+        let r4 = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "paths": [control.to_str().unwrap()], "scene": true, "view": "top", "size": 192 }),
+        );
+        assert!(!r4.is_error, "{}", r4.text);
+        let ctrl_bytes = std::fs::read(&control).unwrap();
+        assert_eq!(png_dimensions(&ctrl_bytes), Some((192, 192)));
+        assert!(r4.text.contains("OK rendered 192x192 scene top preview"), "{}", r4.text);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
