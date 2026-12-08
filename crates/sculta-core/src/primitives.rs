@@ -1163,6 +1163,16 @@ pub fn make_sheet(
     Ok(m)
 }
 
+/// Rings per pitch that `make_thread` keeps for the trapezoid profile.
+pub const THREAD_RINGS_PER_PITCH: usize = 8;
+/// Upper bound on thread rings (256 turns at full resolution; 2048 x 96 segs < 200k verts).
+pub const THREAD_MAX_RINGS: usize = 2048;
+
+/// Number of z rings `make_thread` uses: 8 per pitch, at least 8, at most `THREAD_MAX_RINGS`.
+pub fn thread_ring_count(turns: f64) -> usize {
+    ((turns * THREAD_RINGS_PER_PITCH as f64).ceil() as usize).clamp(8, THREAD_MAX_RINGS)
+}
+
 /// Watertight 3D-printable helical screw thread shaft aligned with Z (z in [0, pitch * turns]).
 /// Uses smooth trapezoidal V-thread radial displacement with clean entry/exit runout tapers.
 pub fn make_thread(
@@ -1188,8 +1198,8 @@ pub fn make_thread(
     }
     let segs = segs_per_turn.clamp(12, 96);
     let height = pitch * turns;
-    let rings_per_pitch = 8usize;
-    let n_rings = ((turns * rings_per_pitch as f64).ceil() as usize).clamp(8, 128);
+    // Keep 8 rings per pitch for any length (the old cap of 128 rings aliased the helix past 16 turns).
+    let n_rings = thread_ring_count(turns);
     let depth = r_major - r_minor;
 
     let mut m = PolyMesh::new();
