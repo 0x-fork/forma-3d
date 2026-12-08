@@ -685,12 +685,29 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
 }
 
 
+#[test]
+fn issue_188_blueprint_draws_outlines_of_smooth_surfaces() {
+    use sculta_core::primitives::{make_cylinder, make_sphere};
+    use sculta_core::render::render_blueprint_svg_string;
+    let geometry_lines = |svg: &str| {
+        let g = svg.split(r##"<g stroke="#0f172a""##).skip(1).map(|chunk| chunk.split("</g>").next().unwrap_or(""));
+        g.map(|c| c.matches("<line").count()).collect::<Vec<_>>()
+    };
+    let sphere = render_blueprint_svg_string(&make_sphere(1.0, 32, 16, 1), "a").unwrap();
+    let per_view = geometry_lines(&sphere);
+    assert_eq!(per_view.len(), 4);
+    assert!(per_view.iter().all(|&n| n >= 16), "every view outlines the sphere: {per_view:?}");
+    let cyl_old_style = render_blueprint_svg_string(&make_cylinder(0.5, 2.0, 32, 1), "a").unwrap();
+    let front = geometry_lines(&cyl_old_style)[0];
+    // Front view: two cap edges (seen edge-on) plus the two side outlines.
+    assert!(front >= 4, "cylinder front view has side outlines: {front}");
+}
+
 /// Signed area of a 2D loop (shoelace).
 fn loop_area(p: &[(f64, f64)]) -> f64 {
     let n = p.len();
     (0..n).map(|i| p[i].0 * p[(i + 1) % n].1 - p[(i + 1) % n].0 * p[i].1).sum::<f64>() * 0.5
 }
-
 
 fn assert_plate(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>], label: &str) {
     use sculta_core::curves::make_extrude_2d_with_holes;
@@ -702,7 +719,6 @@ fn assert_plate(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>], label: &str) {
     assert!((inv.volume - want).abs() < 1e-6 * want.max(1.0), "{label}: volume {} vs {want}", inv.volume);
 }
 
-
 #[test]
 fn issue_184_hole_bridge_never_runs_through_its_own_hole() {
     // The closest outer vertex (-1, 5) is straight left of the diamond, so a bridge to it would
@@ -713,7 +729,6 @@ fn issue_184_hole_bridge_never_runs_through_its_own_hole() {
         "#184",
     );
 }
-
 
 #[test]
 fn second_hole_bridges_into_the_correct_copy_of_a_shared_vertex() {
@@ -727,7 +742,6 @@ fn second_hole_bridges_into_the_correct_copy_of_a_shared_vertex() {
         "shared bridge vertex",
     );
 }
-
 
 #[test]
 fn seeded_plates_with_many_holes_stay_watertight() {
