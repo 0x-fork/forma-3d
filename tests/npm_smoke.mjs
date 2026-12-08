@@ -277,6 +277,48 @@ section(flange, 0.0)
   assert.match(invalidUnit.stderr, /^ERR: .*invalid/m);
   assert.equal(invalidUnit.stdout, "", "usage errors are diagnostics on stderr even with --json");
 
+  // Input I/O failures are operational errors, just like export I/O failures.
+  const missingScript = join(tmp, "missing.sculta");
+  for (const command of ["eval", "lint"]) {
+    const missingJson = spawnSync(process.execPath, [cli, command, "--json", missingScript], {
+      encoding: "utf-8",
+    });
+    assert.equal(missingJson.status, 1, missingJson.stderr);
+    assert.equal(missingJson.stderr, "");
+    const failure = JSON.parse(missingJson.stdout);
+    assert.equal(failure.ok, false);
+    assert.match(failure.error, /ENOENT.*missing\.sculta/u);
+  }
+  const missingText = spawnSync(process.execPath, [cli, "eval", missingScript], {
+    encoding: "utf-8",
+  });
+  assert.equal(missingText.status, 1);
+  assert.equal(missingText.stdout, "");
+  assert.match(missingText.stderr, /^ERR: ENOENT.*missing\.sculta/mu);
+
+  // Issue #306: docs/agent-setup.md smoke test (including features(flange)) works on WASM CLI
+  const setupSmoke = spawnSync(process.execPath, [cli, "eval", "--strict", "-"], {
+    input: [
+      "flange = box(4, 2, 0.4)",
+      '  | mat("steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)',
+      "  | cut(cyl(0.5, 1))",
+      "  | cut(cyl(0.25, 1), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])",
+      "section(flange, 0.0)",
+      "features(flange)",
+      "",
+    ].join("\n"),
+    encoding: "utf-8",
+  });
+  assert.equal(setupSmoke.status, 0, setupSmoke.stderr);
+  assert.ok(
+    setupSmoke.stdout.includes("WT=ok") &&
+      setupSmoke.stdout.includes("g=5") &&
+      setupSmoke.stdout.includes("loops=6") &&
+      setupSmoke.stdout.includes("planes(6):") &&
+      setupSmoke.stdout.includes("cylinders(5):"),
+    setupSmoke.stdout
+  );
+
   // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1)
   let strictFailCode = 0;
   try {

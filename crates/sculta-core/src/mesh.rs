@@ -515,10 +515,23 @@ impl PolyMesh {
             return out;
         }
         if n == 4 {
-            // Split along shorter diagonal to avoid sliver triangles on quads
-            let d02 = (self.verts[fv[0]] - self.verts[fv[2]]).len_sq();
-            let d13 = (self.verts[fv[1]] - self.verts[fv[3]]).len_sq();
-            if d02 <= d13 {
+            // For concave quads, only one diagonal stays inside the face; check signed triangle
+            // orientations against the Newell face normal before choosing the shorter diagonal.
+            let v0 = self.verts[fv[0]];
+            let v1 = self.verts[fv[1]];
+            let v2 = self.verts[fv[2]];
+            let v3 = self.verts[fv[3]];
+            let normal = self.face_normal(fi);
+            let split02_ok = (v1 - v0).cross(v2 - v0).dot(normal) >= 0.0
+                && (v2 - v0).cross(v3 - v0).dot(normal) >= 0.0;
+            let split13_ok = (v2 - v1).cross(v3 - v1).dot(normal) >= 0.0
+                && (v3 - v1).cross(v0 - v1).dot(normal) >= 0.0;
+            let use_02 = match (split02_ok, split13_ok) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => (v0 - v2).len_sq() <= (v1 - v3).len_sq(),
+            };
+            if use_02 {
                 out.push([fv[0], fv[1], fv[2]]);
                 out.push([fv[0], fv[2], fv[3]]);
             } else {

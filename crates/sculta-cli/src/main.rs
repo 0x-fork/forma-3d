@@ -462,21 +462,26 @@ fn main() {
         process::exit(2);
     }
 
+    let fail_io = |msg: String| -> ! {
+        if as_json {
+            write_stdout_line(&serde_json::json!({ "ok": false, "error": msg }).to_string());
+        } else {
+            eprintln!("ERR: {msg}");
+        }
+        process::exit(1);
+    };
+
     let src = match in_file.as_deref() {
         None | Some("-") => {
             let mut buf = String::new();
             if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                eprintln!("ERR: stdin read failed: {e}");
-                process::exit(1);
+                fail_io(format!("stdin read failed: {e}"));
             }
             buf
         }
         Some(path) => match std::fs::read_to_string(path) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!("ERR: cannot read '{path}': {e}");
-                process::exit(1);
-            }
+            Err(e) => fail_io(format!("cannot read '{path}': {e}")),
         },
     };
 
