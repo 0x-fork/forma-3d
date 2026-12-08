@@ -12,14 +12,29 @@ use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
 };
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
+mod camera;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Write one line to stdout, returning `false` cleanly when a downstream pipe (`head`, `grep -q`, etc.) closes early.
+fn write_stdout_line(line: &str) -> bool {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+        Err(e) => {
+            eprintln!("ERR: stdout write failed: {e}");
+            process::exit(1);
+        }
+    }
+}
+
 fn print_help() {
-    println!(
+    write_stdout_line(&format!(
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
@@ -39,6 +54,8 @@ fn print_help() {
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
+           --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
+                                 and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
@@ -56,7 +73,7 @@ fn print_help() {
            1  Script, I/O, or export error\n\
            2  Invalid CLI usage or flag\n\
            3  Strict manifold/invariant check failed"
-    );
+    ));
 }
 
 fn main() {
@@ -68,7 +85,7 @@ fn main() {
 
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
-            println!("sculta {VERSION}");
+            write_stdout_line(&format!("sculta {VERSION}"));
             return;
         }
         "spec" => {
@@ -117,22 +134,21 @@ fn main() {
             }
             if let Some(t) = topic {
                 match spec_topic(&t) {
-                    Ok(s) => println!("{s}"),
+                    Ok(s) => {
+                        write_stdout_line(s);
+                    }
                     Err(e) => {
                         eprintln!("ERR: {e}");
                         process::exit(2);
                     }
                 }
             } else if gbnf {
-                println!("{SPEC_PIPE_GBNF}");
+                write_stdout_line(SPEC_PIPE_GBNF);
             } else {
-                println!(
-                    "{}",
-                    match dialect {
-                        Dialect::Pipe => SPEC_PIPE,
-                        Dialect::Compact => SPEC_COMPACT,
-                    }
-                );
+                write_stdout_line(match dialect {
+                    Dialect::Pipe => SPEC_PIPE,
+                    Dialect::Compact => SPEC_COMPACT,
+                });
             }
             return;
         }
@@ -204,9 +220,8 @@ fn main() {
                         feats.summary(name, unit)
                     );
                     if as_json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
+                        write_stdout_line(
+                            &serde_json::json!({
                                 "ok": true,
                                 "elapsed_ms": ms,
                                 "part": name,
@@ -215,14 +230,15 @@ fn main() {
                                 "features": feats,
                                 "text": text,
                             })
+                            .to_string(),
                         );
                     } else {
-                        println!("{text}");
+                        write_stdout_line(&text);
                     }
                 }
                 Err(e) => {
                     if as_json {
-                        println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                        write_stdout_line(&serde_json::json!({ "ok": false, "error": e }).to_string());
                     } else {
                         eprintln!("ERR: {e}");
                     }
@@ -258,6 +274,8 @@ fn main() {
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
+    let mut camera_path = None;
+    let mut preset_option = false;
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -315,7 +333,15 @@ fn main() {
                 draw_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--camera" if is_render_cmd => {
+                camera_path = Some(PathBuf::from(args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("ERR: --camera requires a JSON file");
+                    process::exit(2)
+                })));
+                i += 2;
+            }
             "--size" => {
+                preset_option = true;
                 if i + 1 >= args.len() {
                     eprintln!("ERR: --size requires pixel integer");
                     process::exit(2);
@@ -331,6 +357,7 @@ fn main() {
                 i += 2;
             }
             "--view" => {
+                preset_option = true;
                 if i + 1 >= args.len() {
                     eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso)");
                     process::exit(2);
@@ -426,6 +453,10 @@ fn main() {
         eprintln!("ERR: `sculta render` requires `--out preview.png`");
         process::exit(2);
     }
+    if preset_option && camera_path.is_some() {
+        eprintln!("ERR: --camera supplies both view and image dimensions");
+        process::exit(2)
+    }
     if is_draw_cmd && draw_path.is_none() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
@@ -437,21 +468,26 @@ fn main() {
         require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
     }
 
+    let fail_io = |msg: String| -> ! {
+        if as_json {
+            write_stdout_line(&serde_json::json!({ "ok": false, "error": msg }).to_string());
+        } else {
+            eprintln!("ERR: {msg}");
+        }
+        process::exit(1);
+    };
+
     let src = match in_file.as_deref() {
         None | Some("-") => {
             let mut buf = String::new();
             if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                eprintln!("ERR: stdin read failed: {e}");
-                process::exit(1);
+                fail_io(format!("stdin read failed: {e}"));
             }
             buf
         }
         Some(path) => match std::fs::read_to_string(path) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!("ERR: cannot read '{path}': {e}");
-                process::exit(1);
-            }
+            Err(e) => fail_io(format!("cannot read '{path}': {e}")),
         },
     };
 
@@ -485,7 +521,7 @@ fn main() {
             }
             let fail_output = |msg: String| -> ! {
                 if as_json {
-                    println!("{}", serde_json::json!({ "ok": false, "error": msg }));
+                    write_stdout_line(&serde_json::json!({ "ok": false, "error": msg }).to_string());
                 } else {
                     eprintln!("ERR: {msg}");
                 }
@@ -501,7 +537,9 @@ fn main() {
                 }
             }
             if let Some(ref png) = render_path {
-                let res = if export_scene {
+                let res = if let Some(ref path) = camera_path {
+                    camera::render(&scene, export_scene, path, png)
+                } else if export_scene {
                     scene.render_preview_scene_view(png, render_size, &render_view)
                 } else {
                     scene.render_preview_view(png, None, render_size, &render_view)
@@ -532,13 +570,12 @@ fn main() {
             if is_lint_cmd {
                 let rep = lint_report.expect("is_lint_cmd forces critique = true");
                 if as_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&rep)
-                            .expect("LintReport serialization is infallible")
+                    write_stdout_line(
+                        &serde_json::to_string(&rep)
+                            .expect("LintReport serialization is infallible"),
                     );
                 } else {
-                    println!("{}", rep.full_text());
+                    write_stdout_line(&rep.full_text());
                 }
             } else if as_json {
                 if let Some(rep) = lint_report {
@@ -551,19 +588,17 @@ fn main() {
                                 .expect("LintReport serialization is infallible"),
                         );
                     }
-                    println!("{}", val);
+                    write_stdout_line(&val.to_string());
                 } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&obs)
-                            .expect("Observation serialization is infallible")
+                    write_stdout_line(
+                        &serde_json::to_string(&obs)
+                            .expect("Observation serialization is infallible"),
                     );
                 }
-            } else {
-                println!("{}", obs.text);
+            } else if write_stdout_line(&obs.text) {
                 if let Some(rep) = lint_report {
                     if let Some(crit) = rep.critique_text() {
-                        println!("{crit}");
+                        write_stdout_line(&crit);
                     }
                 }
             }
@@ -574,7 +609,7 @@ fn main() {
         Err(e) => {
             let msg = e.to_string();
             if as_json {
-                println!("{}", serde_json::json!({ "ok": false, "error": msg }));
+                write_stdout_line(&serde_json::json!({ "ok": false, "error": msg }).to_string());
             } else {
                 eprintln!("ERR: {msg}");
             }

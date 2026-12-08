@@ -607,3 +607,89 @@ fn gpu_batch_round_trip_preserves_each_world_space_box() {
         assert!((actual.min - expected.min).len() < 1e-5 && (actual.max - expected.max).len() < 1e-5);
     }
 }
+
+#[test]
+fn test_mesh_list_acts_as_union() {
+    // A comprehension of meshes can be piped: the list is unioned first.
+    let (s, _) = eval_strict(
+        r#"
+posts = [cyl(0.1, 1, segs=8, at=(i * 0.5, 0, 0.5)) for i in range(5)] | flat()
+"#,
+    );
+    let m = s.get_part("posts").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
+    assert_eq!(inv.components, 5, "five disjoint posts stay five shells");
+    let sz = m.aabb().size();
+    assert!((sz.x - 2.2).abs() < 1e-6, "size={sz:?}");
+
+    // Overlapping members fuse into one shell; union([...]) is the function form.
+    let (s, _) = eval_strict("bar = union([box(1, 1, 1, at=(i * 0.5, 0, 0)) for i in range(3)])");
+    let m = s.get_part("bar").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.watertight && inv.components == 1);
+    assert!((m.signed_volume() - 2.0).abs() < 1e-6, "vol={}", m.signed_volume());
+
+    // A list operand to add/cut uses every mesh as a tool, combined with at=.
+    let (s, _) = eval_strict(
+        r#"
+_holes = [cyl(0.1, 2, at=(x, 0, 0)) for x in range(-1, 2)]
+plate = box(4, 2, 0.2) | cut(_holes)
+grid = box(4, 4, 0.2) | cut(_holes, at=[(0, -1, 0), (0, 1, 0)])
+"#,
+    );
+    assert_eq!(MeshInvariants::compute(s.get_part("plate").unwrap()).genus, 3);
+    assert_eq!(MeshInvariants::compute(s.get_part("grid").unwrap()).genus, 6);
+
+    // intersect with a list keeps what lies inside any member.
+    let (s, _) = eval_strict(
+        "lens = box(4, 1, 1) | intersect([box(1, 1, 1, at=(-1, 0, 0)), box(1, 1, 1, at=(1, 0, 0))])",
+    );
+    let m = s.get_part("lens").unwrap();
+    assert!((m.signed_volume() - 2.0).abs() < 1e-6, "vol={}", m.signed_volume());
+
+    // A one-item list is just that mesh; a plain mesh list variable stays a list (no part).
+    let (s, _) = eval_strict("_parts = [box(1, 1, 1)]\none = _parts | move(0, 0, 1)");
+    assert_eq!(s.part_names(), vec!["one".to_string()]);
+
+    // Empty or mixed lists are rejected with a clear message.
+    let mut s2 = Scene::new();
+    let e = eval_script(&mut s2, Dialect::Pipe, "a = [] | flat()").unwrap_err();
+    assert!(e.contains("empty list"), "{e}");
+    let e = eval_script(&mut s2, Dialect::Pipe, "a = [box(1, 1, 1), 2] | flat()").unwrap_err();
+    assert!(e.contains("item 1 is not a mesh"), "{e}");
+}
+
+#[test]
+fn test_sphere_rings_low_poly() {
+    // rings= sets the latitude bands, so a faceted low-poly ball is one call.
+    let (s, obs) = eval_strict("ball = sphere(1, segs=6, rings=4)");
+    assert!(obs.warnings.is_empty(), "unexpected warnings: {:?}", obs.warnings);
+    let m = s.get_part("ball").unwrap();
+    // 2 poles + (rings - 1) * segs ring vertices; 2 caps of segs triangles + (rings - 2) * segs quads.
+    assert_eq!(m.verts.len(), 2 + 3 * 6);
+    assert_eq!(m.faces.len(), 6 * 4);
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
+    let sz = m.aabb().size();
+    assert!((sz.z - 2.0).abs() < 1e-9, "poles stay at +/-r: {sz:?}");
+
+    // Without rings= the default is unchanged: max(segs/2, 12) bands.
+    let (s, _) = eval_strict("ball = sphere(1, segs=8)");
+    assert_eq!(s.get_part("ball").unwrap().verts.len(), 2 + 11 * 8);
+    let (s, _) = eval_strict("ball = sphere(1, segs=64)");
+    assert_eq!(s.get_part("ball").unwrap().verts.len(), 2 + 31 * 64);
+
+    // Out-of-range rings are clamped with a warning, like segs.
+    let (s, obs) = eval_strict("ball = sphere(1, segs=6, rings=2)");
+    assert!(obs.warnings.iter().any(|w| w.contains("sphere: rings=2 clamped to 3")), "{:?}", obs.warnings);
+    assert_eq!(s.get_part("ball").unwrap().faces.len(), 6 * 3);
+
+    // Non-integer rings are rejected like other counts.
+    let mut s2 = Scene::new();
+    assert!(eval_script(&mut s2, Dialect::Pipe, "ball = sphere(1, rings=3.5)").is_err());
+
+    // The core spec advertises the facet controls on cone and sphere.
+    assert!(sculta_lang::SPEC_PIPE.contains("cone(r0,r1,h,segs=32)"));
+    assert!(sculta_lang::SPEC_PIPE.contains("sphere(r,segs=32,rings=)"));
+}

@@ -114,6 +114,96 @@ fn output_write_errors_preserve_earlier_files_and_use_the_requested_format() {
 }
 
 #[test]
+fn issue_145_closed_stdout_pipe_exits_cleanly_without_panic() {
+    let bin = env!("CARGO_BIN_EXE_sculta");
+
+    // 1. `sculta spec` with stdout closed before reading must not panic with BrokenPipe.
+    let mut child = Command::new(bin)
+        .args(["spec", "--gbnf"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sculta spec");
+    drop(child.stdout.take());
+    let out = child.wait_with_output().expect("wait for sculta spec");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+        "unexpected BrokenPipe panic on stderr: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(0), "expected clean exit 0, stderr={stderr}");
+
+    // 2. Large `--json` eval output into a closed stdout pipe must also exit cleanly without panicking.
+    let mut script = String::new();
+    for i in 0..80 {
+        script.push_str(&format!("p{i} = box(1, 1, 1, at=({}, 0, 0))\n", i * 3));
+    }
+    let mut child2 = Command::new(bin)
+        .args(["eval", "--strict", "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sculta eval --json");
+    drop(child2.stdout.take());
+    child2
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(script.as_bytes())
+        .expect("write script");
+    drop(child2.stdin.take());
+    let out2 = child2.wait_with_output().expect("wait for sculta eval --json");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("panicked") && !stderr2.contains("Broken pipe"),
+        "unexpected BrokenPipe panic on stderr: {stderr2}"
+    );
+    assert_eq!(out2.status.code(), Some(0), "expected clean exit 0, stderr={stderr2}");
+}
+
+#[test]
+fn missing_script_serializes_error_in_json_mode() {
+    let bin = env!("CARGO_BIN_EXE_sculta");
+    let missing = std::env::temp_dir().join(format!(
+        "sculta_missing_script_{}.sculta",
+        std::process::id()
+    ));
+    let missing_str = missing.to_str().expect("missing script path");
+
+    for subcmd in ["eval", "lint"] {
+        let out = Command::new(bin)
+            .args([subcmd, "--json", missing_str])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run sculta with missing script in --json mode");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stderr.is_empty(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON error on stdout");
+        assert_eq!(val["ok"], false);
+        assert!(
+            val["error"]
+                .as_str()
+                .expect("error string")
+                .contains("cannot read"),
+            "{val}"
+        );
+    }
+
+    let out_text = Command::new(bin)
+        .args(["eval", missing_str])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sculta with missing script in text mode");
+    assert_eq!(out_text.status.code(), Some(1));
+    assert!(out_text.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out_text.stderr);
+    assert!(stderr.starts_with("ERR: cannot read "), "{stderr}");
+}
+
+#[test]
 fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

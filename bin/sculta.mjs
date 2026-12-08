@@ -195,9 +195,10 @@ async function main() {
   if (renderPath) requireExt(cmd === "render" ? "--out" : "--render", renderPath, "png");
   if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
 
-  const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
-  const session = engine.createSession();
+  let session;
   try {
+    const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
+    session = engine.createSession();
     if (unit !== null) {
       try {
         session.setUnit(unit);
@@ -277,9 +278,9 @@ async function main() {
     } else {
       process.stderr.write(`ERR: ${msg}\n`);
     }
-    process.exitCode = strict && msg.includes("invariant violation on '") ? 3 : 1;
+    process.exitCode = session && strict && msg.includes("invariant violation on '") ? 3 : 1;
   } finally {
-    session.free();
+    session?.free();
   }
 }
 

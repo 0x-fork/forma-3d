@@ -41,6 +41,13 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 ### `render`
 
 - Native: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
+- Native explicit camera: `sculta render --camera frame.json --out preview.png scene.sculta`.
+  One file describes one frame, e.g.
+  `{"eye":[3,-4,2],"target":[0,0,0],"up":[0,0,1],"width":800,"height":600,"ortho_height":4}`.
+  Vectors use Sculta scene units and axes (Z up). Supply exactly one vertical projection
+  parameter: `ortho_height` in scene units or `fov_y_degrees` between 0 and 180.
+  Each image dimension accepts 1 through 2048 pixels. The near plane is 0.0001 times
+  the eye-to-target distance. These frames can be stored in a list for a camera path.
 - WASM: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
 
 ### `draw`
