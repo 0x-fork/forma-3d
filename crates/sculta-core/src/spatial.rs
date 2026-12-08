@@ -818,6 +818,15 @@ pub fn classify_contact(
 pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
     // Use exact half-open [z, +inf) vertex classification so horizontal faces at exact z
     // do not double-count cross-section edges.
+    let mesh_bb = mesh.aabb();
+    let mesh_scale = if mesh_bb.is_valid() {
+        (mesh_bb.max.x - mesh_bb.min.x)
+            .hypot(mesh_bb.max.y - mesh_bb.min.y)
+            .max(1e-12)
+    } else {
+        1.0
+    };
+    let min_seg_len = (mesh_scale * 1e-9).max(f64::EPSILON * 1e3);
     let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -849,7 +858,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
             }
             if k == 2 {
                 let len = (pts[1].0 - pts[0].0).hypot(pts[1].1 - pts[0].1);
-                if len > 1e-9 {
+                if len > min_seg_len {
                     // Orient segment so interior of solid is to the LEFT (CCW outer, CW hole)
                     let n = (v[1] - v[0]).cross(v[2] - v[0]);
                     let seg_dx = pts[1].0 - pts[0].0;
@@ -892,9 +901,18 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
     }
 
     // Count connected closed loops via endpoint adjacency
+    let diag = (max_x - min_x).hypot(max_y - min_y).max(mesh_scale);
+    let min_len = segs
+        .iter()
+        .map(|&(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
+        .fold(f64::INFINITY, f64::min);
+    let close_tol = (diag * 1e-5).min(min_len * 0.25).max(diag * 1e-9);
+    let tol2 = close_tol * close_tol;
+    let match_tol = (diag * 1e-4).max(close_tol * 4.0);
+    let match_tol2 = match_tol * match_tol;
+
     let mut used = vec![false; segs.len()];
     let mut loops = 0usize;
-    let tol2 = 1e-8;
     for start in 0..segs.len() {
         if used[start] {
             continue;
@@ -903,12 +921,13 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
         used[start] = true;
         let mut cur = segs[start].1;
         let origin = segs[start].0;
+        let mut steps = 1usize;
         for _ in 0..segs.len() {
-            if (cur.0 - origin.0).powi(2) + (cur.1 - origin.1).powi(2) < tol2 {
+            if steps >= 2 && (cur.0 - origin.0).powi(2) + (cur.1 - origin.1).powi(2) < tol2 {
                 break;
             }
             let mut next_idx = None;
-            let mut best_d2 = 1e-4;
+            let mut best_d2 = match_tol2;
             for j in 0..segs.len() {
                 if used[j] {
                     continue;
@@ -922,6 +941,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
             if let Some(ni) = next_idx {
                 used[ni] = true;
                 cur = segs[ni].1;
+                steps += 1;
             } else {
                 break;
             }

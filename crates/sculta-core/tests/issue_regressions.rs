@@ -722,3 +722,136 @@ fn issue_187_glb_primitive_without_material_keeps_the_default() {
     assert_eq!(p.materials[0], sculta_core::Material::default());
     assert_eq!(p.faces.iter().filter(|f| f.mat_id == 0).count(), 12);
 }
+
+#[test]
+fn issue_282_shell_open_top_on_cone_is_byte_deterministic() {
+    use sculta_core::export::export_mesh_bytes;
+    use sculta_core::ops::shell_solid;
+    use sculta_core::primitives::{make_cone, make_loft};
+
+    let cone = make_cone(0.6, 1.6, 2.4, 32, 1);
+    let loft = make_loft(
+        &[
+            (0.0, vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)]),
+            (2.0, vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)]),
+        ],
+        16,
+        2,
+    )
+    .unwrap();
+
+    for (label, mesh, open_top) in [
+        ("cone open_top", &cone, true),
+        ("cone closed", &cone, false),
+        ("tapered loft open_top", &loft, true),
+        ("tapered loft closed", &loft, false),
+    ] {
+        let baseline =
+            export_mesh_bytes(&shell_solid(mesh, 0.08, open_top, 3).unwrap(), "glb").unwrap();
+        for run in 0..5 {
+            let shelled = shell_solid(mesh, 0.08, open_top, 3).unwrap();
+            let inv = MeshInvariants::compute(&shelled);
+            assert!(
+                inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+                "{label} run {run}: {inv:?}"
+            );
+            let glb = export_mesh_bytes(&shelled, "glb").unwrap();
+            assert_eq!(glb, baseline, "{label} run {run} must produce byte-identical GLBs");
+        }
+    }
+}
+
+#[test]
+fn test_issue_183_concave_quad_triangulation_and_glb() {
+    let build_prism = |pts: [(f64, f64); 4]| -> PolyMesh {
+        let mut m = PolyMesh::new();
+        for &(x, y) in &pts {
+            m.add_vert(Vec3::new(x, y, 0.0));
+        }
+        for &(x, y) in &pts {
+            m.add_vert(Vec3::new(x, y, 1.0));
+        }
+        m.add_face(vec![3, 2, 1, 0], 0, Some("bottom"));
+        m.add_face(vec![4, 5, 6, 7], 0, Some("top"));
+        m.add_face(vec![0, 1, 5, 4], 0, Some("side"));
+        m.add_face(vec![1, 2, 6, 5], 0, Some("side"));
+        m.add_face(vec![2, 3, 7, 6], 0, Some("side"));
+        m.add_face(vec![3, 0, 4, 7], 0, Some("side"));
+        m
+    };
+
+    let signed_xy_area = |a: Vec3, b: Vec3, c: Vec3| -> f64 {
+        0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))
+    };
+
+    // Outside diagonal (length 4) is shorter than the interior diagonal (length 5).
+    // Test both cyclic rotations so both (true, false) and (false, true) branches run.
+    let base = [(0.0, 5.0), (-2.0, -1.0), (0.0, 0.0), (2.0, -1.0)];
+    let rotated = [(-2.0, -1.0), (0.0, 0.0), (2.0, -1.0), (0.0, 5.0)];
+
+    for pts in [base, rotated] {
+        let prism = build_prism(pts);
+        let direct_tris = prism.triangulate_face(1);
+        assert_eq!(direct_tris.len(), 2);
+        for [ia, ib, ic] in direct_tris {
+            let area = signed_xy_area(prism.verts[ia], prism.verts[ib], prism.verts[ic]);
+            assert_near(area, 5.0, "direct concave quad triangle area");
+        }
+
+        let glb = sculta_core::export::write_glb_bytes(&prism, true).expect("write glb");
+        let imported = sculta_core::import::read_glb_bytes(&glb).expect("read glb");
+        let mut top_areas = Vec::new();
+        for fi in 0..imported.faces.len() {
+            for [ia, ib, ic] in imported.triangulate_face(fi) {
+                let (a, b, c) = (imported.verts[ia], imported.verts[ib], imported.verts[ic]);
+                if (a.z - 1.0).abs() < 1e-4 && (b.z - 1.0).abs() < 1e-4 && (c.z - 1.0).abs() < 1e-4 {
+                    top_areas.push(signed_xy_area(a, b, c));
+                }
+            }
+        }
+        assert_eq!(top_areas.len(), 2, "expected 2 top triangles in GLB");
+        for area in top_areas {
+            assert!((area - 5.0).abs() < 1e-4, "GLB top triangle area {area} expected 5.0");
+        }
+    }
+}
+
+#[test]
+fn test_issue_186_section_loops_scale_invariant() {
+    use sculta_core::boolean::{boolean_op, BoolOp};
+    use sculta_core::primitives::make_cylinder;
+    use sculta_core::spatial::section_z;
+
+    let rod_m = make_cylinder(0.001, 0.02, 64, 1);
+    let rod_mm = make_cylinder(1.0, 20.0, 64, 1);
+    let sec_rod_m = section_z(&rod_m, 0.0);
+    let sec_rod_mm = section_z(&rod_mm, 0.0);
+    assert_eq!(sec_rod_m.loops, 1, "metre rod loops");
+    assert_eq!(sec_rod_mm.loops, 1, "millimetre rod loops");
+    assert_near(sec_rod_m.area * 1e6, sec_rod_mm.area, "rod area unit scale");
+    assert_near(sec_rod_m.perimeter * 1e3, sec_rod_mm.perimeter, "rod perimeter unit scale");
+
+    let pipe_m = boolean_op(
+        &make_cylinder(0.001, 0.02, 64, 1),
+        &make_cylinder(0.0005, 0.03, 64, 2),
+        BoolOp::Difference,
+        None,
+        3,
+    )
+    .expect("metre pipe boolean");
+    let pipe_mm = boolean_op(
+        &make_cylinder(1.0, 20.0, 64, 1),
+        &make_cylinder(0.5, 30.0, 64, 2),
+        BoolOp::Difference,
+        None,
+        3,
+    )
+    .expect("millimetre pipe boolean");
+    let sec_pipe_m = section_z(&pipe_m, 0.0);
+    let sec_pipe_mm = section_z(&pipe_mm, 0.0);
+    assert_eq!(sec_pipe_m.loops, 2, "metre pipe loops");
+    assert_eq!(sec_pipe_mm.loops, 2, "millimetre pipe loops");
+
+    let big = make_cylinder(1000.0, 2000.0, 64, 1);
+    assert_eq!(section_z(&big, 0.0).loops, 1, "large cylinder loops");
+}

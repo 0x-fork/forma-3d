@@ -207,8 +207,9 @@ pub fn solidify_mesh(
         }
     }
 
-    // Track directed boundary edges of the kept face set so we bridge the rim cleanly
-    let mut dir_count: HashMap<(usize, usize), usize> = HashMap::new();
+    // Track directed boundary edges of the kept face set so we bridge the rim deterministically
+    let mut dir_count: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
     let mut has_pinched_face = false;
     for &fi in &keep_faces {
         let f = &mesh.faces[fi];
