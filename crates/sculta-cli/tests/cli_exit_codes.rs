@@ -10,12 +10,14 @@ fn run_sculta(args: &[&str], stdin_data: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn sculta binary");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin piped")
-        .write_all(stdin_data.as_bytes())
-        .expect("write stdin to sculta");
+    if let Some(mut stdin) = child.stdin.take() {
+        match stdin.write_all(stdin_data.as_bytes()) {
+            Ok(()) => {}
+            // Commands that reject bad flags or paths exit before reading stdin.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("write stdin to sculta: {e}"),
+        }
+    }
     let out = child.wait_with_output().expect("wait for sculta process");
     let code = out.status.code().unwrap_or(-1);
     (
