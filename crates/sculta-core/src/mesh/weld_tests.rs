@@ -460,7 +460,7 @@ fn long_x_separated_searches_never_activate_the_index() {
 }
 
 #[test]
-fn index_unsafe_domain_fallback_resumes_below_a_nonempty_window() {
+fn index_unsafe_domain_keeps_the_full_legacy_scan() {
     let mut points: Vec<_> = (0..100)
         .map(|i| Vec3::new(2.0 * i as f64, 0.0, 0.0))
         .collect();

@@ -1067,18 +1067,11 @@ fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
             found = index.find(p, &new_verts, tol, tol_sq);
         } else {
             let start = new_verts.len();
-            let stop = if may_index {
-                start.saturating_sub(WELD_SCAN_WINDOW)
-            } else {
-                0
-            };
-            let mut x_cutoff = false;
             let mut k = start;
-            while k > stop {
+            while k > 0 {
                 k -= 1;
                 let q = new_verts[k];
                 if p.x - q.x > tol {
-                    x_cutoff = true;
                     break;
                 }
                 if (p - q).len_sq() <= tol_sq {
@@ -1086,30 +1079,17 @@ fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
                     break;
                 }
             }
-            if found.is_none() && may_index && !x_cutoff && start >= WELD_SCAN_WINDOW {
+            if found.is_none() && may_index && start - k >= WELD_SCAN_WINDOW {
                 may_index = false;
                 #[cfg(test)]
                 {
                     index_attempts += 1;
                 }
                 index = WeldIndex::new(verts, tol, &new_verts);
-                if let Some(index) = &index {
+                if index.is_some() {
                     #[cfg(test)]
                     {
                         indexed_at = Some(new_verts.len());
-                    }
-                    found = index.find(p, &new_verts, tol, tol_sq);
-                } else {
-                    while k > 0 {
-                        k -= 1;
-                        let q = new_verts[k];
-                        if p.x - q.x > tol {
-                            break;
-                        }
-                        if (p - q).len_sq() <= tol_sq {
-                            found = Some(k);
-                            break;
-                        }
                     }
                 }
             }
