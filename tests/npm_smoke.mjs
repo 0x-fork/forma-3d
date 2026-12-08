@@ -26,6 +26,8 @@ function sceneNodeNames(path) {
 }
 
 try {
+  await import("./wasm_loader_retry.mjs");
+
   // 1. JS / WASM ESM Library API
   const specPipe = await getSpec();
   assert.ok(specPipe.includes("Sculta-Pipe"), "specPipe contains Sculta-Pipe");
