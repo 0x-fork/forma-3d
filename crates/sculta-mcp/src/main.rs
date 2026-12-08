@@ -614,7 +614,12 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                     .map(|_| format!("OK undo\n{}", scene.observe(0.0, None).text))
                     .map_err(|e| format!("ERR: {e}"))?,
                 "reset" => {
+                    // A fresh scene keeps the --root limit on load()/import().
+                    let roots = scene.fs_import_roots().to_vec();
+                    let allow = scene.allow_fs_import;
                     *scene = Scene::new();
+                    scene.set_fs_import_roots(roots);
+                    scene.allow_fs_import = allow;
                     "OK scene reset".into()
                 }
                 _ => {
@@ -984,6 +989,16 @@ mod tests {
             &json!({ "code": format!("p = load({:?})", inside_obj.to_string_lossy()) }),
         );
         assert!(!allowed.is_error, "inside load() must succeed: {}", allowed.text);
+        // tx reset keeps the limit: a fresh scene must not read outside --root.
+        let reset = handle_tool_call(&mut scene, "tx", &json!({ "action": "reset" }));
+        assert!(!reset.is_error, "{}", reset.text);
+        let after_reset = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": format!("p = load({:?})", outside_obj.to_string_lossy()) }),
+        );
+        assert!(after_reset.is_error, "outside load() after tx reset must fail: {}", after_reset.text);
+        assert!(after_reset.text.contains("outside the allowed --root"), "{}", after_reset.text);
 
         assert!(check_inside_roots(&[], abs_out.to_str().unwrap(), "output path").is_ok());
         assert!(parse_roots_from(Vec::<String>::new(), None).is_empty());
