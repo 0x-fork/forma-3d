@@ -12,7 +12,7 @@ use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
-use crate::mesh::PolyMesh;
+use crate::mesh::{Pivot, PolyMesh};
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
@@ -141,6 +141,7 @@ struct SceneSnapshot {
     boolean_approximate: bool,
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
+    group_pivots: BTreeMap<String, Pivot>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -186,6 +187,7 @@ pub struct Observation {
 pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
+    group_pivots: BTreeMap<String, Pivot>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -236,6 +238,7 @@ impl Scene {
         Self {
             parts: BTreeMap::new(),
             part_groups: BTreeMap::new(),
+            group_pivots: BTreeMap::new(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
@@ -823,7 +826,7 @@ impl Scene {
         {
             opts.deduplicate = false;
         }
-        let glb = crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
+        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_origins())
             .map_err(SceneError::OpFailed)?;
         let extras: Vec<(&str, serde_json::Value)> = self
             .parts
@@ -1047,6 +1050,7 @@ impl Scene {
             boolean_approximate: self.boolean_approximate,
             parts: self.parts.clone(),
             part_groups: self.part_groups.clone(),
+            group_pivots: self.group_pivots.clone(),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
             consumed_operands: self.consumed_operands.clone(),
@@ -1062,6 +1066,7 @@ impl Scene {
         self.boolean_approximate = snap.boolean_approximate;
         self.parts = snap.parts;
         self.part_groups = snap.part_groups;
+        self.group_pivots = snap.group_pivots;
         self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.consumed_operands = snap.consumed_operands;
@@ -1518,16 +1523,68 @@ impl Scene {
         Ok(())
     }
 
+    fn group_path(group: &str) -> String {
+        group.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+    }
+
+    /// Set the export origin of a whole group path, including future descendants.
+    pub fn set_group_pivot(&mut self, group: &str, pivot: Pivot) -> Result<(), SceneError> {
+        let path = Self::group_path(group);
+        if path.is_empty() {
+            return Err(SceneError::OpFailed("group pivot requires a non-empty path".into()));
+        }
+        if let Pivot::Point(p) = pivot {
+            if p.iter().any(|v| !(*v as f32).is_finite()) {
+                return Err(SceneError::OpFailed("group pivot exceeds glTF coordinate range".into()));
+            }
+        }
+        if pivot == Pivot::Origin {
+            self.group_pivots.remove(&path);
+        } else {
+            self.group_pivots.insert(path, pivot);
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    // A rotated instance can have a tighter box than its transformed prototype AABB.
+    // Visit its vertices once and share the result across all interested ancestors.
+    fn group_origins(&self) -> BTreeMap<&str, Vec3> {
+        if self.group_pivots.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut bounds = BTreeMap::new();
+        for node in self.placed_nodes() {
+            let mut group = node.group;
+            let mut placed = None;
+            while let Some(path) = group {
+                if matches!(self.group_pivots.get(path), Some(Pivot::Base | Pivot::Center)) {
+                    let bb = placed.get_or_insert_with(|| {
+                        let mut bb = Aabb::empty();
+                        for &v in &node.mesh.verts {
+                            bb.include(node.trs.apply_point(v));
+                        }
+                        bb
+                    });
+                    if bb.is_valid() {
+                        let total = bounds.entry(path).or_insert_with(Aabb::empty);
+                        total.include(bb.min);
+                        total.include(bb.max);
+                    }
+                }
+                group = path.rsplit_once('/').map(|(parent, _)| parent);
+            }
+        }
+        self.group_pivots.iter().map(|(path, pivot)| {
+            let origin = pivot.resolve_bounds(|| bounds.get(path.as_str()).copied().unwrap_or_else(Aabb::empty));
+            (path.as_str(), origin)
+        }).collect()
+    }
+
     /// Assign a hierarchical slash-separated group path (e.g. `"pavilion/drum"`) to an existing part
     /// or instance set. Used by glTF scene export to build clean parent/child node hierarchies.
     pub fn set_part_group(&mut self, name: &str, group: impl AsRef<str>) -> Result<(), SceneError> {
-        let clean: String = group
-            .as_ref()
-            .split('/')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("/");
+        let clean = Self::group_path(group.as_ref());
         let mut found = false;
         if self.parts.contains_key(name) {
             self.consumed_operands.remove(name);
@@ -1592,12 +1649,7 @@ impl Scene {
             let _ = Self::validate_strict_solid(&name, "instance prototype", &proto, &inv, false)?;
         }
         let clean_group = group.and_then(|g| {
-            let s: String = g
-                .split('/')
-                .map(str::trim)
-                .filter(|seg| !seg.is_empty())
-                .collect::<Vec<_>>()
-                .join("/");
+            let s = Self::group_path(&g);
             if s.is_empty() {
                 None
             } else {

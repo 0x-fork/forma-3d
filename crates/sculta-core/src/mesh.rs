@@ -207,14 +207,18 @@ impl Pivot {
 
     /// Resolve the pivot to a point in model coordinates for `mesh`.
     pub fn resolve(&self, mesh: &PolyMesh) -> Vec3 {
+        self.resolve_bounds(|| mesh.aabb())
+    }
+
+    pub(crate) fn resolve_bounds(&self, bounds: impl FnOnce() -> Aabb) -> Vec3 {
         match *self {
             Pivot::Origin => Vec3::ZERO,
             Pivot::Point(p) => Vec3::new(p[0], p[1], p[2]),
             Pivot::Center | Pivot::Base => {
-                if mesh.verts.is_empty() {
+                let bb = bounds();
+                if !bb.is_valid() {
                     return Vec3::ZERO;
                 }
-                let bb = mesh.aabb();
                 let c = (bb.min + bb.max) * 0.5;
                 if *self == Pivot::Base {
                     Vec3::new(c.x, c.y, bb.min.z)

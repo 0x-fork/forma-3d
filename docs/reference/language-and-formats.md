@@ -81,6 +81,27 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 
 > **`on(base, gap=0)` is a Z-only, absolute placement.** It sets the part's lowest point to `base`'s highest point plus `gap`, and leaves the part's own X/Y untouched — it does **not** centre the part on `base`. Chain `| move(x, y, 0)` afterwards to offset or centre it. Because the placement is absolute, a part authored at `z=100` and one authored at `z=-100` land in the same place.
 
+## Group origins in scene GLBs
+
+```text
+stand = box(0.3,0.2,0.4, at=(2,0,0.2)) | group("desk/monitor", pivot="base")
+screen = box(0.8,0.05,0.5, at=(2,0,0.65)) | group("desk/monitor")
+```
+
+Equivalently, assign both parts after creating them with `group("desk/monitor", ["stand", "screen"], pivot="base")`.
+Export with `--scene` to turn the monitor around (2, 0, 0) in a viewer.
+The last explicit `pivot=` sets the whole path until changed, even if members change.
+Omitting it leaves the setting alone.
+
+- `"origin"` (default) uses the world origin, even under a translated parent.
+- `"center"` and `"base"` use the centre or bottom centre of the world-axis bounding box of all descendant parts and instances at export.
+- `(x, y, z)` sets a world point in model units, for example a door hinge.
+
+Group origins change only the exported translations.
+Children keep their world positions and part pivots, and group pivots alone allow mesh sharing.
+`load_scene()` bakes transforms into geometry.
+An explicit pivot can restore a known point, but cannot recover a rotated or scaled local frame.
+
 ## Semantic selectors
 
 | Selector kind | Built-in selectors |
@@ -147,7 +168,7 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | glTF 2.0 data | Imported on `load()` | Exported on `.glb` write | Notes |
 | --- | --- | --- | --- |
 | Positions & triangles (`POSITION`, `indices`, mode `4`) | Yes | Yes | Y-up converted to Z-up on import (legacy Z-up GLBs auto-detected; override with `yup=true\|false`), scaled between meters and `Scene.unit`, and vertices welded. |
-| Node hierarchy, world transforms & `EXT_mesh_gpu_instancing` | Baked to world coordinates | Re-emitted per named part/instance | `load()` merges visual primitives into one part. `read_glb_parts()` splits them by visual node and skips `UCX_*` collision and `*_LOD1+` helper nodes. `load_scene()` keeps named ancestors as a `group()` path. A `--scene` export rebuilds those parents with identity transforms because their transforms are already baked into each part. Part names and generated instance names must be distinct. For example, a two-member `inst(..., name="peg")` reserves `peg_0` and `peg_1`. |
+| Node hierarchy, world transforms & `EXT_mesh_gpu_instancing` | Baked to world coordinates | Re-emitted per named part/instance | `load()` merges visual primitives into one part. `read_glb_parts()` splits them by visual node and skips `UCX_*` collision and `*_LOD1+` helper nodes. `load_scene()` keeps named ancestors as a `group()` path. A `--scene` export rebuilds those parents with identity transforms by default (see [group origins](#group-origins-in-scene-glbs)). Part names and generated instance names must be distinct. For example, a two-member `inst(..., name="peg")` reserves `peg_0` and `peg_1`. |
 | PBR scalar/color factors (`name`, `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `doubleSided`, `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`) | Yes | Yes | Linear ↔ display sRGB conversion; `alpha < 1` exports `alphaMode: "BLEND"`. |
 | Base-colour and emissive images (`baseColorTexture`, `emissiveTexture`, their `images` and `samplers`) | Yes, as PNG/JPEG bytes when sampled through `TEXCOORD_0` | Yes, unchanged | Images are copied, never decoded or resized. An image sampled through another UV set, stored outside the GLB, or in another format is dropped. A material none of whose faces has UVs is written without its images; faces without UVs in a material that has some get box-projected UVs. |
 | Normal, metallic-roughness and occlusion maps | Dropped | Not exported | |

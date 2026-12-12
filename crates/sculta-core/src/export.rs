@@ -1161,6 +1161,15 @@ pub fn write_scene_glb_bytes_with_options(
     unit: Unit,
     opts: crate::instancing::GlbSceneOptions,
 ) -> Result<Vec<u8>, String> {
+    write_grouped_scene_glb(nodes, unit, opts, &Default::default())
+}
+
+pub(crate) fn write_grouped_scene_glb(
+    nodes: &[crate::instancing::SceneExportNode<'_>],
+    unit: Unit,
+    opts: crate::instancing::GlbSceneOptions,
+    origins: &std::collections::BTreeMap<&str, Vec3>,
+) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
         ClusterPackFeatures, DedupInstance, ScenePackStrategy,
@@ -1358,6 +1367,18 @@ pub fn write_scene_glb_bytes_with_options(
     let mut group_node_map: HashMap<String, usize> = HashMap::new();
     let mut group_children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
 
+    // Keep deduplication and spatial batching in world space. Only emitted TRS is local.
+    let origin = |path: &str| origins.get(path).copied().unwrap_or(Vec3::ZERO);
+    let local_trs = |inst: &DedupInstance<'_>| {
+        let mut trs = inst.trs;
+        if let Some(p) = inst.group.and_then(|path| origins.get(path)) {
+            trs.translation[0] -= p.x;
+            trs.translation[1] -= p.y;
+            trs.translation[2] -= p.z;
+        }
+        trs.to_gltf_space(opts.yup, k)
+    };
+
     let ensure_group = |group_path: &str,
                         gltf_nodes: &mut Vec<serde_json::Value>,
                         root_nodes: &mut Vec<usize>,
@@ -1379,7 +1400,16 @@ pub fn write_scene_glb_bytes_with_options(
                 existing
             } else {
                 let id = gltf_nodes.len();
-                gltf_nodes.push(serde_json::json!({"name": seg}));
+                let mut node = serde_json::json!({"name": seg});
+                if !origins.is_empty() {
+                    let parent = cur_path.rsplit_once('/').map_or(Vec3::ZERO, |(p, _)| origin(p));
+                    let delta = origin(&cur_path) - parent;
+                    if delta != Vec3::ZERO {
+                        let trs = crate::instancing::Trs::from_translation(delta).to_gltf_space(opts.yup, k);
+                        node["translation"] = serde_json::json!(trs.translation.map(|v| v as f32));
+                    }
+                }
+                gltf_nodes.push(node);
                 group_map.insert(cur_path.clone(), id);
                 if let Some(pidx) = parent_idx {
                     children_map.entry(pidx).or_default().push(id);
@@ -1503,7 +1533,7 @@ pub fn write_scene_glb_bytes_with_options(
         let strat = proto_strategies[inst.proto_idx];
         match strat {
             ScenePackStrategy::Standalone | ScenePackStrategy::DataInstance => {
-                let gtrs = inst.trs.to_gltf_space(opts.yup, k);
+                let gtrs = local_trs(inst);
                 push_child_node(
                     emit_trs_node(inst.name, mesh_idx, gtrs),
                     inst.group,
@@ -1547,7 +1577,7 @@ pub fn write_scene_glb_bytes_with_options(
                     for (cell_i, batch) in batches.into_iter().enumerate() {
                         if batch.len() == 1 {
                             let one = &instances[batch[0]];
-                            let gtrs = one.trs.to_gltf_space(opts.yup, k);
+                            let gtrs = local_trs(one);
                             push_child_node(
                                 emit_trs_node(one.name, mesh_idx, gtrs),
                                 grp_opt,
@@ -1560,7 +1590,7 @@ pub fn write_scene_glb_bytes_with_options(
                         }
                         let gtrs_list: Vec<crate::instancing::Trs> = batch
                             .iter()
-                            .map(|&ii| instances[ii].trs.to_gltf_space(opts.yup, k))
+                            .map(|&ii| local_trs(&instances[ii]))
                             .collect();
                         let any_rot = gtrs_list.iter().any(|t| t.has_rotation());
                         let any_scale = gtrs_list.iter().any(|t| t.has_scale());
