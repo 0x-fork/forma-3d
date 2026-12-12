@@ -518,6 +518,12 @@
       "kind": "bug",
       "file": "tests/open-import.tear.ts",
       "token": "tpbt1_VFBCVAEB4gU53tq262QBAAIEAAAAABcKAkw"
+    },
+    {
+      "id": "locate-open-rim",
+      "kind": "bug",
+      "file": "tests/edge-warning.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
     }
   ]
 }

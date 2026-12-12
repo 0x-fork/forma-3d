@@ -50,6 +50,7 @@ struct CachedPart {
     self_ix: OnceLock<OverlapCheck>,
     sealed_cavities: OnceLock<usize>,
     features: OnceLock<MeshFeatures>,
+    bad_edges: OnceLock<Option<String>>,
 }
 
 impl CachedPart {
@@ -76,6 +77,7 @@ impl CachedPart {
             self_ix: self_ix_cell,
             sealed_cavities: OnceLock::new(),
             features: OnceLock::new(),
+            bad_edges: OnceLock::new(),
         }
     }
 
@@ -2128,14 +2130,27 @@ impl Scene {
             {
                 all_manifold = false;
                 part_has_issue = true;
-                warnings.push(format!(
+                // Repeated observations of an unchanged part should not sort all its edges again.
+                let diag = entry.bad_edges.get_or_init(|| {
+                    if inv.watertight {
+                        None // A negligible volume alone is not an edge defect.
+                    } else {
+                        crate::boolean::diagnose_bad_edges(&entry.mesh)
+                    }
+                });
+                let mut warning = format!(
                     "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
                     inv.watertight,
                     inv.consistent_winding,
                     inv.non_manifold_edges,
                     inv.boundary_edges,
                     inv.volume
-                ));
+                );
+                if let Some(diag) = diag {
+                    warning.push(' ');
+                    warning.push_str(diag);
+                }
+                warnings.push(warning);
             }
             let overlap = entry.overlap_check();
             if overlap == OverlapCheck::Overlap {

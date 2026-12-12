@@ -5262,8 +5262,9 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
     let mut sum = Vec3::ZERO;
     let mut bad_bb = Aabb::empty();
     let mut bad_count = 0usize;
-    // Every bad edge is a border of faces read from a file: the input is open, no cutter is involved.
-    let mut open_import = true;
+    // Only suggest a file repair if every face at the bad edges came from an import.
+    let mut imported_edges = true;
+    let mut max_incident = 0;
     let mut i = 0;
     let m = half_edges.len();
     while i < m {
@@ -5276,7 +5277,8 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
         }
         let count = j - i;
         if count != 2 || dir_sum != 0 {
-            open_import &= count == 1 && half_edges[i].3;
+            imported_edges &= half_edges[i..j].iter().all(|edge| edge.3);
+            max_incident = max_incident.max(count);
             let pu = mesh.verts[u as usize];
             let pv = mesh.verts[v as usize];
             if pu.is_finite() && pv.is_finite() {
@@ -5308,15 +5310,23 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
         None
     };
     let at = format!("at ({:.3}, {:.3}, {:.3}) [{bad_count} bad edges", centroid.x, centroid.y, centroid.z);
-    const OPEN_IMPORT: &str = "open imported surface. Use | solidify(t) to give it thickness";
-    Some(match (plane, open_import) {
-        (Some((a, c)), false) => format!("{at}, coplanar at {a}={c:.3}; extend cutter/overlap past {a}={c:.3} by +{delta:.3}]"),
-        (Some((a, c)), true) => format!("{at}, coplanar at {a}={c:.3}]. {OPEN_IMPORT}"),
-        (None, false) => format!(
+    if imported_edges {
+        let hint = match max_incident {
+            1 => "The imported surface is open. Use | solidify(t) to give it thickness",
+            2 => "Check face winding in the imported mesh. Adjacent faces must traverse shared edges in opposite directions",
+            _ => "Repair edges shared by more than two faces in the imported mesh",
+        };
+        return Some(match plane {
+            Some((axis, coord)) => format!("{at}, coplanar at {axis}={coord:.3}]. {hint}"),
+            None => format!("{at}, span=[{:.3},{:.3},{:.3}]]. {hint}", span.x, span.y, span.z),
+        });
+    }
+    Some(match plane {
+        Some((a, c)) => format!("{at}, coplanar at {a}={c:.3}; extend cutter/overlap past {a}={c:.3} by +{delta:.3}]"),
+        None => format!(
             "{at}, span=[{:.3},{:.3},{:.3}]]; extend cutter/overlap by +{delta:.3} or nudge seam slightly",
             span.x, span.y, span.z
         ),
-        (None, true) => format!("{at}, span=[{:.3},{:.3},{:.3}]]. {OPEN_IMPORT}", span.x, span.y, span.z),
     })
 }
 
@@ -7780,6 +7790,12 @@ mod tests {
         // Three imported triangles on one edge: non-manifold, not open, so solidify is not the answer.
         let fin = crate::import::read_obj_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 -1 0\nv 0 0 1\nf 1 2 3\nf 2 1 4\nf 1 2 5\n").unwrap();
         let diag = diagnose_bad_edges(&fin).expect("a fin of three triangles has bad edges");
-        assert!(!diag.contains("solidify"), "{diag}");
+        assert!(diag.contains("more than two faces") && !diag.contains("solidify"), "{diag}");
+
+        let flipped = crate::import::read_obj_bytes(
+            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 4 3\n",
+        ).unwrap();
+        let diag = diagnose_bad_edges(&flipped).unwrap();
+        assert!(diag.contains("face winding") && !diag.contains("cutter") && !diag.contains("solidify"), "{diag}");
     }
 }
