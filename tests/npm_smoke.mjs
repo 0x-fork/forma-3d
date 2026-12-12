@@ -143,11 +143,21 @@ section(flange, 0.0)
   const preview = engine.createSession();
   try {
     preview.eval("p = box(1,2,3)");
-    preview.exportBytes("png", { size: 64 });
+    const opts = { size: 128, view: "top" };
+    const studio = preview.exportViewPngBytes(opts);
+    assert.equal(studio[25], 2); // PNG truecolour
+    const plain = preview.exportViewPngBytes({ ...opts, labels: false });
+    assert.equal(plain[25], 2);
+    assert.notDeepEqual(plain, studio);
+    preview.exportViewPngBytes({ ...opts, transparent: true });
+    assert.deepEqual(preview.exportViewPngBytes(opts), studio, "no alpha leaks into later previews");
     for (const scene of [false, true]) {
       preview.eval("p = p | move(1,0,0)");
       assert.equal(preview.syncStatus().stale_render, true);
-      preview.exportViewPngBytes({ scene, view: "iso", size: 64, markRendered: false });
+      const cutout = preview.exportViewPngBytes({
+        ...opts, scene, transparent: true, labels: false, markRendered: false,
+      });
+      assert.equal(cutout[25], 6); // PNG truecolour with alpha
       assert.equal(preview.syncStatus().stale_render, true, "deferred preview waits for the write");
       if (scene) preview.exportScenePngBytes(64, "iso");
       else preview.exportBytes("png", { size: 64, view: "iso" });
