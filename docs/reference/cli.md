@@ -47,6 +47,8 @@ Run `sculta spec` for the language reference.
 
 ### `render`
 
+The default `quad` shows front, right, top and isometric views. When a projected bounding box is more than 8 times as wide as it is tall or vice versa, that panel switches to an alternate isometric view (`ISO-B`, `ISO-L`, then `ISO-F` in panel order). To inspect a thin edge directly, request a single view such as `--view front`.
+
 - Native: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
 - Native explicit camera: `sculta render --camera frame.json --out preview.png scene.sculta`.
   One file describes one frame, e.g.

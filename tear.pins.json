@@ -656,6 +656,12 @@
       "kind": "bug",
       "file": "tests/group-frames.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
+    },
+    {
+      "id": "readable-quad-panels",
+      "kind": "bug",
+      "file": "tests/quad-views.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIIAAAAAG1LTyo"
     }
   ]
 }
