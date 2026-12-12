@@ -147,6 +147,7 @@ struct SceneSnapshot {
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
+    group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -193,6 +194,7 @@ pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
+    group_frames: Arc<crate::import::GroupFrames>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -244,6 +246,7 @@ impl Scene {
             parts: BTreeMap::new(),
             part_groups: BTreeMap::new(),
             group_pivots: BTreeMap::new(),
+            group_frames: Arc::default(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
@@ -477,13 +480,23 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
     ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-        let mut parts = if let Some(bytes) = self.assets.get(path_or_key) {
-            crate::import::read_glb_parts_with_groups(bytes, yup)?
+        self.read_scene_parts(path_or_key, yup, None)
+    }
+
+    fn read_scene_parts(
+        &self,
+        path_or_key: &str,
+        yup: Option<bool>,
+        frames: Option<&mut crate::import::GroupFrames>,
+    ) -> Result<Vec<(String, String, PolyMesh)>, String> {
+        let file;
+        let bytes = if let Some(bytes) = self.assets.get(path_or_key) {
+            bytes.as_slice()
         } else {
-            let path = self.resolve_import_path(path_or_key)?;
-            // Use the same bounded file read as single-part imports.
-            crate::import::read_glb_parts_with_groups_file(&path, yup)?
+            file = crate::import::read_glb_file(&self.resolve_import_path(path_or_key)?)?;
+            &file
         };
+        let mut parts = crate::import::read_glb_geometry(bytes, yup, true, frames)?;
         let scale = 1.0 / self.unit.meters_per_unit();
         if scale != 1.0 {
             for (_, _, mesh) in &mut parts {
@@ -491,6 +504,57 @@ impl Scene {
             }
         }
         Ok(parts)
+    }
+
+    /// Place a GLB scene atomically. Optionally retain named rigid parent frames
+    /// for scene export, while keeping all editable geometry in world space.
+    pub fn import_glb_scene(
+        &mut self,
+        path: &str,
+        yup: Option<bool>,
+        keep_frames: bool,
+    ) -> Result<Vec<String>, SceneError> {
+        let mut frames = crate::import::GroupFrames::new();
+        let parts = self.read_scene_parts(path, yup, keep_frames.then_some(&mut frames))
+            .map_err(SceneError::OpFailed)?;
+        for (path, frame) in &mut frames {
+            for t in &mut frame.translation {
+                *t /= self.unit.meters_per_unit();
+            }
+            if self.group_frames.get(path).is_some_and(|old| old != frame) {
+                return Err(SceneError::OpFailed(format!("conflicting group frame '{path}'")));
+            }
+        }
+        let tx = self.begin_transaction();
+        let mut names = Vec::with_capacity(parts.len());
+        for (part, group, mesh) in parts {
+            let placed = self.set_part(part.clone(), mesh).and_then(|_| {
+                if !group.is_empty() || self.part_group(&part).is_some() {
+                    self.set_part_group(&part, &group)?;
+                }
+                Ok(())
+            });
+            if let Err(err) = placed {
+                self.abort_transaction(tx);
+                return Err(err);
+            }
+            // A baked reload owns its incoming paths. Forget only imported
+            // frames and their overrides, leaving plain authored groups alone.
+            if !keep_frames && !self.group_frames.is_empty() {
+                let mut ancestor = Some(group.as_str());
+                while let Some(path) = ancestor {
+                    if Arc::make_mut(&mut self.group_frames).remove(path).is_some() {
+                        self.group_pivots.remove(path);
+                    }
+                    ancestor = path.rsplit_once('/').map(|(parent, _)| parent);
+                }
+            }
+            names.push(part);
+        }
+        if !frames.is_empty() {
+            Arc::make_mut(&mut self.group_frames).extend(frames);
+        }
+        Ok(names)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
@@ -836,7 +900,7 @@ impl Scene {
         {
             opts.deduplicate = false;
         }
-        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_origins())
+        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_transforms())
             .map_err(SceneError::OpFailed)?;
         let extras: Vec<(&str, serde_json::Value)> = self
             .parts
@@ -905,6 +969,7 @@ impl Scene {
         out.unit = self.unit;
         // As for part pivots, keep explicit world points and resolve bounds on the mapped geometry.
         out.group_pivots = self.group_pivots.clone();
+        out.group_frames = Arc::clone(&self.group_frames);
 
         for node in self.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
@@ -1063,6 +1128,7 @@ impl Scene {
             parts: self.parts.clone(),
             part_groups: self.part_groups.clone(),
             group_pivots: self.group_pivots.clone(),
+            group_frames: Arc::clone(&self.group_frames),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
             consumed_operands: self.consumed_operands.clone(),
@@ -1079,6 +1145,7 @@ impl Scene {
         self.parts = snap.parts;
         self.part_groups = snap.part_groups;
         self.group_pivots = snap.group_pivots;
+        self.group_frames = snap.group_frames;
         self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.consumed_operands = snap.consumed_operands;
@@ -1561,9 +1628,11 @@ impl Scene {
 
     // A rotated instance can have a tighter box than its transformed prototype AABB.
     // Visit its vertices once and share the result across all interested ancestors.
-    fn group_origins(&self) -> BTreeMap<&str, Vec3> {
+    fn group_transforms(&self) -> BTreeMap<&str, Trs> {
+        let mut frames: BTreeMap<_, _> = self.group_frames.iter()
+            .map(|(path, frame)| (path.as_str(), *frame)).collect();
         if self.group_pivots.is_empty() {
-            return BTreeMap::new();
+            return frames;
         }
         let mut bounds = BTreeMap::new();
         for node in self.placed_nodes() {
@@ -1587,10 +1656,11 @@ impl Scene {
                 group = path.rsplit_once('/').map(|(parent, _)| parent);
             }
         }
-        self.group_pivots.iter().map(|(path, pivot)| {
+        for (path, pivot) in &self.group_pivots {
             let origin = pivot.resolve_bounds(|| bounds.get(path.as_str()).copied().unwrap_or_else(Aabb::empty));
-            (path.as_str(), origin)
-        }).collect()
+            frames.entry(path.as_str()).or_insert(Trs::IDENTITY).translation = [origin.x, origin.y, origin.z];
+        }
+        frames
     }
 
     /// Assign a hierarchical slash-separated group path (e.g. `"pavilion/drum"`) to an existing part

@@ -169,6 +169,23 @@ impl Trs {
         Self::from_mat3_translation(l, t)
     }
 
+    /// Express a world placement in a rigid parent's coordinates. Only the
+    /// rotation and translation change, even for nonuniformly scaled instances.
+    pub(crate) fn relative_to_rigid(mut self, parent: &Self) -> Self {
+        for (t, p) in self.translation.iter_mut().zip(parent.translation) {
+            *t -= p;
+        }
+        if parent.has_rotation() {
+            let [x, y, z, w] = parent.rotation;
+            let inverse = quat_to_mat3([-x, -y, -z, w]);
+            let [x, y, z] = self.translation;
+            let t = Vec3::new(x, y, z).mul_mat3(&inverse);
+            self.translation = [t.x, t.y, t.z];
+            self.rotation = mat3_to_quat(&mat3_mul(&inverse, &self.rotation_mat3()));
+        }
+        self
+    }
+
     /// Convert Z-up model-unit TRS to glTF coordinate space (`yup` and `unit_scale = meters_per_unit`).
     /// Uses exact similarity transform `C * R * C^T` and `C * S * C^T = (sx, sz, sy)` where
     /// `C(x, y, z) = (x, z, -y)` is a proper rotation (`det = +1`).
