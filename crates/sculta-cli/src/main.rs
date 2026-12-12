@@ -34,6 +34,8 @@ fn write_stdout_line(line: &str) -> bool {
 }
 
 fn print_help() {
+    let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
+    let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
     write_stdout_line(&format!(
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
@@ -60,7 +62,8 @@ fn print_help() {
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
-           --contact-tolerance L Absolute NEAR_GAP window in model units (default: 5e-4 * scene diagonal)\n\
+           --contact-tolerance L Absolute NEAR_GAP window in model units\n\
+                                 (default: {general_gap:e} * each pair's bounding-box diagonal, {mechanical_gap:e} with --profile mechanical|print)\n\
            --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
            --json                Emit machine-readable JSON observation to stdout\n\
            --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\

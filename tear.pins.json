@@ -626,6 +626,12 @@
       "kind": "bug",
       "file": "tests/overlap-hint.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "contact-tolerance-help",
+      "kind": "bug",
+      "file": "tests/native/contact-tolerance.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
     }
   ]
 }
