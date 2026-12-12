@@ -620,6 +620,12 @@
       "kind": "bug",
       "file": "tests/step-load-hint.tear.ts",
       "token": "tpbt1_VFBCVAEBx32qYJzE-7wBAAgKAAAAAKuhkSY"
+    },
+    {
+      "id": "overlap-recovery",
+      "kind": "bug",
+      "file": "tests/overlap-hint.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
     }
   ]
 }
