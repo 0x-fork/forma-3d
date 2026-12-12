@@ -268,6 +268,14 @@ impl Val {
             _ => Err(format!("{ctx}: expected string")),
         }
     }
+    fn as_pivot(&self, ctx: &str) -> Result<sculta_core::Pivot, String> {
+        if let Val::List(_) = self {
+            let p = self.as_vec3(ctx)?;
+            Ok(sculta_core::Pivot::Point([p.x, p.y, p.z]))
+        } else {
+            sculta_core::Pivot::parse(self.as_str(ctx)?).map_err(|e| format!("{ctx}: {e}"))
+        }
+    }
     fn as_vec3(&self, ctx: &str) -> Result<Vec3, String> {
         match self {
             Val::List(v) if v.len() == 3 => Ok(Vec3::new(
@@ -615,7 +623,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "gear" => 5,
         "load_scene" | "load_solid" => 2,
         "load" | "import" => 2,
-        "pivot" => 2,
+        "pivot" | "group" => 2,
         "smooth" => 3,
         "flat" => 1,
         "between" => 2,
@@ -909,7 +917,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "section" => &["part", "p", "z"],
         "features" | "facts" => &["part", "p"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
-        "group" => &["path", "name", "parts", "children"],
+        "group" => &["path", "name", "parts", "children", "pivot"],
         "inst" | "instance" => &[
             "part", "mesh", "proto", "at", "pos", "rot", "rotate", "scale", "group", "parent",
             "name",
@@ -995,7 +1003,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         ],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
-        "group" => &["path", "name"],
+        "group" => &["path", "name", "pivot"],
         _ => return None,
     })
 }
@@ -1033,7 +1041,7 @@ struct Parser<'a> {
     macros: HashMap<String, MacroDef>,
     last_stmt_bare_selector: Option<(usize, String, String)>,
     current_target: Option<String>,
-    pending_group: Option<String>,
+    pending_group: Option<(String, Option<sculta_core::Pivot>)>,
     bool_read_depth: usize,
     consumed_reads: Vec<String>,
     refined_reads: Vec<String>,
@@ -1268,10 +1276,15 @@ impl<'a> Parser<'a> {
                             self.scene
                                 .set_part_certified(name.clone(), Arc::unwrap_or_clone(m), val_certs)
                                 .map_err(|e| self.map_scene_err(&ctx, e))?;
-                            if let Some(grp) = self.pending_group.take() {
+                            if let Some((grp, pivot)) = self.pending_group.take() {
                                 self.scene
-                                    .set_part_group(&name, grp)
+                                    .set_part_group(&name, &grp)
                                     .map_err(|e| self.map_scene_err(&ctx, e))?;
+                                if let Some(pivot) = pivot {
+                                    self.scene
+                                        .set_group_pivot(&grp, pivot)
+                                        .map_err(|e| self.map_scene_err(&ctx, e))?;
+                                }
                             }
                             crate::bare_expr::mark_provenance(
                                 self.scene,
@@ -2481,6 +2494,11 @@ impl<'a> Parser<'a> {
                             "{ctx}: parts must be a part name string or list of part name strings"
                         ))
                     }
+                }
+                if let Some(v) = kw.get("pivot") {
+                    self.scene
+                        .set_group_pivot(&path, v.as_pivot(&ctx)?)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
                 }
                 return Ok(Val::Num(count as f64));
             }
@@ -3918,14 +3936,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!(
                         "{ctx}: missing pivot (\"origin\", \"center\", \"base\" or (x, y, z))"
                     ))?;
-                mesh.pivot = Some(match v {
-                    Val::List(_) => {
-                        let p = v.as_vec3(&ctx)?;
-                        sculta_core::Pivot::Point([p.x, p.y, p.z])
-                    }
-                    _ => sculta_core::Pivot::parse(v.as_str(&ctx)?)
-                        .map_err(|e| format!("{ctx}: {e}"))?,
-                });
+                mesh.pivot = Some(v.as_pivot(&ctx)?);
                 Ok(mesh)
             }
             "solidify" => {
@@ -4196,7 +4207,8 @@ impl<'a> Parser<'a> {
                         "{ctx}: missing group path (e.g. | group(\"pavilion/drum\"))"
                     ))?
                     .as_str(&ctx)?;
-                self.pending_group = Some(path.to_string());
+                let pivot = kw.get("pivot").map(|v| v.as_pivot(&ctx)).transpose()?;
+                self.pending_group = Some((path.to_string(), pivot));
                 Ok(mesh)
             }
             _ => Err(format!(
