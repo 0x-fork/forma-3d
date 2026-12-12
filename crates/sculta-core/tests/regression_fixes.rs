@@ -954,3 +954,11 @@ fn glb_import_names_a_required_compression_extension() {
         assert!((sculta_core::invariants::MeshInvariants::compute(&mesh).volume - 48.0).abs() < 1e-9, "{ext}");
     }
 }
+
+#[test]
+fn summary_reports_non_finite_vertices() {
+    let mut mesh = make_box(1.0, 1.0, 1.0, 1);
+    mesh.verts[0].x = f64::NAN;
+    let line = sculta_core::MeshInvariants::compute(&mesh).summary_line("box");
+    assert!(line.contains("WT=BAD") && line.contains(" NaN=1 "), "{line}");
+}

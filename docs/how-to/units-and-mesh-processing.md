@@ -96,6 +96,11 @@ printf 'cup = load("open_box.obj")\n' | sculta eval --no-strict --out open_box.g
 # exit code: 0
 ```
 
+In the part summary, `B` counts open edges and `NM` counts non-manifold edges.
+If you see `WT=BAD NM=0 B=0`, check the next fields. `NMV` counts non-manifold vertices,
+`CW=BAD` flags inconsistent face winding, and `NaN` counts vertices with non-finite coordinates.
+These extra fields appear only when the corresponding check fails.
+
 If you want to continue in `--strict` mode, close the open shell inside the same pipeline before assigning it:
 
 ```bash
