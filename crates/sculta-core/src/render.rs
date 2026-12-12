@@ -621,6 +621,7 @@ impl Framebuffer {
         p0: [f32; 3],
         p1: [f32; 3],
         color: [u8; 3],
+        infinity_depth: Option<f32>,
         vp: (i32, i32, i32, i32),
     ) {
         let dx = p1[0] - p0[0];
@@ -638,9 +639,13 @@ impl Framebuffer {
             if x < vp.0 || x >= vp.2 || y < vp.1 || y >= vp.3 {
                 continue;
             }
-            let z = p0[2] + (p1[2] - p0[2]) * t - 0.0025;
+            let z = p0[2] + (p1[2] - p0[2]) * t;
             let pi = y as usize * self.w + x as usize;
-            if z <= self.zbuf[pi] + 0.001 {
+            // In perspective, z(infinity) - z is proportional to 1 / eye distance.
+            // Cap the combined bias at 0.35% of that range so that a near object
+            // cannot expose distant edges. Keep the original rounding at full bias.
+            let scale = infinity_depth.map_or(1.0, |limit| (limit - z).clamp(0.0, 1.0));
+            if z - 0.0025 * scale <= self.zbuf[pi] + 0.001 * scale {
                 let ci = pi * 3;
                 if !self.alpha.is_empty() && self.alpha[pi] < 255 {
                     blend_pixel(
@@ -737,6 +742,35 @@ type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
 mod look_at_camera_tests {
     use super::*;
     use crate::primitives::make_box;
+
+    #[test]
+    fn opaque_wall_hides_edges_even_with_an_offscreen_box_at_the_eye() {
+        let camera = Camera {
+            eye: [0.; 3],
+            target: [0., 10., 0.],
+            up: [0., 0., 1.],
+            width: 320,
+            height: 180,
+            ortho_height: None,
+            fov_y_degrees: Some(42.),
+        };
+        let mut wall = make_box(8., 0.2, 5., 0);
+        wall.translate(Vec3::new(0., 5., 0.));
+        // Outside the image, but stretches the range of reciprocal depths.
+        let mut side = make_box(0.4, 0.4, 0.4, 0);
+        side.translate(Vec3::new(30., 0., 0.));
+        wall.append_mesh(&side);
+        let control = render_camera_png_bytes(&wall, &camera).expect("render wall");
+        let with_box = |y| {
+            let mut scene = wall.clone();
+            let mut cube = make_box(1.9, 0.6, 1.4, 0);
+            cube.translate(Vec3::new(0., y, 0.));
+            scene.append_mesh(&cube);
+            render_camera_png_bytes(&scene, &camera).expect("render wall and box")
+        };
+        assert!(with_box(7.) == control, "a fully hidden box changed the wall");
+        assert!(with_box(5.2) != control, "a flush box lost its outline");
+    }
 
     fn camera() -> Camera {
         Camera { eye: [0., -5., 0.], target: [0.; 3], up: [0., 0., 1.],
@@ -1249,8 +1283,11 @@ fn render_framebuffer(
             }
 
             // Crisp dark feature edges on opaque geometry
+            let infinity_depth = frame
+                .filter(|f| f.perspective)
+                .map(|f| f.buffer_depth(f64::INFINITY) as f32);
             for &(a, b) in &feature_edges {
-                fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
+                fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], infinity_depth, *vp);
             }
 
             // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass

@@ -704,6 +704,12 @@
       "kind": "bug",
       "file": "tests/native/clipped-paint.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "hide-rear-edges-keep-flush",
+      "kind": "bug",
+      "file": "tests/native/hidden-edges.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
     }
   ]
 }
