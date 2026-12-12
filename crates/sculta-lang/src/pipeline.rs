@@ -2365,7 +2365,13 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Bool(true));
             }
             "undo" => {
-                self.scene.undo().map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.undo().map_err(|e| match e {
+                    sculta_core::SceneError::NothingToUndo => format!(
+                        "{ctx}: {e}. Undo reverts a whole earlier eval. \
+                         Within this script, use checkpoint(\"x\") before editing and rollback(\"x\") to restore it."
+                    ),
+                    e => format!("{ctx}: {e}"),
+                })?;
                 self.vars.clear();
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));

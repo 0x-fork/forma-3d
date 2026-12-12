@@ -540,7 +540,13 @@ pub(crate) fn eval_compact_inner(scene: &mut Scene, src: &str) -> Result<(), Str
                 scene.rollback(tokens[1]).map_err(|e| format!("line {line}: {e}"))?;
             }
             "undo" => {
-                scene.undo().map_err(|e| format!("line {line}: {e}"))?;
+                scene.undo().map_err(|e| match e {
+                    sculta_core::SceneError::NothingToUndo => format!(
+                        "line {line}: {e}. Undo reverts a whole earlier eval. \
+                         Within this script, use ckpt x before editing and rb x to restore it."
+                    ),
+                    e => format!("line {line}: {e}"),
+                })?;
             }
             "units" => {
                 if tokens.len() < 2 {
