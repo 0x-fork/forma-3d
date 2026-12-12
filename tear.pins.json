@@ -602,6 +602,12 @@
       "kind": "bug",
       "file": "tests/nesting-limit.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMGAAAAANd7Tko"
+    },
+    {
+      "id": "camera-light-guidance",
+      "kind": "bug",
+      "file": "tests/render-hint.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAKAAAAAMblMLE"
     }
   ]
 }
