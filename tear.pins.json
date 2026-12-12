@@ -596,6 +596,12 @@
       "kind": "bug",
       "file": "tests/placement-limit.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "nesting-depth-guidance",
+      "kind": "bug",
+      "file": "tests/nesting-limit.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMGAAAAANd7Tko"
     }
   ]
 }
