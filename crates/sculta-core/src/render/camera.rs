@@ -95,7 +95,7 @@ impl Frame {
         ]
     }
 
-    // Clip only when the mesh crosses the eye plane. Keep shared intersections
+    // Clip against the near plane. Keep shared intersections
     // indexed so the feature-edge pass does not outline triangle boundaries.
     pub fn clip(&self, mesh: &PolyMesh) -> Option<PolyMesh> {
         if mesh.verts.iter().all(|&p| self.distance(p) >= self.near) {
@@ -116,28 +116,85 @@ impl Frame {
                 out.faces.push(face.clone());
                 continue;
             }
-            for tri in mesh.triangulate_face(i) {
+            // Intersections share positions, but each face owns its corner colours.
+            let has_colors = face.colors.len() == face.verts.len();
+            for tri in mesh.triangulate_face_corners(i) {
+                let mut colors = Vec::new();
                 let mut clipped = smallvec::SmallVec::<[usize; 4]>::new();
-                for (a, b) in tri.into_iter().zip([tri[1], tri[2], tri[0]]) {
+                for (u, v) in tri.into_iter().zip([tri[1], tri[2], tri[0]]) {
+                    let (a, b) = (face.verts[u], face.verts[v]);
                     let (p, q) = (mesh.verts[a], mesh.verts[b]);
                     let (da, db) = (self.distance(p), self.distance(q));
                     if da >= self.near {
                         clipped.push(a);
+                        if has_colors {
+                            colors.push(face.colors[u]);
+                        }
                     }
                     if (da < self.near && db > self.near) || (da > self.near && db < self.near) {
+                        let t = (self.near - da) / (db - da);
                         let k = crate::mesh::edge_key(a, b);
-                        clipped.push(*intersections.entry(k).or_insert_with(|| {
-                            out.add_vert(p + (q - p) * ((self.near - da) / (db - da)))
-                        }));
+                        clipped.push(
+                            *intersections
+                                .entry(k)
+                                .or_insert_with(|| out.add_vert(p + (q - p) * t)),
+                        );
+                        if has_colors {
+                            let (x, y) = (face.colors[u], face.colors[v]);
+                            colors.push(std::array::from_fn(|j| x[j] + (y[j] - x[j]) * t as f32));
+                        }
                     }
                 }
                 if clipped.len() >= 3 {
                     let index = out.add_face(clipped, face.op_id, None);
                     out.faces[index].mat_id = face.mat_id;
+                    out.faces[index].colors = colors;
                 }
             }
         }
         out.compact_unused_verts();
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_keeps_face_local_rgba_on_a_shared_edge() {
+        let mut mesh = PolyMesh::new();
+        let a = mesh.add_vert(Vec3::new(-1., 0., 0.));
+        let b = mesh.add_vert(Vec3::new(1., 2., 0.));
+        let c = mesh.add_vert(Vec3::new(-1., 2., 1.));
+        let d = mesh.add_vert(Vec3::new(1., 0., -1.));
+        let red = [1., 0., 0., 0.];
+        let blue = [0., 0., 1., 1.];
+        let green = [0., 1., 0., 1.];
+        let first = mesh.add_face(vec![a, b, c], 3, None);
+        mesh.faces[first].colors = vec![red, blue, green];
+        let second = mesh.add_face(vec![b, a, d], 4, None);
+        mesh.faces[second].colors = vec![green; 3];
+        mesh.faces[second].mat_id = 1;
+
+        // The near plane at y = 1 bisects both crossing edges of each triangle.
+        let camera = Camera {
+            eye: [0.; 3],
+            target: [0., 10000., 0.],
+            up: [0., 0., 1.],
+            width: 128,
+            height: 128,
+            ortho_height: None,
+            fov_y_degrees: Some(90.),
+        };
+        let cut = Frame::new(&camera, &mesh).unwrap().clip(&mesh).unwrap();
+        let (quad, tri) = (&cut.faces[0], &cut.faces[1]);
+        assert_eq!(quad.verts[0], tri.verts[1]);
+        assert_eq!(
+            quad.colors,
+            [[0.5, 0., 0.5, 0.5], blue, green, [0.5, 0.5, 0., 0.5]]
+        );
+        assert_eq!(tri.colors, [green; 3]);
+        assert_eq!((tri.op_id, tri.mat_id), (4, 1));
     }
 }
