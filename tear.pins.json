@@ -548,6 +548,18 @@
       "kind": "bug",
       "file": "tests/checkpoint-revision.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAADAAAAADuTVIw"
+    },
+    {
+      "id": "script-undo-compact",
+      "kind": "bug",
+      "file": "tests/script-undo.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMEAAAAAKdZkRI"
+    },
+    {
+      "id": "script-undo-pipe",
+      "kind": "bug",
+      "file": "tests/script-undo.tear.ts",
+      "token": "tpbt1_VFBCVAEBbM9CcjMgdccBAAEEAAAAAH2_hD4"
     }
   ]
 }
