@@ -697,6 +697,32 @@ pub unsafe extern "C" fn sculta_session_export_view_png(
     view_len: usize,
     is_scene: u32,
 ) -> u32 {
+    // SAFETY: The pointers and lengths are forwarded unchanged.
+    unsafe {
+        sculta_session_export_view_png_opts(
+            id, part_ptr, part_len, size, view_ptr, view_len, is_scene, 0, 0, 1,
+        )
+    }
+}
+
+/// Render a named PNG with optional transparent background and view annotations.
+///
+/// # Safety
+///
+/// The pointer and length pairs must be readable as in `sculta_session_export_view_png`.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_export_view_png_opts(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+    is_scene: u32,
+    transparent: u32,
+    hide_labels: u32,
+    mark_rendered: u32,
+) -> u32 {
     // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
@@ -715,14 +741,24 @@ pub unsafe extern "C" fn sculta_session_export_view_png(
             return s.set_err(format!("invalid session id {id}"));
         };
         let sz = if size == 0 { 512 } else { size as usize };
-        let res = if is_scene != 0 {
-            scene.render_preview_scene_view_bytes(sz, &view)
+        let mesh = if is_scene != 0 {
+            scene.merged_scene_mesh()
         } else {
-            scene.render_preview_view_bytes(part_opt.as_deref(), sz, &view)
+            scene.merged_mesh(part_opt.as_deref())
         };
+        let options = sculta_core::render::PreviewOptions {
+            transparent: transparent != 0,
+            hide_labels: hide_labels != 0,
+        };
+        let res = mesh.and_then(|m| {
+            sculta_core::render::render_view_png_with_options(&m, sz, &view, options)
+                .map_err(sculta_core::SceneError::OpFailed)
+        });
         match res {
             Ok(bytes) => {
-                scene.mark_rendered();
+                if mark_rendered != 0 {
+                    scene.mark_rendered();
+                }
                 s.set_ok_bytes(bytes)
             }
             Err(e) => s.set_err(e.to_string()),
