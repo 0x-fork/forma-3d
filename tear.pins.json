@@ -536,6 +536,12 @@
       "kind": "bug",
       "file": "tests/mesh-summary.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIDAAAAAOAf9E8"
+    },
+    {
+      "id": "loft-minimum-segments",
+      "kind": "bug",
+      "file": "tests/loft-segments.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
     }
   ]
 }
