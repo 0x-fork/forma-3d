@@ -192,6 +192,25 @@ b = box(x, 1, 1, at=(0, 10, 0))
 }
 
 #[test]
+fn issue_280_subdivided_gear_hub_booleans_stay_closed() {
+    for (teeth, module, height, operation, genus) in [
+        (21, 0.55, 0.5, "cut(box(0.5,0.5,2))", 1),
+        (21, 0.55, 0.23, "intersect(box(2.28,0.88,3.59))", 0),
+        (12, 0.81, 0.27, "cut(box(0.5,0.5,2))", 1),
+        (16, 0.81, 0.27, "cut(box(0.5,0.5,2))", 1),
+    ] {
+        let (_, obs) = eval_strict(&format!(
+            "g = gear({teeth}, module={module}, h={height}) | subsurf(1)\np = g | {operation}"
+        ));
+        let result = &obs.parts["p"];
+        assert!(result.is_valid_solid(), "{}", obs.text);
+        assert_eq!(result.components, 1, "{}", obs.text);
+        assert_eq!(result.genus, genus, "{}", obs.text);
+        assert!(result.volume > 0.0 && result.volume < obs.parts["g"].volume, "{}", obs.text);
+    }
+}
+
+#[test]
 fn test_gear_standalone_bore_and_features() {
     // 1. Standalone gear without bore
     let (s1, _) = eval_strict("g = gear(20, module=2.0, h=8.0, z0=0)");
