@@ -150,6 +150,12 @@ const glb = await exportMesh(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, "glb"
 const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 ```
 
+To place a preview over another image, use
+`session.exportViewPngBytes({ view: "top", transparent: true, labels: false })`.
+`transparent` writes an RGBA PNG. Setting `labels` to `false` centres the model
+and removes view names and quad dividers. Both options work independently
+on a single part or the full scene (`scene: true`).
+
 ---
 
 ## Where Sculta Runs (Edge, Cloud, Agent VMs & Air-Gapped Sandboxes)

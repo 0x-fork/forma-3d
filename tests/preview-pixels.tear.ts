@@ -2,11 +2,26 @@ import { choice, expect, host, test } from "@anomaly/tear/mbt";
 import { pixels } from "./preview-png";
 import { loadSculta, type ScultaSession } from "../lib/index.mjs";
 
-type Action = { op: "coverage" | "gradient" | "smooth" | "translucent" };
+type Action = { op: "coverage" | "gradient" | "smooth" | "translucent" | "cutout" };
 
 const preview = host<ScultaSession, Action, boolean>({
   async open() { return (await loadSculta()).createSession(); },
   act(s, { op }) {
+    if (op === "cutout") {
+      s.eval('p = box(1,2,1) | cut(cyl(0.25,2))', { strict: true });
+      const opts = { view: "top", size: 128, transparent: true };
+      const labelled = pixels(s.exportViewPngBytes(opts));
+      const clean = pixels(s.exportViewPngBytes({ ...opts, labels: false }));
+      if ((labelled(8, 8) & 255) !== 255 || clean(8, 8) !== 0) return false;
+      if (clean(64, 64) !== 0 || (clean(64, 32) & 255) !== 255) return false;
+      const quad = pixels(s.exportViewPngBytes({ ...opts, view: "quad", labels: false }));
+      if (quad(64, 0) !== 0) return false;
+
+      s.eval('p = box(1,1,1) | mat("red", color=(1,0,0), alpha=0.5)');
+      const glass = pixels(s.exportViewPngBytes({ ...opts, scene: true, labels: false }));
+      const pixel = glass(64, 64);
+      return (pixel & 255) > 0 && (pixel & 255) < 255 && (pixel & 0x00ffff00) === 0;
+    }
     if (op === "coverage") {
       s.eval("block = box(1,1,1)\nball = sphere(0.5, at=(3,0,0))", { strict: true });
       const at = pixels(s.exportScenePngBytes(512, "quad"));
@@ -37,7 +52,7 @@ export default test<Action, undefined, { preview: typeof preview }>({
   id: "preview-pixels",
   hosts: { preview },
   maxSteps: 1,
-  choices: () => (["coverage", "gradient", "smooth", "translucent"] as const).map(op => choice<Action>({ op })),
+  choices: () => (["coverage", "gradient", "smooth", "translucent", "cutout"] as const).map(op => choice<Action>({ op })),
   act(w, a) { w.hosts.preview.send(a); },
   reply(_w, { action }, ok) { expect(ok, action.op).toEqual(true); },
 });

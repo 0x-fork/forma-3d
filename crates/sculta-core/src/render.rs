@@ -24,6 +24,7 @@ thread_local! {
             w: 0,
             h: 0,
             rgb: Vec::new(),
+            alpha: Vec::new(),
             zbuf: Vec::new(),
         })
     };
@@ -33,6 +34,7 @@ struct Framebuffer {
     w: usize,
     h: usize,
     rgb: Vec<u8>,
+    alpha: Vec<u8>,
     zbuf: Vec<f32>,
 }
 
@@ -104,6 +106,22 @@ impl TriCoverage {
     }
 }
 
+// PNG stores straight colour. Weight the source by its share of output opacity.
+fn blend_pixel(dst: &mut [u8], opacity: Option<&mut u8>, src: [f32; 3], a: f32) {
+    let (src_weight, dst_weight) = match opacity {
+        Some(dst_a) if *dst_a != 255 => {
+            let behind = (*dst_a as f32 / 255.0) * (1.0 - a);
+            let out = a + behind;
+            *dst_a = (out * 255.0).round() as u8;
+            (a / out, behind / out)
+        }
+        _ => (a, 1.0 - a),
+    };
+    for i in 0..3 {
+        dst[i] = (src[i] * src_weight + dst[i] as f32 * dst_weight).clamp(0.0, 255.0) as u8;
+    }
+}
+
 impl Framebuffer {
     fn reset(&mut self, w: usize, h: usize) {
         self.w = w;
@@ -150,6 +168,9 @@ impl Framebuffer {
         self.rgb[idx] = r;
         self.rgb[idx + 1] = g;
         self.rgb[idx + 2] = b;
+        if !self.alpha.is_empty() {
+            self.alpha[idx / 3] = 255;
+        }
     }
 
     fn raster_tri(
@@ -456,7 +477,6 @@ impl Framebuffer {
         if a <= 1e-4 {
             return;
         }
-        let inv_a = 1.0 - a;
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         let abs_area = area.abs();
         if abs_area < 1e-4 {
@@ -549,15 +569,12 @@ impl Framebuffer {
                             for lane in 0..4 {
                                 if (mask & (1 << lane)) != 0 {
                                     let ci = (dx + lane) * 3;
-                                    let dr = rgb_slice[ci] as f32;
-                                    let dg = rgb_slice[ci + 1] as f32;
-                                    let db = rgb_slice[ci + 2] as f32;
-                                    rgb_slice[ci] =
-                                        (ra[lane] * a + dr * inv_a).clamp(0.0, 255.0) as u8;
-                                    rgb_slice[ci + 1] =
-                                        (ga[lane] * a + dg * inv_a).clamp(0.0, 255.0) as u8;
-                                    rgb_slice[ci + 2] =
-                                        (ba[lane] * a + db * inv_a).clamp(0.0, 255.0) as u8;
+                                    blend_pixel(
+                                        &mut rgb_slice[ci..ci + 3],
+                                        self.alpha.get_mut(row + x0u + dx + lane),
+                                        [ra[lane], ga[lane], ba[lane]],
+                                        a,
+                                    );
                                 }
                             }
                         }
@@ -577,15 +594,12 @@ impl Framebuffer {
                     while dx < end {
                         if z < z_slice[dx] {
                             let ci = dx * 3;
-                            let dr = rgb_slice[ci] as f32;
-                            let dg = rgb_slice[ci + 1] as f32;
-                            let db = rgb_slice[ci + 2] as f32;
-                            rgb_slice[ci] =
-                                (r.clamp(0.0, 255.0) * a + dr * inv_a).clamp(0.0, 255.0) as u8;
-                            rgb_slice[ci + 1] =
-                                (g.clamp(0.0, 255.0) * a + dg * inv_a).clamp(0.0, 255.0) as u8;
-                            rgb_slice[ci + 2] =
-                                (b.clamp(0.0, 255.0) * a + db * inv_a).clamp(0.0, 255.0) as u8;
+                            blend_pixel(
+                                &mut rgb_slice[ci..ci + 3],
+                                self.alpha.get_mut(row + x0u + dx),
+                                [r, g, b].map(|v| v.clamp(0.0, 255.0)),
+                                a,
+                            );
                         }
                         z += dz_dx;
                         r += dr_dx;
@@ -628,6 +642,15 @@ impl Framebuffer {
             let pi = y as usize * self.w + x as usize;
             if z <= self.zbuf[pi] + 0.001 {
                 let ci = pi * 3;
+                if !self.alpha.is_empty() && self.alpha[pi] < 255 {
+                    blend_pixel(
+                        &mut self.rgb[ci..ci + 3],
+                        Some(&mut self.alpha[pi]),
+                        color.map(f32::from),
+                        5.0 / 8.0,
+                    );
+                    continue;
+                }
                 // Crisp dark blend
                 self.rgb[ci] = ((self.rgb[ci] as u16 * 3 + color[0] as u16 * 5) / 8) as u8;
                 self.rgb[ci + 1] = ((self.rgb[ci + 1] as u16 * 3 + color[1] as u16 * 5) / 8) as u8;
@@ -918,12 +941,14 @@ mod look_at_camera_tests {
             w,
             h,
             rgb: base_rgb.clone(),
+            alpha: Vec::new(),
             zbuf: zbuf.clone(),
         };
         let mut fb_scalar = Framebuffer {
             w,
             h,
             rgb: base_rgb,
+            alpha: Vec::new(),
             zbuf,
         };
         let vp = (0, 0, w as i32, h as i32);
@@ -977,13 +1002,22 @@ mod look_at_camera_tests {
     }
 }
 
+/// Named preview settings. Defaults preserve the labelled RGB studio view.
+#[derive(Clone, Copy, Default)]
+pub struct PreviewOptions {
+    /// Write an RGBA PNG with a transparent background.
+    pub transparent: bool,
+    /// Omit view names and quad dividers, and centre each view.
+    pub hide_labels: bool,
+}
+
 fn render_views_to_png(
     mesh: &PolyMesh,
     size: usize,
     views: &[ViewSpec<'_>],
-    draw_crosshairs: bool,
+    options: PreviewOptions,
 ) -> Result<Vec<u8>, String> {
-    render_framebuffer(mesh, size, size, views, draw_crosshairs, None)
+    render_framebuffer(mesh, size, size, views, options, None)
 }
 
 /// Render one explicitly framed view. The camera's vertical span or field of
@@ -993,7 +1027,7 @@ pub fn render_camera_png_bytes(mesh: &PolyMesh, camera: &Camera) -> Result<Vec<u
     let clipped = frame.clip(mesh);
     let vp = (0, 0, camera.width as i32, camera.height as i32);
     render_framebuffer(clipped.as_ref().unwrap_or(mesh), camera.width, camera.height,
-        &[("", frame.axes, vp)], false, Some(&frame))
+        &[("", frame.axes, vp)], PreviewOptions::default(), Some(&frame))
 }
 
 fn render_framebuffer(
@@ -1001,7 +1035,7 @@ fn render_framebuffer(
     width: usize,
     height: usize,
     views: &[ViewSpec<'_>],
-    draw_crosshairs: bool,
+    options: PreviewOptions,
     frame: Option<&Frame>,
 ) -> Result<Vec<u8>, String> {
     if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
@@ -1166,6 +1200,10 @@ fn render_framebuffer(
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
         fb.reset(width, height);
+        fb.alpha.clear();
+        if options.transparent {
+            fb.alpha.resize(width * height, 0);
+        }
 
         for (label, cam, vp) in views {
             let ssao_vp = if let Some(frame) = frame {
@@ -1184,7 +1222,7 @@ fn render_framebuffer(
                 let v_span = (v_max - v_min).max(1e-4);
                 let d_span = (d_max - d_min).max(1e-4);
                 let inv_d_span = 1.0 / d_span;
-                let label_pad = 22.0f64.min(vph * 0.12);
+                let label_pad = if options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
                 let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
                 let cx = vp.0 as f64 + 0.5 * vpw;
                 let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
@@ -1274,6 +1312,16 @@ fn render_framebuffer(
                 }
             }
 
+            if options.transparent {
+                let Framebuffer { alpha, zbuf, .. } = &mut *fb;
+                for y in vp.1 as usize..vp.3 as usize {
+                    let row = y * width + vp.0 as usize..y * width + vp.2 as usize;
+                    for (a, &z) in alpha[row.clone()].iter_mut().zip(&zbuf[row]) {
+                        *a = if z < 2.0 { 255 } else { 0 };
+                    }
+                }
+            }
+
             // Crisp dark feature edges on opaque geometry
             for &(a, b) in &feature_edges {
                 fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
@@ -1312,10 +1360,12 @@ fn render_framebuffer(
                 }
             }
 
-            fb.draw_label(vp.0 + 8, vp.1 + 8, label);
+            if !options.hide_labels {
+                fb.draw_label(vp.0 + 8, vp.1 + 8, label);
+            }
         }
 
-        if draw_crosshairs {
+        if views.len() > 1 && !options.hide_labels {
             for x in 0..width as i32 {
                 fb.set_px(x, (height / 2) as i32, 196, 204, 218);
             }
@@ -1324,7 +1374,7 @@ fn render_framebuffer(
             }
         }
 
-        Ok(encode_png_rgb(width as u32, height as u32, &fb.rgb))
+        Ok(encode_png(&fb))
     })
 }
 
@@ -1341,7 +1391,10 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
 /// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
 /// Each quadrant independently frames the mesh's exact 2D projected extents so elongated props stay readable.
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
-    let size = size.clamp(128, 2048);
+    render_view_png_with_options(mesh, size, "quad", PreviewOptions::default())
+}
+
+fn render_quad(mesh: &PolyMesh, size: usize, options: PreviewOptions) -> Result<Vec<u8>, String> {
     let half = size / 2;
     let views: [ViewSpec<'_>; 4] = [
         ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
@@ -1353,50 +1406,60 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
             (half as i32, half as i32, size as i32, size as i32),
         ),
     ];
-    render_views_to_png(mesh, size, &views, true)
+    render_views_to_png(mesh, size, &views, options)
 }
 
 /// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
 pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result<Vec<u8>, String> {
+    render_view_png_with_options(mesh, size, view, PreviewOptions::default())
+}
+
+/// Render a named PNG preview with explicit background and label settings.
+pub fn render_view_png_with_options(
+    mesh: &PolyMesh,
+    size: usize,
+    view: &str,
+    options: PreviewOptions,
+) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
     let vp = (0, 0, size as i32, size as i32);
     match view.to_ascii_lowercase().as_str() {
-        "quad" | "all" => render_quad_png_bytes(mesh, size),
+        "quad" | "all" => render_quad(mesh, size, options),
         "front" | "f" => render_views_to_png(
             mesh,
             size,
             &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
-            false,
+            options,
         ),
         "back" | "b" => render_views_to_png(
             mesh,
             size,
             &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
-            false,
+            options,
         ),
         "right" | "r" => render_views_to_png(
             mesh,
             size,
             &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
-            false,
+            options,
         ),
         "left" | "l" => render_views_to_png(
             mesh,
             size,
             &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
-            false,
+            options,
         ),
         "top" | "t" => render_views_to_png(
             mesh,
             size,
             &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
-            false,
+            options,
         ),
         "iso" | "hero" => render_views_to_png(
             mesh,
             size,
             &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
-            false,
+            options,
         ),
         other => Err(format!(
             "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
@@ -1727,8 +1790,10 @@ impl BitWriter {
 
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
-fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-    let row_len = (w as usize) * 3;
+fn encode_png(fb: &Framebuffer) -> Vec<u8> {
+    let (w, h) = (fb.w as u32, fb.h as u32);
+    let channels = if fb.alpha.is_empty() { 3 } else { 4 };
+    let row_len = fb.w * channels;
     let stride = 1 + row_len;
     let raw_len = (h as usize) * stride;
     let check_stride = stride <= 32768;
@@ -1749,15 +1814,24 @@ fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     for y in 0..(h as usize) {
         // 1. Sub-filter scanline into L1-resident `cur_row`
         cur_row[0] = 1u8;
-        let off = y * row_len;
-        let src_row = &rgb[off..off + row_len];
-        cur_row[1..4].copy_from_slice(&src_row[0..3]);
-        for ((d, &cur), &left) in cur_row[4..]
-            .iter_mut()
-            .zip(&src_row[3..])
-            .zip(&src_row[..row_len - 3])
-        {
-            *d = cur.wrapping_sub(left);
+        let start = y * fb.w;
+        let rgb = &fb.rgb[start * 3..(start + fb.w) * 3];
+        if channels == 4 {
+            let mut left = [0; 4];
+            for (x, dst) in cur_row[1..].chunks_exact_mut(4).enumerate() {
+                let a = fb.alpha[start + x];
+                let i = 3 * x;
+                let pixel = if a == 0 { [0; 4] } else { [rgb[i], rgb[i + 1], rgb[i + 2], a] };
+                for i in 0..4 {
+                    dst[i] = pixel[i].wrapping_sub(left[i]);
+                }
+                left = pixel;
+            }
+        } else {
+            cur_row[1..4].copy_from_slice(&rgb[..3]);
+            for ((d, &cur), &left) in cur_row[4..].iter_mut().zip(&rgb[3..]).zip(rgb) {
+                *d = cur.wrapping_sub(left);
+            }
         }
 
         // 2. Incremental 8x-unrolled Adler-32 directly from L1 cache
@@ -1877,7 +1951,7 @@ fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     ihdr[0..4].copy_from_slice(&w.to_be_bytes());
     ihdr[4..8].copy_from_slice(&h.to_be_bytes());
     ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // color type 2 = truecolor RGB
+    ihdr[9] = if channels == 4 { 6 } else { 2 }; // RGBA or RGB
     ihdr[10] = 0; // compression
     ihdr[11] = 0; // filter
     ihdr[12] = 0; // interlace
@@ -2168,12 +2242,14 @@ mod camera_tests {
             w,
             h,
             rgb: base_rgb.clone(),
+            alpha: Vec::new(),
             zbuf: zbuf.clone(),
         };
         let mut fb_scalar = Framebuffer {
             w,
             h,
             rgb: base_rgb,
+            alpha: Vec::new(),
             zbuf,
         };
         let vp = (0, 0, w as i32, h as i32);

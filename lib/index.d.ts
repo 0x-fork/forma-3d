@@ -215,6 +215,10 @@ export class ScultaSession {
     view?: ScultaView | string;
     scene?: boolean;
     markRendered?: boolean;
+    /** Write RGBA pixels on a transparent background. Defaults to false. */
+    transparent?: boolean;
+    /** Draw view names and quad dividers. Defaults to true. */
+    labels?: boolean;
   }): Uint8Array;
   /** Record that the current scene revision has been visually rendered (e.g. after writing a PNG). */
   markRendered(): void;
