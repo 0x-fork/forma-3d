@@ -237,6 +237,8 @@ enum Val {
     Num(f64),
     Bool(bool),
     Str(String),
+    /// A selector is string-like, but numeric errors should distinguish x from "x".
+    BareAxis(String),
     List(Vec<Val>),
     /// Shared with the scene part and the variable it came from, so reading a part into a
     /// boolean costs no copy of its mesh.
@@ -247,6 +249,9 @@ impl Val {
     fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
             Val::Num(n) => Ok(*n),
+            Val::BareAxis(s) => Err(format!(
+                "{ctx}: expected number, got axis name '{s}' (assign a number to '{s}' before use)"
+            )),
             _ => Err(format!("{ctx}: expected number")),
         }
     }
@@ -259,7 +264,7 @@ impl Val {
     }
     fn as_str(&self, ctx: &str) -> Result<&str, String> {
         match self {
-            Val::Str(s) => Ok(s.as_str()),
+            Val::Str(s) | Val::BareAxis(s) => Ok(s.as_str()),
             _ => Err(format!("{ctx}: expected string")),
         }
     }
@@ -294,7 +299,13 @@ impl Val {
     }
     fn as_vec3_list(&self, ctx: &str) -> Result<Vec<Vec3>, String> {
         match self {
-            Val::List(v) if v.len() == 3 && matches!(v[0], Val::Num(_)) => {
+            // Three elements with no tuple among them can only be one point, so a wrong
+            // element is reported as such, wherever it sits.
+            Val::List(v)
+                if v.len() == 3
+                    && (matches!(v[0], Val::Num(_))
+                        || !v.iter().any(|e| matches!(e, Val::List(_)))) =>
+            {
                 Ok(vec![self.as_vec3(ctx)?])
             }
             Val::List(items) => {
@@ -397,7 +408,7 @@ fn whole_int(v: f64, ctx: &str) -> Result<i64, String> {
 fn orient_along_axis(m: &mut PolyMesh, axis: Option<&Val>, ctx: &str) -> Result<(), String> {
     match axis {
         None => {}
-        Some(Val::Str(s)) => match s.to_lowercase().as_str() {
+        Some(Val::Str(s) | Val::BareAxis(s)) => match s.to_lowercase().as_str() {
             "x" => m.rotate_deg(0.0, 90.0, 0.0),
             "y" => m.rotate_deg(90.0, 0.0, 0.0),
             "z" => {}
@@ -431,7 +442,7 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
 fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
     let got = match v {
         None => return Ok('z'),
-        Some(Val::Str(s)) => {
+        Some(Val::Str(s) | Val::BareAxis(s)) => {
             return s
                 .chars()
                 .next()
@@ -579,6 +590,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "floor" | "ceil" | "round" => 1,
         "pow" | "rand" => 2,
         "clamp" => 3,
+        "len" | "sum" => 1,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -751,6 +763,8 @@ const CALL_NAMES: &[&str] = &[
     "clamp",
     "pow",
     "rand",
+    "len",
+    "sum",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -802,13 +816,24 @@ const PIPE_OP_NAMES: &[&str] = &[
     "group",
 ];
 
+/// Render commands can look like typos for unrelated functions such as `sin`.
+const RENDER_SCENE_NAMES: &[&str] = &[
+    "camera", "light", "lamp", "sun", "spot", "point_light", "spot_light", "sun_light", "area_light", "env", "sky", "world",
+];
+const RENDER_SCENE_HINT: &str = " (frame a preview with the native CLI `sculta render --camera frame.json --out preview.png scene.sculta`. \
+     Add lights in a renderer such as Jolteon)";
+
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     let lower = name.to_lowercase();
-    let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
-    let suggestion = match best {
-        Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
-        _ => String::new(),
+    let suggestion = if RENDER_SCENE_NAMES.contains(&lower.as_str()) {
+        RENDER_SCENE_HINT.to_string()
+    } else {
+        let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
+        match best {
+            Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
+            _ => String::new(),
+        }
     };
     format!("{suggestion}; accepted: {}", known.join(", "))
 }
@@ -875,6 +900,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "clamp" => &["x", "lo", "hi"],
         "pow" => &["base", "exp"],
         "rand" => &["i", "seed"],
+        "len" | "sum" => &["xs", "list"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &[
             "points", "pts", "degree", "deg", "segs", "segments", "weights",
@@ -1051,9 +1077,13 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> Result<(), String> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
+            // A bracket or call enters two parser levels (pipe, then unary), and the
+            // statement itself takes the first two.
             return Err(format!(
-                "line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH})",
-                self.line()
+                "line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH} parser levels). \
+                 Brackets and calls use two levels each, so they can nest about {} deep",
+                self.line(),
+                MAX_PARSE_DEPTH / 2 - 1
             ));
         }
         Ok(())
@@ -1224,7 +1254,7 @@ impl<'a> Parser<'a> {
                 let rhs_end = self.pos;
                 if rhs_end == rhs_start + 1 {
                     if let Tok::Ident(ref rhs_id) = self.toks[rhs_start].0 {
-                        if is_bare_selector_kw(rhs_id) && matches!(&val, Val::Str(s) if s == rhs_id)
+                        if is_bare_selector_kw(rhs_id) && matches!(&val, Val::Str(s) | Val::BareAxis(s) if s == rhs_id)
                         {
                             self.last_stmt_bare_selector =
                                 Some((stmt_line, name.clone(), rhs_id.clone()));
@@ -1575,7 +1605,7 @@ impl<'a> Parser<'a> {
             self.bump();
             let v = self.parse_unary()?;
             match v {
-                Val::Str(ref s) if matches!(s.as_str(), "x" | "y" | "z") => {
+                Val::Str(ref s) | Val::BareAxis(ref s) if matches!(s.as_str(), "x" | "y" | "z") => {
                     Ok(Val::Str(format!("-{s}")))
                 }
                 other => Ok(Val::Num(-other.as_num(&format!("line {line}: unary '-'"))?)),
@@ -1668,6 +1698,8 @@ impl<'a> Parser<'a> {
                                 self.consumed_reads.push(id.clone());
                             }
                             Ok(Val::Mesh(Arc::clone(m)))
+                        } else if matches!(id.as_str(), "x" | "y" | "z") {
+                            Ok(Val::BareAxis(id))
                         } else if is_bare_selector_kw(id.as_str()) {
                             Ok(Val::Str(id))
                         } else {
@@ -2151,6 +2183,30 @@ impl<'a> Parser<'a> {
                 let seed = rand_arg(get_num(1, "seed", Some(0.0))?, "seed", &ctx)?;
                 return Ok(Val::Num(seeded_rand(i, seed)));
             }
+            "len" | "sum" => {
+                // Both keyword aliases name the same input as position zero.
+                if pos.len() + kw.len() > 1 {
+                    return Err(format!("{ctx}: multiple values for argument 'xs'"));
+                }
+                let v = pos
+                    .first()
+                    .or_else(|| kw.values().next())
+                    .ok_or_else(|| format!("{ctx}: missing argument 'xs' (pos 0)"))?;
+                let items = match v {
+                    Val::List(items) if name == "len" => return Ok(Val::Num(items.len() as f64)),
+                    Val::List(items) => items,
+                    Val::Str(s) | Val::BareAxis(s) if name == "len" => {
+                        return Ok(Val::Num(s.chars().count() as f64));
+                    }
+                    _ if name == "len" => return Err(format!("{ctx}: expected list or string")),
+                    _ => return Err(format!("{ctx}: expected list of numbers")),
+                };
+                let mut total = 0.0;
+                for item in items {
+                    total += item.as_num(&ctx)?;
+                }
+                return finite_result(total, &ctx);
+            }
             "bezier" => {
                 let ctrl = kw
                     .get("points")
@@ -2331,7 +2387,13 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Bool(true));
             }
             "undo" => {
-                self.scene.undo().map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.undo().map_err(|e| match e {
+                    sculta_core::SceneError::NothingToUndo => format!(
+                        "{ctx}: {e}. Undo reverts a whole earlier eval. \
+                         Within this script, use checkpoint(\"x\") before editing and rollback(\"x\") to restore it."
+                    ),
+                    e => format!("{ctx}: {e}"),
+                })?;
                 self.vars.clear();
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
@@ -2399,7 +2461,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing parts list (e.g. [\"a\", \"b\"])"))?;
                 let mut count = 0usize;
                 match parts_val {
-                    Val::Str(s) => {
+                    Val::Str(s) | Val::BareAxis(s) => {
                         self.scene
                             .set_part_group(s, &path)
                             .map_err(|e| format!("{ctx}: {e}"))?;
@@ -2625,7 +2687,7 @@ impl<'a> Parser<'a> {
                     || sz <= 1e-9
                 {
                     return Err(format!(
-                        "{ctx}: box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"
+                        "{ctx}: box requires finite dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"
                     ));
                 }
                 sculta_core::primitives::make_box(sx, sy, sz, op_id)
@@ -2838,7 +2900,8 @@ impl<'a> Parser<'a> {
                     if !all_same_k {
                         warn_if_clamped(self.scene, "loft", "segs", s, 8, 128);
                     }
-                    s
+                    // Zero is reserved for explicit exact mode in the kernel.
+                    s.clamp(8, 128)
                 };
                 let thickness = get_num_any(2, &["thickness", "t", "wall"], Some(0.0))?;
                 let align = kw
@@ -3011,8 +3074,9 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             _ => {
+                // Some names are both a call and a pipe op (group, anchor): list each once.
                 let mut known: Vec<&str> = CALL_NAMES.to_vec();
-                known.extend_from_slice(PIPE_OP_NAMES);
+                known.extend(PIPE_OP_NAMES.iter().filter(|op| !CALL_NAMES.contains(op)));
                 return Err(format!(
                     "{ctx}: unknown function '{name}'{}",
                     unknown_name_hint(name, &known)
@@ -3029,8 +3093,10 @@ impl<'a> Parser<'a> {
             if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
+                    let key = if kw.contains_key("at") { "at" } else { "center" };
                     return Err(format!(
-                        "{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})",
+                        "{ctx}: {key}=[...] count {} exceeds limit ({MAX_BATCH_POINTS}). \
+                         For separate copies of one shape, use inst(shape, at=[...])",
                         pts.len()
                     ));
                 }
@@ -3077,6 +3143,7 @@ impl<'a> Parser<'a> {
                         }
                         inst_bbs.push(ibb);
                     }
+                    combined.placement_count = inst_bbs.len();
                     mesh = combined;
                 }
             }

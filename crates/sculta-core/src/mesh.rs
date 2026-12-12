@@ -582,6 +582,10 @@ pub struct PolyMesh {
     pub render_meta: Option<Box<MeshRenderMeta>>,
     #[serde(default)]
     pub surfaces: Vec<AnalyticSurface>,
+    /// Number of bodies explicitly requested by a multi-point placement.
+    /// This local lint hint is cleared when separate meshes are combined.
+    #[serde(skip)]
+    pub placement_count: usize,
     next_lineage: LineageId,
     /// Geometry fingerprint (see [`PolyMesh::geometry_fingerprint`]) of the state in which this
     /// mesh was last proven free of self-intersections. Any later edit of `verts` or of a face's
@@ -650,6 +654,7 @@ impl PolyMesh {
             pivot: None,
             render_meta: None,
             surfaces: Vec::new(),
+            placement_count: 1,
             next_lineage: 1,
             si_cert: None,
             manifold_cert: None,
@@ -1769,6 +1774,9 @@ impl PolyMesh {
 
     /// Merge another mesh's geometry, materials, and analytic surfaces into self (disjoint append, no boolean).
     pub fn append_mesh(&mut self, other: &PolyMesh) {
+        if !other.faces.is_empty() {
+            self.placement_count = 1;
+        }
         let offset = self.verts.len();
         self.verts.extend_from_slice(&other.verts);
         let surf_offset = self.surfaces.len() as u32;

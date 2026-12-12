@@ -476,13 +476,23 @@ impl MeshInvariants {
     }
 
     pub fn summary_line(&self, name: &str) -> String {
-        let wt = if self.watertight && self.consistent_winding {
-            "ok"
-        } else {
-            "BAD"
-        };
+        let ok = self.watertight && self.consistent_winding;
+        let wt = if ok { "ok" } else { "BAD" };
+        // `NM` and `B` are always shown; on a bad line, also the other reasons a mesh is not watertight.
+        let mut why = String::new();
+        if !ok {
+            if self.non_manifold_verts > 0 {
+                why.push_str(&format!(" NMV={}", self.non_manifold_verts));
+            }
+            if !self.consistent_winding {
+                why.push_str(" CW=BAD");
+            }
+            if self.nan_verts > 0 {
+                why.push_str(&format!(" NaN={}", self.nan_verts));
+            }
+        }
         let mut s = format!(
-            "- {name}: V={} F={} WT={wt} NM={} B={} g={} vol={} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
+            "- {name}: V={} F={} WT={wt} NM={} B={}{why} g={} vol={} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
             self.verts,
             self.faces,
             self.non_manifold_edges,
@@ -667,12 +677,10 @@ impl LintReport {
     }
 
     /// Compact critique string for `--critique` / `eval` output: returns `None` (0 tokens!) when clean.
+    /// `EMPTY_SCENE` is left out: the eval observation already says `parts=0`.
     pub fn critique_text(&self) -> Option<String> {
-        if self.findings.is_empty() {
-            return None;
-        }
         let mut lines = Vec::with_capacity(self.findings.len());
-        for f in &self.findings {
+        for f in self.findings.iter().filter(|f| f.code != "EMPTY_SCENE") {
             lines.push(format!(
                 "lint[{}|{}]: {}: {}",
                 f.severity.as_str(),
@@ -681,7 +689,7 @@ impl LintReport {
                 f.message
             ));
         }
-        Some(lines.join("\n"))
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Full formatted report for explicit `sculta lint` / MCP `inspect(lint=true)` calls.
@@ -730,7 +738,7 @@ pub fn lint_part_invariants(
     opts: LintOptions,
     out: &mut Vec<LintFinding>,
 ) {
-    lint_part(name, inv, || 0, total_parts, opts, out);
+    lint_part(name, inv, 1, || 0, total_parts, opts, out);
 }
 
 /// [`lint_part_invariants`], where `sealed_cavities` of `inv.components` are the inner boundary
@@ -738,6 +746,7 @@ pub fn lint_part_invariants(
 pub(crate) fn lint_part(
     name: &str,
     inv: &MeshInvariants,
+    placement_count: usize,
     sealed_cavities: impl FnOnce() -> usize,
     total_parts: usize,
     opts: LintOptions,
@@ -760,12 +769,15 @@ pub(crate) fn lint_part(
         return;
     }
     let is_pure_text = inv.faces > 0 && inv.tags.get("text").copied() == Some(inv.faces);
-    let bodies = if inv.components > 1 && !is_pure_text {
+    // One body per requested placement is expected. Still report extra
+    // disconnected bodies and keep every other geometry check active.
+    let expected = placement_count.max(1);
+    let bodies = if inv.components > expected && !is_pure_text {
         inv.components.saturating_sub(sealed_cavities())
     } else {
         inv.components
     };
-    if bodies > 1 && !is_pure_text {
+    if bodies > expected && !is_pure_text {
         out.push(LintFinding {
             severity: LintSeverity::Warn,
             code: "FLOATING_SHELL".into(),

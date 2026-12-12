@@ -50,6 +50,7 @@ struct CachedPart {
     self_ix: OnceLock<OverlapCheck>,
     sealed_cavities: OnceLock<usize>,
     features: OnceLock<MeshFeatures>,
+    bad_edges: OnceLock<Option<String>>,
 }
 
 impl CachedPart {
@@ -76,6 +77,7 @@ impl CachedPart {
             self_ix: self_ix_cell,
             sealed_cavities: OnceLock::new(),
             features: OnceLock::new(),
+            bad_edges: OnceLock::new(),
         }
     }
 
@@ -400,12 +402,17 @@ impl Scene {
     }
 
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
+        let target = Path::new(path_or_key);
         if !self.allow_fs_import {
+            if let Some(hint) = target.extension().and_then(|s| s.to_str()).and_then(crate::import::step_import_hint) {
+                return Err(format!(
+                    "filesystem import disabled in sandboxed mode. {hint}, then attach the GLB as an asset or load it with native sculta"
+                ));
+            }
             return Err(format!(
                 "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
             ));
         }
-        let target = Path::new(path_or_key);
         let extra_roots = self.fs_import_roots();
         if self.fs_import_root.is_none() && extra_roots.is_empty() {
             return Ok(target.to_owned());
@@ -1106,15 +1113,22 @@ impl Scene {
     }
 
     pub fn commit_transaction(&mut self, tx: SceneTransaction) {
-        if self.revision > tx.pre_revision
-            || self.unit != tx.pre_snapshot.unit
-            || self.export_settings != tx.pre_snapshot.export_settings
-        {
+        // Each undo pops a snapshot and advances the revision. Compare with
+        // the last state restored by undo, or the starting state for a plain eval.
+        let remaining = self.history.undo_stack.len();
+        let popped = tx.history.undo_stack.len().saturating_sub(remaining);
+        let baseline = tx.history.undo_stack.get(remaining).unwrap_or(&tx.pre_snapshot);
+        let settings_changed = self.unit != baseline.unit || self.export_settings != baseline.export_settings;
+        let edits = self.revision - tx.pre_revision > popped as u64
+            || settings_changed
+            || self.scalars != baseline.scalars;
+
+        if self.revision > tx.pre_revision || settings_changed {
             self.revision = tx.pre_revision + 1;
         }
-        // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
-        // (e.g. standalone `eval("undo()")`), in which case preserve the user's explicit undo.
-        if self.history.undo_stack.len() >= tx.history.undo_stack.len() {
+        // Queries and standalone undo calls leave no new frame. An edit
+        // following an undo must still be reversible as a single eval.
+        if edits {
             // A scripted rollback may already have pushed one or more frames.
             // Commit the whole eval as one edit, even when history was at capacity.
             self.history.undo_stack = tx.history.undo_stack;
@@ -1662,7 +1676,7 @@ impl Scene {
             || sz <= 1e-9
         {
             return Err(SceneError::OpFailed(format!(
-                "box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"
+                "box requires finite dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"
             )));
         }
         let op = self.next_op();
@@ -2127,14 +2141,27 @@ impl Scene {
             {
                 all_manifold = false;
                 part_has_issue = true;
-                warnings.push(format!(
+                // Repeated observations of an unchanged part should not sort all its edges again.
+                let diag = entry.bad_edges.get_or_init(|| {
+                    if inv.watertight {
+                        None // A negligible volume alone is not an edge defect.
+                    } else {
+                        crate::boolean::diagnose_bad_edges(&entry.mesh)
+                    }
+                });
+                let mut warning = format!(
                     "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
                     inv.watertight,
                     inv.consistent_winding,
                     inv.non_manifold_edges,
                     inv.boundary_edges,
                     inv.volume
-                ));
+                );
+                if let Some(diag) = diag {
+                    warning.push(' ');
+                    warning.push_str(diag);
+                }
+                warnings.push(warning);
             }
             let overlap = entry.overlap_check();
             if overlap == OverlapCheck::Overlap {
@@ -2352,8 +2379,24 @@ impl Scene {
             .collect();
         let total_parts = active_parts.len();
         let total_objs = total_parts + self.instances.len();
+        if total_objs == 0 {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "EMPTY_SCENE".into(),
+                part: "scene".into(),
+                message: "no parts or instances to check".into(),
+            });
+        }
         for &(name, entry) in &active_parts {
-            lint_part(name, &entry.inv, || entry.sealed_cavities(), total_objs, opts, &mut findings);
+            lint_part(
+                name,
+                &entry.inv,
+                entry.mesh.placement_count,
+                || entry.sealed_cavities(),
+                total_objs,
+                opts,
+                &mut findings,
+            );
             if entry.inv.is_valid_solid() {
                 if entry.overlap_check() == OverlapCheck::Overlap {
                     findings.push(LintFinding {
@@ -2381,7 +2424,15 @@ impl Scene {
             if let Some(first) = list.first() {
                 let inv = MeshInvariants::compute(&first.mesh);
                 let cavities = || crate::boolean::count_sealed_cavities(&first.mesh);
-                lint_part(inst_name, &inv, cavities, total_objs, opts, &mut findings);
+                lint_part(
+                    inst_name,
+                    &inv,
+                    first.mesh.placement_count,
+                    cavities,
+                    total_objs,
+                    opts,
+                    &mut findings,
+                );
                 if inv.is_valid_solid() {
                     let overlap = if inv.components > 1 {
                         crate::boolean::check_overlapping_components(&first.mesh)

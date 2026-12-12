@@ -629,6 +629,17 @@ fn read_glb_geometry(
     let json_bytes = json_slice.ok_or("GLB missing JSON chunk")?;
     let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
     let gltf: Value = serde_json::from_slice(json_bytes).map_err(|e| format!("GLB JSON parse: {e}"))?;
+    // Optional compression can coexist with uncompressed fallback data.
+    if let Some(required) = gltf.get("extensionsRequired").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            if matches!(name, "KHR_draco_mesh_compression" | "EXT_meshopt_compression") {
+                return Err(format!(
+                    "GLB requires glTF extension '{name}', which this importer cannot decode. \
+                     Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
+                ));
+            }
+        }
+    }
 
     // Determine whether to convert glTF Y-up -> Sculta Z-up: (x, y, z) -> (x, -z, y).
     // Standard glTF 2.0 is strictly Y-up; legacy sculta-core 0.2/0.4 GLBs without `asset.extras.sculta_yup`
@@ -1210,13 +1221,26 @@ pub fn union_glb_parts(parts: Vec<(String, PolyMesh)>) -> Result<PolyMesh, Strin
     operands.try_fold(first, |out, shell| boolean_op(&out, &shell, BoolOp::Union, None, 0))
 }
 
+pub(crate) fn step_import_hint(ext: &str) -> Option<String> {
+    let ext = ext.to_ascii_lowercase();
+    matches!(ext.as_str(), "step" | "stp").then(|| format!(
+        "Convert STEP with the optional CLI `sculta-cad import-step part.{ext} --out part.glb`"
+    ))
+}
+
 /// Import mesh bytes by format extension (`glb`, `obj`, `stl`) with optional `yup` override for `.glb`.
 pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => read_glb_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes(bytes),
         "stl" => read_stl_bytes(bytes),
-        other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
+        other => {
+            let mut error = format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)");
+            if let Some(hint) = step_import_hint(other) {
+                error.push_str(&format!(". {hint}, then use load(\"part.glb\")"));
+            }
+            Err(error)
+        }
     }
 }
 

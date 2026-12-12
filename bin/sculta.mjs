@@ -296,9 +296,7 @@ async function main() {
       process.stdout.write(JSON.stringify(payload) + "\n");
     } else {
       process.stdout.write(obs.text + "\n");
-      for (const { severity, code, part, message } of lintRep?.findings ?? []) {
-        process.stdout.write(`lint[${severity.toUpperCase()}|${code}]: ${part}: ${message}\n`);
-      }
+      if (lintRep?.critique) process.stdout.write(lintRep.critique + "\n");
     }
     if (strict && !obs.ok) {
       process.exitCode = 3;

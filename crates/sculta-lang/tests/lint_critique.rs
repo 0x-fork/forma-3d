@@ -160,6 +160,28 @@ fn layer_a_lint_detects_all_failure_modes() {
 }
 
 #[test]
+fn explicit_placements_only_excuse_the_requested_copies() {
+    let pair = "box(1,1,1, at=[(0,0,0),(3,0,0)])";
+    let floating = |src: &str| {
+        eval_clean_scene(src)
+            .lint(LintOptions::default())
+            .findings
+            .iter()
+            .any(|f| f.code == "FLOATING_SHELL")
+    };
+    assert!(!floating("units(\"mm\")\np = cyl(0.3,0.32, at=[[0,0,0],[3,0,0],[6,0,0]])"));
+    assert!(!floating(&format!("p = {pair} | move(0,1,0)")));
+    assert!(!floating(&format!("_p = {pair}\ninst(_p, at=(0,0,0))")));
+    assert!(floating("p = cyl(0.3,0.32) | add(cyl(0.3,0.32, at=(3,0,0)))"));
+    assert!(floating(&format!("p = {pair} | add({pair} | move(0,4,0))")));
+
+    let thin = eval_clean_scene("p = box(10,10,0.02, at=[(0,0,0),(12,0,0)])");
+    let report = thin.lint(LintOptions::default());
+    assert!(report.findings.iter().any(|f| f.code == "THIN_WALL"));
+    assert!(!report.findings.iter().any(|f| f.code == "FLOATING_SHELL"));
+}
+
+#[test]
 fn sealed_cavities_are_not_floating_shells() {
     // One body each, with one or two voids sealed inside it; the last is an instanced prototype.
     for code in [
@@ -337,4 +359,30 @@ fn dag_provenance_profiles_and_text3d_zero_false_positives() {
          w = gear(36, module=m, h=8, bore=6, z0=0) | rot(0, 0, 180/36) | move(m*(12+36)/2, 0, 0)",
     );
     assert!(s_gears.lint(LintOptions::default()).clean);
+}
+
+#[test]
+fn lint_of_an_empty_scene_says_nothing_was_checked() {
+    // Scalars only, and a `_` helper only: neither leaves a part or instance to check.
+    for code in ["w = 5", "_h = box(1, 1, 1)"] {
+        let report = eval_clean_scene(code).lint(LintOptions::default());
+        assert!(!report.clean, "empty scene read as clean for '{code}'");
+        assert!(
+            report.findings.iter().any(|f| f.code == "EMPTY_SCENE" && f.part == "scene"),
+            "{code}: {:?}",
+            report.findings
+        );
+        let text = report.full_text();
+        assert!(!text.starts_with("OK"), "{code}: {text}");
+        assert!(text.contains("EMPTY_SCENE"), "{code}: {text}");
+        // `eval` already prints parts=0, so its auto-critique stays at 0 tokens.
+        assert!(report.critique_text().is_none(), "{code}: {:?}", report.critique_text());
+    }
+
+    // One part, or one instance and nothing else, is something to check.
+    for code in ["b = box(1, 1, 1)", "_p = box(1, 1, 1)\ninst(_p, at=(0, 0, 0))"] {
+        let report = eval_clean_scene(code).lint(LintOptions::default());
+        assert!(report.clean, "{code}: {:?}", report.findings);
+        assert_eq!(report.full_text(), "OK lint: 0 findings", "{code}");
+    }
 }

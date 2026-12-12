@@ -398,6 +398,228 @@
       "kind": "bug",
       "file": "crates/sculta-cad/tests/step-curves.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "history-inspect-note",
+      "kind": "bug",
+      "file": "tests/eval-history.tear.ts",
+      "token": "tpbt1_VFBCVAEB4gU53tq262QBAAIEAAAAABcKAkw"
+    },
+    {
+      "id": "history-section-undo",
+      "kind": "bug",
+      "file": "tests/eval-history.tear.ts",
+      "token": "tpbt1_VFBCVAEBbM9CcjMgdccBAAEEAAAAAH2_hD4"
+    },
+    {
+      "id": "history-undo-edit",
+      "kind": "bug",
+      "file": "tests/eval-history.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
+    },
+    {
+      "id": "placement-lint",
+      "kind": "bug",
+      "file": "tests/placement-lint.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAFAAAAAKv0NWQ"
+    },
+    {
+      "id": "empty-lint",
+      "kind": "bug",
+      "file": "tests/empty-lint.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "print-position-byte",
+      "kind": "bug",
+      "file": "tests/native/print-positions.tear.ts",
+      "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAEDAAAAAFmRS6Q"
+    },
+    {
+      "id": "print-position-short",
+      "kind": "bug",
+      "file": "tests/native/print-positions.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIDAAAAAOAf9E8"
+    },
+    {
+      "id": "script-bom-compact",
+      "kind": "bug",
+      "file": "tests/script-bom.tear.ts",
+      "token": "tpbt1_VFBCVAEB4gU53tq262QBAAIEAAAAABcKAkw"
+    },
+    {
+      "id": "script-bom-pipe",
+      "kind": "bug",
+      "file": "tests/script-bom.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
+    },
+    {
+      "id": "point-coordinate-type",
+      "kind": "bug",
+      "file": "tests/point-coordinate.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "len-single-input",
+      "kind": "bug",
+      "file": "tests/list-helpers.tear.ts",
+      "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAMKAAAAAH9rj1o"
+    },
+    {
+      "id": "sum-single-input",
+      "kind": "bug",
+      "file": "tests/list-helpers.tear.ts",
+      "token": "tpbt1_VFBCVAEBx32qYJzE-7wBAAgKAAAAAKuhkSY"
+    },
+    {
+      "id": "box-dimensions-compact",
+      "kind": "bug",
+      "file": "tests/box-dimensions.tear.ts",
+      "token": "tpbt1_VFBCVAEBTngcynnD7pkBAAMGAAAAAKXrfOc"
+    },
+    {
+      "id": "box-dimensions-pipe",
+      "kind": "bug",
+      "file": "tests/box-dimensions.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "glb-decoder-EXT_meshopt_compression",
+      "kind": "bug",
+      "file": "tests/glb-compression.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMIAAAAAIJ7JDM"
+    },
+    {
+      "id": "glb-decoder-KHR_draco_mesh_compression",
+      "kind": "bug",
+      "file": "tests/glb-compression.tear.ts",
+      "token": "tpbt1_VFBCVAEBbM9CcjMgdccBAAEIAAAAAFidMR8"
+    },
+    {
+      "id": "fbx-route-part",
+      "kind": "bug",
+      "file": "tests/fbx-export.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "fbx-route-scene",
+      "kind": "bug",
+      "file": "tests/fbx-export.tear.ts",
+      "token": "tpbt1_VFBCVAEBTngcynnD7pkBAAMGAAAAAKXrfOc"
+    },
+    {
+      "id": "open-import-obj",
+      "kind": "bug",
+      "file": "tests/open-import.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
+    },
+    {
+      "id": "open-import-stl",
+      "kind": "bug",
+      "file": "tests/open-import.tear.ts",
+      "token": "tpbt1_VFBCVAEB4gU53tq262QBAAIEAAAAABcKAkw"
+    },
+    {
+      "id": "locate-open-rim",
+      "kind": "bug",
+      "file": "tests/edge-warning.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "mesh-summary-flipped",
+      "kind": "bug",
+      "file": "tests/mesh-summary.tear.ts",
+      "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAEDAAAAAFmRS6Q"
+    },
+    {
+      "id": "mesh-summary-shared",
+      "kind": "bug",
+      "file": "tests/mesh-summary.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIDAAAAAOAf9E8"
+    },
+    {
+      "id": "loft-minimum-segments",
+      "kind": "bug",
+      "file": "tests/loft-segments.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
+    },
+    {
+      "id": "checkpoint-reports-revision",
+      "kind": "bug",
+      "file": "tests/checkpoint-revision.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAADAAAAADuTVIw"
+    },
+    {
+      "id": "script-undo-compact",
+      "kind": "bug",
+      "file": "tests/script-undo.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMEAAAAAKdZkRI"
+    },
+    {
+      "id": "script-undo-pipe",
+      "kind": "bug",
+      "file": "tests/script-undo.tear.ts",
+      "token": "tpbt1_VFBCVAEBbM9CcjMgdccBAAEEAAAAAH2_hD4"
+    },
+    {
+      "id": "wasm-engine-exports",
+      "kind": "bug",
+      "file": "tests/wasm-exports.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "mcp-journal-warning",
+      "kind": "bug",
+      "file": "tests/mcp-journal.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMEAAAAAKdZkRI"
+    },
+    {
+      "id": "mcp-relative-output",
+      "kind": "bug",
+      "file": "tests/mcp-relative-paths.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
+    },
+    {
+      "id": "unique-accepted-names",
+      "kind": "bug",
+      "file": "tests/accepted-names.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAADAAAAACsXCtk"
+    },
+    {
+      "id": "bare-axis-number",
+      "kind": "bug",
+      "file": "tests/bare-axis.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAMAAAAAEYGDww"
+    },
+    {
+      "id": "placement-instance-hint",
+      "kind": "bug",
+      "file": "tests/placement-limit.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "nesting-depth-guidance",
+      "kind": "bug",
+      "file": "tests/nesting-limit.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMGAAAAANd7Tko"
+    },
+    {
+      "id": "camera-light-guidance",
+      "kind": "bug",
+      "file": "tests/render-hint.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAKAAAAAMblMLE"
+    },
+    {
+      "id": "step-load-conversion",
+      "kind": "bug",
+      "file": "tests/step-load-hint.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
+    },
+    {
+      "id": "sandbox-step-conversion",
+      "kind": "bug",
+      "file": "tests/step-load-hint.tear.ts",
+      "token": "tpbt1_VFBCVAEBx32qYJzE-7wBAAgKAAAAAKuhkSY"
     }
   ]
 }

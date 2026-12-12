@@ -660,9 +660,9 @@ fn append_journal_record(
     scene: &Scene,
     res: &ToolCallResult,
     elapsed_ms: f64,
-) {
+) -> io::Result<()> {
     if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let summary = res.text.lines().next().unwrap_or("");
     let entry = json!({
@@ -678,9 +678,8 @@ fn append_journal_record(
         "summary": summary,
         "text": res.text,
     });
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(file, "{entry}");
-    }
+    let mut file = OpenOptions::new().create(true).append(true).open(log_path)?;
+    writeln!(file, "{entry}")
 }
 
 fn write_line(out: &io::Stdout, payload: &Value) -> bool {
@@ -741,8 +740,25 @@ fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<Frame> {
     Ok(Frame::Line(line))
 }
 
+// MCP clients can launch the server from a different folder than the project.
+fn start_inside_roots(roots: &[PathBuf], log_path: &mut Option<PathBuf>) -> Result<(), String> {
+    let Some(first) = roots.first() else {
+        return Ok(());
+    };
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot resolve launch directory: {e}"))?;
+    let real = sculta_core::fs_roots::canonical_path(&cwd)?;
+    if roots.iter().any(|root| real.starts_with(root)) {
+        return Ok(());
+    }
+    // Keep operator-specified logs relative to the launch folder.
+    if let Some(path) = log_path {
+        *path = cwd.join(&*path);
+    }
+    std::env::set_current_dir(first).map_err(|e| format!("cannot enter --root '{}': {e}", first.display()))
+}
+
 fn main() {
-    let log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
+    let mut log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
     // A blank, bare or missing --root stops the server: dropping it would start with no limit.
     let roots = match parse_roots_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_ROOT").ok()) {
         Ok(roots) => roots,
@@ -751,12 +767,17 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(e) = start_inside_roots(&roots, &mut log_path) {
+        eprintln!("ERR: {e}");
+        std::process::exit(2);
+    }
     let _ = ROOTS.set(roots.clone());
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut scene = Scene::new();
     scene.set_fs_import_roots(roots);
     let mut rec_seq: u64 = 0;
+    let mut journal_warning_shown = false;
 
     loop {
         // Lock stdin per frame: no stdin/stdout lock is held across handle_tool_call.
@@ -848,7 +869,7 @@ fn main() {
                     }
                 };
                 if let Some(ref lp) = log_path {
-                    append_journal_record(
+                    if let Err(err) = append_journal_record(
                         lp,
                         rec_seq,
                         name,
@@ -856,7 +877,16 @@ fn main() {
                         &scene,
                         &call_res,
                         t0.elapsed().as_secs_f64() * 1000.0,
-                    );
+                    ) {
+                        if !journal_warning_shown {
+                            journal_warning_shown = true;
+                            let _ = writeln!(
+                                io::stderr(),
+                                "WARN: Sculta could not write the MCP journal '{}': {err}",
+                                lp.display()
+                            );
+                        }
+                    }
                 }
                 let (content, is_err) = tool_call_content(call_res);
                 json!({
@@ -1315,7 +1345,8 @@ mod tests {
             &scene,
             &r2,
             3.25,
-        );
+        )
+        .unwrap();
         let logged: Value =
             serde_json::from_str(std::fs::read_to_string(&log_file).unwrap().trim()).unwrap();
         assert_eq!(logged["rec"], "r7");
@@ -1555,7 +1586,7 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
 
             rec_seq += 1;
             let res = handle_tool_call(&mut scene, tool, &args);
-            append_journal_record(&log_file, rec_seq, tool, &args, &scene, &res, 0.5);
+            append_journal_record(&log_file, rec_seq, tool, &args, &scene, &res, 0.5).unwrap();
 
             match kind {
                 "mut_eval" => {
@@ -1630,6 +1661,25 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         assert_eq!(records[249]["rec"], "r250");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn inspect_lint_on_an_empty_scene_is_not_a_pass() {
+        let mut scene = Scene::new();
+        let empty = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true }));
+        assert!(!empty.is_error, "{}", empty.text);
+        assert!(!empty.text.contains("OK lint"), "{}", empty.text);
+        assert!(empty.text.contains("EMPTY_SCENE"), "{}", empty.text);
+
+        // A scalar-only eval still costs 0 lint tokens.
+        let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "w = 5" }));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(!r.text.contains("lint"), "{}", r.text);
+
+        let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "b = box(w, 1, 1)" }));
+        assert!(!r.is_error, "{}", r.text);
+        let clean = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true }));
+        assert_eq!(clean.text, "OK lint: 0 findings");
     }
 
     #[test]

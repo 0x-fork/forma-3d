@@ -301,6 +301,13 @@ section(flange, 0.0)
   const boxInput = { input: "p = box(1,1,1)\n", encoding: "utf-8" };
   const critique = execFileSync(process.execPath, [cli, "eval", "--critique", "--raw-box"], boxInput);
   assert.match(critique, /^lint\[INFO\|RAW_BOX\]: p: .+/m);
+  const scalarInput = { input: "w = 5\n", encoding: "utf8" };
+  const emptyLint = JSON.parse(execFileSync(process.execPath, [cli, "lint", "--json"], scalarInput));
+  assert.equal(emptyLint.clean, false);
+  assert.equal(emptyLint.findings[0].code, "EMPTY_SCENE");
+  assert.equal(emptyLint.critique, null);
+  const scalarEval = execFileSync(process.execPath, [cli, "eval", "--critique"], scalarInput);
+  assert.doesNotMatch(scalarEval, /EMPTY_SCENE|lint\[/);
   const cleanCritique = execFileSync(process.execPath, [cli, "eval", "--critique"], boxInput);
   assert.doesNotMatch(cleanCritique, /lint/i);
 
@@ -763,6 +770,7 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "parity", version: "1.0" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: parityCode, strict: true, out: [parityOut], scene: true } } },
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "clash = box(2, 2, 2, at=(0, 0, 0))", strict: true } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "parity" } } },
   ];
   const runMcpServer = (cmd, argv) =>
     new Promise((resolve, reject) => {
@@ -786,6 +794,8 @@ section(flange, 0.0)
   assert.ok(w1.includes("note: scene includes") && w1.includes("consumed helper"), `expected --scene helper note, got:\n${w1}`);
   const w2 = wasmParity[2].result.content[0].text;
   assert.ok(w2.includes("lint[WARN|PART_INTERSECTION]"), `expected auto-lint clash, got:\n${w2}`);
+  const w3 = wasmParity[3].result.content[0].text;
+  assert.match(w3, /^OK checkpoint 'parity' saved \(parts=\d+, rev=r\d+\)$/, `checkpoint text must name the revision, got:\n${w3}`);
 
   const nativeMcp = join(ROOT, "target", "release", "sculta-mcp");
   if (existsSync(nativeMcp)) {
@@ -795,6 +805,7 @@ section(flange, 0.0)
     assert.ok(!n1.includes("lint["), `native mismatch:\n${n1}`);
     assert.ok(n1.includes("note: scene includes") && n1.includes("consumed helper"), `native missing helper note:\n${n1}`);
     assert.ok(n2.includes("lint[WARN|PART_INTERSECTION]"), `native missing clash:\n${n2}`);
+    assert.equal(w3, nativeParity[3].result.content[0].text, "native/WASM tx checkpoint text");
   }
   const invalidPreview = join(tmp, "invalid-preview.png");
   const invalidPreviewGlb = join(tmp, "invalid-preview.glb");
@@ -854,6 +865,30 @@ section(flange, 0.0)
     assert.deepEqual(nativeTypes.map((r) => r.content[0].text.split("\n")[0].replace(/\[[\d.]+ms\]/, "")).slice(1),
       wasmTypes.map((r) => r.content[0].text.split("\n")[0].replace(/\[[\d.]+ms\]/, "")).slice(1));
   }
+  const badJournalPath = join(tmp, "journal-directory");
+  mkdirSync(badJournalPath);
+  const checkJournalFailure = (cmd, argv) => {
+    const journalFailure = spawnSync(cmd, [...argv, "--log", badJournalPath], {
+      encoding: "utf-8",
+      input: [
+        ["eval", { code: "part = box(1,1,1)" }],
+        ["inspect", {}],
+      ].map(([name, args], index) => JSON.stringify({
+        jsonrpc: "2.0", id: index + 1, method: "tools/call", params: { name, arguments: args },
+      })).join("\n") + "\n",
+    });
+    assert.equal(journalFailure.status, 0, journalFailure.stderr);
+    const journalFailureResponses = journalFailure.stdout.trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(journalFailureResponses.length, 2);
+    assert.ok(journalFailureResponses.every((reply) => !reply.result.isError));
+    const journalWarnings = journalFailure.stderr.trim().split("\n");
+    assert.equal(journalWarnings.length, 1);
+    assert.match(journalWarnings[0], /could not write the MCP journal/);
+    assert.ok(journalWarnings[0].includes(badJournalPath));
+  };
+  checkJournalFailure(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")]);
+  if (existsSync(nativeMcp)) checkJournalFailure(nativeMcp, []);
+
   // Issue #144, #168, #171: tagless rollback, stale render preserved on PNG write error, clamped preview size text
   const mcpRegDir = join(tmp, "mcp-regressions");
   mkdirSync(mcpRegDir, { recursive: true });
@@ -1067,6 +1102,31 @@ section(flange, 0.0)
   assert.equal(existsSync(join(tmp, "escape.stl")), false, escapeText);
   assert.equal(existsSync(join(tmp, "newdir")), false, `.blend export left the root: ${blendText}`);
   assert.ok(existsSync(join(rootDir, "x", "newdir", "b.blend")), blendText);
+  // Started from a folder outside the root, as an MCP client does, a relative path lands in the
+  // root (the same as native); the journal stays where --log asked for it.
+  const relReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "b = box(1,1,1)", out: ["rel.glb"] } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { paths: ["rel-parts/b.stl"] } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: 'c = load("rel.glb")' } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "export", arguments: { path: "../rel-escape.glb" } } },
+  ];
+  const relRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir, "--log", "rel.jsonl"], {
+    cwd: outsideDir,
+    input: relReqs.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    encoding: "utf-8",
+    env: { ...process.env, SCULTA_MCP_ROOT: "", SCULTA_MCP_LOG: "" },
+  });
+  assert.equal(relRun.status, 0, relRun.stderr);
+  const relResps = relRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  for (const i of [0, 1, 2]) {
+    assert.equal(relResps[i].result.isError, false, relResps[i].result.content[0].text);
+  }
+  assert.ok(relResps[3].result.content[0].text.includes("outside the allowed --root"), relResps[3].result.content[0].text);
+  assert.ok(existsSync(join(rootDir, "rel.glb")) && existsSync(join(rootDir, "rel-parts", "b.stl")));
+  assert.equal(existsSync(join(outsideDir, "rel.glb")), false);
+  assert.equal(existsSync(join(tmp, "rel-escape.glb")), false);
+  assert.ok(existsSync(join(outsideDir, "rel.jsonl")), "the journal must stay in the launch folder");
+  assert.equal(existsSync(join(rootDir, "rel.jsonl")), false);
   console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
