@@ -632,6 +632,18 @@
       "kind": "bug",
       "file": "tests/native/contact-tolerance.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "focused-cli-help",
+      "kind": "bug",
+      "file": "tests/subcommand-help.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAHAAAAANvW6jw"
+    },
+    {
+      "id": "literal-help-filename",
+      "kind": "bug",
+      "file": "tests/subcommand-help.tear.ts",
+      "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAYHAAAAAD-dCbk"
     }
   ]
 }
