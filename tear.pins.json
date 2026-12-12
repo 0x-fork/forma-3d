@@ -542,6 +542,12 @@
       "kind": "bug",
       "file": "tests/loft-segments.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
+    },
+    {
+      "id": "checkpoint-reports-revision",
+      "kind": "bug",
+      "file": "tests/checkpoint-revision.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAADAAAAADuTVIw"
     }
   ]
 }
