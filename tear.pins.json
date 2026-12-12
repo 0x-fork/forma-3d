@@ -692,6 +692,12 @@
       "kind": "bug",
       "file": "tests/multiline-errors.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAMAAAAAFaCUVk"
+    },
+    {
+      "id": "comment-boundaries",
+      "kind": "bug",
+      "file": "tests/comments.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
     }
   ]
 }
