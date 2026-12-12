@@ -1221,13 +1221,26 @@ pub fn union_glb_parts(parts: Vec<(String, PolyMesh)>) -> Result<PolyMesh, Strin
     operands.try_fold(first, |out, shell| boolean_op(&out, &shell, BoolOp::Union, None, 0))
 }
 
+pub(crate) fn step_import_hint(ext: &str) -> Option<String> {
+    let ext = ext.to_ascii_lowercase();
+    matches!(ext.as_str(), "step" | "stp").then(|| format!(
+        "Convert STEP with the optional CLI `sculta-cad import-step part.{ext} --out part.glb`"
+    ))
+}
+
 /// Import mesh bytes by format extension (`glb`, `obj`, `stl`) with optional `yup` override for `.glb`.
 pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => read_glb_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes(bytes),
         "stl" => read_stl_bytes(bytes),
-        other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
+        other => {
+            let mut error = format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)");
+            if let Some(hint) = step_import_hint(other) {
+                error.push_str(&format!(". {hint}, then use load(\"part.glb\")"));
+            }
+            Err(error)
+        }
     }
 }
 
