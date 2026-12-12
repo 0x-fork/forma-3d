@@ -506,6 +506,18 @@
       "kind": "bug",
       "file": "tests/fbx-export.tear.ts",
       "token": "tpbt1_VFBCVAEBTngcynnD7pkBAAMGAAAAAKXrfOc"
+    },
+    {
+      "id": "open-import-obj",
+      "kind": "bug",
+      "file": "tests/open-import.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
+    },
+    {
+      "id": "open-import-stl",
+      "kind": "bug",
+      "file": "tests/open-import.tear.ts",
+      "token": "tpbt1_VFBCVAEB4gU53tq262QBAAIEAAAAABcKAkw"
     }
   ]
 }
