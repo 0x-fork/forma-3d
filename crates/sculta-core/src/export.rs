@@ -2792,7 +2792,7 @@ pub(crate) fn unsupported_export_extension(kind: &str, ext: &str, supported: &[&
 /// Extra route text for a known unsupported format whose closest format is only half the answer.
 fn export_route_hint(ext: &str) -> Option<&'static str> {
     match ext {
-        "fbx" => Some("export .glb and convert it to FBX in Blender or another DCC tool"),
+        "fbx" => Some("export .glb and convert it in Blender or another DCC tool to get FBX"),
         _ => None,
     }
 }
