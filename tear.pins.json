@@ -644,6 +644,12 @@
       "kind": "bug",
       "file": "tests/subcommand-help.tear.ts",
       "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAYHAAAAAD-dCbk"
+    },
+    {
+      "id": "group-origin-and-world-bounds",
+      "kind": "bug",
+      "file": "tests/group-pivots.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
     }
   ]
 }
