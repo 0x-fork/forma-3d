@@ -674,6 +674,12 @@
       "kind": "bug",
       "file": "tests/icosphere.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAQAAAAAPyChas"
+    },
+    {
+      "id": "palette-material-names",
+      "kind": "bug",
+      "file": "tests/palette-names.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAFAAAAAKv0NWQ"
     }
   ]
 }
