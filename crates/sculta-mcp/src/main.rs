@@ -660,9 +660,9 @@ fn append_journal_record(
     scene: &Scene,
     res: &ToolCallResult,
     elapsed_ms: f64,
-) {
+) -> io::Result<()> {
     if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let summary = res.text.lines().next().unwrap_or("");
     let entry = json!({
@@ -678,9 +678,8 @@ fn append_journal_record(
         "summary": summary,
         "text": res.text,
     });
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(file, "{entry}");
-    }
+    let mut file = OpenOptions::new().create(true).append(true).open(log_path)?;
+    writeln!(file, "{entry}")
 }
 
 fn write_line(out: &io::Stdout, payload: &Value) -> bool {
@@ -757,6 +756,7 @@ fn main() {
     let mut scene = Scene::new();
     scene.set_fs_import_roots(roots);
     let mut rec_seq: u64 = 0;
+    let mut journal_warning_shown = false;
 
     loop {
         // Lock stdin per frame: no stdin/stdout lock is held across handle_tool_call.
@@ -848,7 +848,7 @@ fn main() {
                     }
                 };
                 if let Some(ref lp) = log_path {
-                    append_journal_record(
+                    if let Err(err) = append_journal_record(
                         lp,
                         rec_seq,
                         name,
@@ -856,7 +856,16 @@ fn main() {
                         &scene,
                         &call_res,
                         t0.elapsed().as_secs_f64() * 1000.0,
-                    );
+                    ) {
+                        if !journal_warning_shown {
+                            journal_warning_shown = true;
+                            let _ = writeln!(
+                                io::stderr(),
+                                "WARN: Sculta could not write the MCP journal '{}': {err}",
+                                lp.display()
+                            );
+                        }
+                    }
                 }
                 let (content, is_err) = tool_call_content(call_res);
                 json!({
@@ -1315,7 +1324,8 @@ mod tests {
             &scene,
             &r2,
             3.25,
-        );
+        )
+        .unwrap();
         let logged: Value =
             serde_json::from_str(std::fs::read_to_string(&log_file).unwrap().trim()).unwrap();
         assert_eq!(logged["rec"], "r7");
@@ -1555,7 +1565,7 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
 
             rec_seq += 1;
             let res = handle_tool_call(&mut scene, tool, &args);
-            append_journal_record(&log_file, rec_seq, tool, &args, &scene, &res, 0.5);
+            append_journal_record(&log_file, rec_seq, tool, &args, &scene, &res, 0.5).unwrap();
 
             match kind {
                 "mut_eval" => {
