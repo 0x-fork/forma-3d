@@ -163,6 +163,19 @@ fn parse_prim(
             }
             sculta_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
         }
+        "ico" | "icosphere" => {
+            if idx >= tokens.len() {
+                return Err(format!("line {line}: ico requires r"));
+            }
+            let r = parse_f(tokens[idx], line)?;
+            idx += 1;
+            let mut level = 1.0;
+            if idx < tokens.len() && !is_opt_kw(tokens[idx]) {
+                level = parse_f(tokens[idx], line)?;
+                idx += 1;
+            }
+            crate::pipeline::make_icosphere(r, level, op_id, &format!("line {line}: ico"))?
+        }
         "tor" | "torus" => {
             if idx + 2 > tokens.len() {
                 return Err(format!("line {line}: tor requires R r"));
@@ -336,7 +349,7 @@ fn parse_prim(
 }
 
 fn is_prim_kw(tok: &str) -> bool {
-    matches!(tok, "box" | "cyl" | "cone" | "sph" | "sphere" | "tor" | "torus" | "rev" | "arc" | "tube" | "ext2")
+    matches!(tok, "box" | "cyl" | "cone" | "sph" | "sphere" | "ico" | "icosphere" | "tor" | "torus" | "rev" | "arc" | "tube" | "ext2")
 }
 
 pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {

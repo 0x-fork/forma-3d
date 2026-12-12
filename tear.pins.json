@@ -668,6 +668,12 @@
       "kind": "bug",
       "file": "tests/preview-cutout.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "icosphere-level",
+      "kind": "bug",
+      "file": "tests/icosphere.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAQAAAAAPyChas"
     }
   ]
 }
