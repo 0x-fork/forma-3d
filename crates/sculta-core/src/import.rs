@@ -431,7 +431,7 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
 /// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
 pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
-    read_glb_geometry(bytes, yup_override, false)?
+    read_glb_geometry(bytes, yup_override, false, None)?
         .pop()
         .map(|(_, _, mesh)| mesh)
         .ok_or_else(|| "GLB contained no triangle meshes".into())
@@ -449,7 +449,7 @@ pub fn read_glb_parts_with_groups(
     bytes: &[u8],
     yup_override: Option<bool>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-    read_glb_geometry(bytes, yup_override, true)
+    read_glb_geometry(bytes, yup_override, true, None)
 }
 
 fn is_helper_node(name: &str) -> bool {
@@ -588,10 +588,35 @@ fn read_texture(
     Some(Texture { name, mime, data, sampler })
 }
 
-fn read_glb_geometry(
+pub(crate) type GroupFrames = std::collections::BTreeMap<String, crate::instancing::Trs>;
+
+fn rigid_frame(m: [[f64; 4]; 4], yup: bool) -> Option<crate::instancing::Trs> {
+    if m[3] != [0., 0., 0., 1.] {
+        return None;
+    }
+    let linear = std::array::from_fn(|i| [m[i][0], m[i][1], m[i][2]]);
+    let t = Vec3::new(m[0][3], m[1][3], m[2][3]);
+    let mut frame = crate::instancing::Trs::from_mat3_translation(linear, t)?;
+    // Check the original columns before accepting the orthonormalized rotation.
+    if linear.iter().flatten().zip(frame.rotation_mat3().iter().flatten())
+        .any(|(a, b)| (a - b).abs() > 1e-6) {
+        return None;
+    }
+    frame.scale = [1.; 3];
+    if yup {
+        // Inverse of Trs::to_gltf_space, including the quaternion vector part.
+        let [x, y, z, w] = frame.rotation;
+        frame.rotation = [x, -z, y, w];
+        frame.translation = [t.x, -t.z, t.y];
+    }
+    Some(frame)
+}
+
+pub(crate) fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
     separate_parts: bool,
+    mut frames: Option<&mut GroupFrames>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
@@ -672,6 +697,8 @@ fn read_glb_geometry(
     // Share parent links across siblings and GPU instances. Only build a path
     // string when we actually return a named part.
     let mut ancestors: Vec<(&str, Option<usize>)> = Vec::new();
+    // Indexed by the same parent links as ancestors, allocated only on opt-in.
+    let mut frame_paths: Vec<String> = Vec::new();
     let mut path_budget = MAX_IMPORT_BYTES;
     let active_scene_idx = gltf.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let active_scene = gltf
@@ -716,6 +743,9 @@ fn read_glb_geometry(
         const MAX_GLB_MESH_INSTANCES: usize = 4_096;
         let mut visits = 0usize;
         while let Some((ni, parent_m, depth, group)) = stack.pop() {
+            if frames.is_some() && depth > 64 {
+                return Err("group frame nesting exceeds 64".into());
+            }
             if depth > 64 || ni >= nodes.len() {
                 continue;
             }
@@ -724,6 +754,9 @@ fn read_glb_geometry(
                 return Err(format!(
                     "GLB node hierarchy exceeds max traversal budget ({MAX_GLB_NODE_VISITS}; possible cycle or DAG blowup)"
                 ));
+            }
+            if frames.is_some() && nodes[ni]["extensions"].get("EXT_mesh_gpu_instancing").is_some() {
+                return Err("frames=true does not support GPU instancing".into());
             }
             let local = node_local_matrix(&nodes[ni]);
             let world = mat4_mul(&parent_m, &local);
@@ -746,6 +779,27 @@ fn read_glb_geometry(
                 }
             }
             if let Some(ch) = nodes[ni].get("children").and_then(|v| v.as_array()) {
+                if ch.is_empty() {
+                    continue;
+                }
+                if let Some(map) = frames.as_deref_mut() {
+                    let segment = nodes[ni]["name"].as_str().map(str::trim)
+                        .filter(|n| !n.is_empty() && !n.contains('/'))
+                        .ok_or("frames=true needs named parents without '/'")?;
+                    if nodes[ni].get("mesh").is_some() {
+                        return Err("frames=true needs mesh-free parents".into());
+                    }
+                    let prefix = group.map_or("", |i: usize| frame_paths[i].as_str());
+                    path_budget = path_budget.checked_sub(prefix.len() + 1 + segment.len())
+                        .ok_or("GLB group frames exceed the import size budget")?;
+                    let path = if prefix.is_empty() { segment.to_owned() } else { format!("{prefix}/{segment}") };
+                    let frame = rigid_frame(world, convert_yup)
+                        .ok_or_else(|| format!("frames=true requires a rigid transform on '{path}'"))?;
+                    if map.insert(path.clone(), frame).is_some() {
+                        return Err(format!("ambiguous group frame '{path}'"));
+                    }
+                    frame_paths.push(path);
+                }
                 let child_group = match nodes[ni].get("name").and_then(Value::as_str).map(str::trim) {
                     Some(own) if separate_parts && !own.is_empty() => {
                         ancestors.push((own, group));
@@ -1162,12 +1216,16 @@ pub fn read_glb_parts_with_groups_file(
     path: &Path,
     yup: Option<bool>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    read_glb_parts_with_groups(&read_glb_file(path)?, yup)
+}
+
+pub(crate) fn read_glb_file(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    read_glb_parts_with_groups(&bytes, yup)
+    Ok(bytes)
 }
 
 /// Convert named static geometry into the explicit boolean union of its solids.

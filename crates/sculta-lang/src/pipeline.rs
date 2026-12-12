@@ -924,7 +924,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
-        "load_scene" | "load_solid" => &["path", "yup"],
+        "load_scene" => &["path", "yup", "frames"],
+        "load_solid" => &["path", "yup"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
@@ -3019,28 +3020,16 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|value| value.as_bool(&ctx))
                     .transpose()?;
-                let parts = self
-                    .scene
-                    .load_glb_parts_with_groups(path, yup)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
                 if name == "load_solid" {
-                    let parts = parts.into_iter().map(|(part, _, mesh)| (part, mesh)).collect();
+                    let parts = self.scene.load_glb_parts(path, yup)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
                     sculta_core::import::union_glb_parts(parts)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
-                    let tx = self.scene.begin_transaction();
-                    for (part, group, mesh) in parts {
-                        // Keep the file's parent nodes as the part's group path, so export rebuilds them.
-                        let placed = self.scene.set_part(part.clone(), mesh).and_then(|_| {
-                            if !group.is_empty() || self.scene.part_group(&part).is_some() {
-                                self.scene.set_part_group(&part, &group)?;
-                            }
-                            Ok(())
-                        });
-                        if let Err(err) = placed {
-                            self.scene.abort_transaction(tx);
-                            return Err(self.map_scene_err(&ctx, err));
-                        }
+                    let frames = kw.get("frames").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                    let names = self.scene.import_glb_scene(path, yup, frames)
+                        .map_err(|err| self.map_scene_err(&ctx, err))?;
+                    for part in names {
                         self.vars.remove(&part);
                     }
                     return Ok(Val::Bool(true));

@@ -93,14 +93,28 @@ Export with `--scene` to turn the monitor around (2, 0, 0) in a viewer.
 The last explicit `pivot=` sets the whole path until changed, even if members change.
 Omitting it leaves the setting alone.
 
-- `"origin"` (default) uses the world origin, even under a translated parent.
+- `"origin"` clears the override, restoring the imported frame or the world origin for a plain group.
 - `"center"` and `"base"` use the centre or bottom centre of the world-axis bounding box of all descendant parts and instances at export.
 - `(x, y, z)` sets a world point in model units, for example a door hinge.
 
 Group origins change only the exported translations.
 Children keep their world positions and part pivots, and group pivots alone allow mesh sharing.
 `load_scene()` bakes transforms into geometry.
-An explicit pivot can restore a known point, but cannot recover a rotated or scaled local frame.
+To preserve rigid parent frames as well, use `load_scene("cabinet.glb", frames=true)`.
+Mesh edits still use world coordinates.
+A group pivot changes the world point while keeping the imported axes.
+Use `pivot=(0,0,0)` to request the world origin explicitly.
+Each placement is written relative to its current parent, so changing a hinge leaves other groups and meshes in place.
+New groups start at the world origin with world axes.
+
+Frames and pivot settings stay on empty paths for reuse until reset or rollback.
+A default `load_scene` clears imported frames and their overrides on incoming group paths, including shared ancestors.
+Plain authored pivots are unaffected.
+A framed import with a conflicting frame on the same path fails.
+
+Use distinct group paths of named, mesh-free parents with rigid TRS or matrix transforms.
+Anonymous parents, names containing slashes, scaled, mirrored or sheared groups and GPU-instanced inputs are unsupported with `frames=true`.
+Mesh origins and animation are not preserved.
 
 ## Semantic selectors
 
