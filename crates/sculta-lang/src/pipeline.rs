@@ -3078,8 +3078,10 @@ impl<'a> Parser<'a> {
             if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
+                    let key = if kw.contains_key("at") { "at" } else { "center" };
                     return Err(format!(
-                        "{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})",
+                        "{ctx}: {key}=[...] count {} exceeds limit ({MAX_BATCH_POINTS}). \
+                         For separate copies of one shape, use inst(shape, at=[...])",
                         pts.len()
                     ));
                 }
