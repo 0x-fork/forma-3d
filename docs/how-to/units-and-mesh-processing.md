@@ -80,7 +80,7 @@ Evaluating under default `--strict` fails with exit code `3`:
 
 ```bash
 printf 'cup = load("open_box.obj")\n' | sculta eval --strict -
-# ERR: line 1: invariant violation on 'cup': non-manifold result (WT=false, CW=true, NM=0, B=4, NaN=0); at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000; ...] (auto-rolled back)
+# ERR: line 1: invariant violation on 'cup': non-manifold result (WT=false, CW=true, NM=0, NMV=0, B=4, NaN=0); at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]. The imported surface is open. Use | solidify(t) to give it thickness (auto-rolled back)
 # exit code: 3
 ```
 
@@ -92,7 +92,7 @@ printf 'cup = load("open_box.obj")\n' | sculta eval --no-strict --out open_box.g
 # - cup: V=8 F=5 WT=BAD NM=0 B=4 g=0 vol=0.833 bbox=[0.00,0.00,0.00]..[1.00,1.00,1.00] size=[1.00,1.00,1.00]
 #   tags: imported(5)
 # diff: +cup (vol=0.833)
-# WARN: part 'cup' invalid solid (WT=false CW=true NM=0 B=4 vol=8.333e-1)
+# WARN: part 'cup' invalid solid (WT=false CW=true NM=0 B=4 vol=8.333e-1) at (0.500, 0.500, 1.000) [4 bad edges, coplanar at z=1.000]. The imported surface is open. Use | solidify(t) to give it thickness
 # exit code: 0
 ```
 
