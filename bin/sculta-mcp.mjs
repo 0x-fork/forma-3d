@@ -169,15 +169,16 @@ function realPath(p, hops = 0) {
 // Empty = unrestricted (previous behaviour).
 const ROOTS = parseRoots(process.argv.slice(2), process.env.SCULTA_MCP_ROOT);
 
-function assertInsideRoots(p, what) {
-  if (!ROOTS.limited) return;
-  const real = realPath(p);
-  if (
+function insideRoots(real) {
+  return (
     real !== null &&
     ROOTS.dirs.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))
-  ) {
-    return;
-  }
+  );
+}
+
+function assertInsideRoots(p, what) {
+  if (!ROOTS.limited) return;
+  if (insideRoots(realPath(p))) return;
   if (ROOTS.dirs.length === 0) throw new Error(`${what} '${p}' refused: no --root folder could be resolved`);
   throw new Error(`${what} '${p}' is outside the allowed --root folder(s): ${ROOTS.dirs.join(", ")}`);
 }
@@ -546,7 +547,17 @@ async function appendJournal(logPath, recSeq, tool, args, session, isError, text
 }
 
 async function runServer() {
-  const logPath = parseLogPath(process.argv.slice(2), process.env.SCULTA_MCP_LOG);
+  let logPath = parseLogPath(process.argv.slice(2), process.env.SCULTA_MCP_LOG);
+  if (ROOTS.dirs.length > 0 && !insideRoots(realPath(process.cwd()))) {
+    // Keep relative logs in the launch folder. Preserve symlinks followed by "..".
+    if (logPath && !isAbsolute(logPath)) logPath = process.cwd() + sep + logPath;
+    try {
+      process.chdir(ROOTS.dirs[0]);
+    } catch (err) {
+      process.stderr.write(`ERR: cannot enter --root '${ROOTS.dirs[0]}': ${err.message}\n`);
+      process.exit(2);
+    }
+  }
   let engine = await loadSculta();
   const specPipe = engine.spec({ dialect: "pipe", gbnf: false });
   const tools = buildToolsSchema(specPipe);

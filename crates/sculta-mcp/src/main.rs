@@ -740,8 +740,25 @@ fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<Frame> {
     Ok(Frame::Line(line))
 }
 
+// MCP clients can launch the server from a different folder than the project.
+fn start_inside_roots(roots: &[PathBuf], log_path: &mut Option<PathBuf>) -> Result<(), String> {
+    let Some(first) = roots.first() else {
+        return Ok(());
+    };
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot resolve launch directory: {e}"))?;
+    let real = sculta_core::fs_roots::canonical_path(&cwd)?;
+    if roots.iter().any(|root| real.starts_with(root)) {
+        return Ok(());
+    }
+    // Keep operator-specified logs relative to the launch folder.
+    if let Some(path) = log_path {
+        *path = cwd.join(&*path);
+    }
+    std::env::set_current_dir(first).map_err(|e| format!("cannot enter --root '{}': {e}", first.display()))
+}
+
 fn main() {
-    let log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
+    let mut log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
     // A blank, bare or missing --root stops the server: dropping it would start with no limit.
     let roots = match parse_roots_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_ROOT").ok()) {
         Ok(roots) => roots,
@@ -750,6 +767,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(e) = start_inside_roots(&roots, &mut log_path) {
+        eprintln!("ERR: {e}");
+        std::process::exit(2);
+    }
     let _ = ROOTS.set(roots.clone());
     let stdin = io::stdin();
     let stdout = io::stdout();

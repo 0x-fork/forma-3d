@@ -572,6 +572,12 @@
       "kind": "bug",
       "file": "tests/mcp-journal.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMEAAAAAKdZkRI"
+    },
+    {
+      "id": "mcp-relative-output",
+      "kind": "bug",
+      "file": "tests/mcp-relative-paths.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
     }
   ]
 }
