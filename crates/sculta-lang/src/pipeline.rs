@@ -816,13 +816,24 @@ const PIPE_OP_NAMES: &[&str] = &[
     "group",
 ];
 
+/// Render commands can look like typos for unrelated functions such as `sin`.
+const RENDER_SCENE_NAMES: &[&str] = &[
+    "camera", "light", "lamp", "sun", "spot", "point_light", "spot_light", "sun_light", "area_light", "env", "sky", "world",
+];
+const RENDER_SCENE_HINT: &str = " (frame a preview with the native CLI `sculta render --camera frame.json --out preview.png scene.sculta`. \
+     Add lights in a renderer such as Jolteon)";
+
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     let lower = name.to_lowercase();
-    let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
-    let suggestion = match best {
-        Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
-        _ => String::new(),
+    let suggestion = if RENDER_SCENE_NAMES.contains(&lower.as_str()) {
+        RENDER_SCENE_HINT.to_string()
+    } else {
+        let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
+        match best {
+            Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
+            _ => String::new(),
+        }
     };
     format!("{suggestion}; accepted: {}", known.join(", "))
 }
