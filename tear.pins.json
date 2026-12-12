@@ -524,6 +524,18 @@
       "kind": "bug",
       "file": "tests/edge-warning.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "mesh-summary-flipped",
+      "kind": "bug",
+      "file": "tests/mesh-summary.tear.ts",
+      "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAEDAAAAAFmRS6Q"
+    },
+    {
+      "id": "mesh-summary-shared",
+      "kind": "bug",
+      "file": "tests/mesh-summary.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIDAAAAAOAf9E8"
     }
   ]
 }
