@@ -2872,7 +2872,8 @@ impl<'a> Parser<'a> {
                     if !all_same_k {
                         warn_if_clamped(self.scene, "loft", "segs", s, 8, 128);
                     }
-                    s
+                    // Zero is reserved for explicit exact mode in the kernel.
+                    s.clamp(8, 128)
                 };
                 let thickness = get_num_any(2, &["thickness", "t", "wall"], Some(0.0))?;
                 let align = kw

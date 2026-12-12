@@ -509,6 +509,24 @@ fn valid_primitive_axes_orient_the_part() {
 }
 
 #[test]
+fn pipe_clamps_zero_loft_segments_without_enabling_exact_mode() {
+    let rings = "[(0,[(0,0),(4,0),(4,4),(0,4)]),(5,[(0,0),(4,0),(2,4)])]";
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    let obs = eval_script(
+        &mut scene,
+        Dialect::Pipe,
+        &format!("p = loft({rings}, segs=0)"),
+    )
+    .expect("mixed rings should resample at the minimum count");
+    assert!(obs.warnings.iter().any(|w| w.contains("segs=0 clamped to 8")));
+    assert_eq!(scene.get_part("p").expect("loft").verts.len(), 16);
+
+    let err = pipe_err(&format!("p = loft({rings}, exact=true)"));
+    assert!(err.contains("same vertex count"), "{err}");
+}
+
+#[test]
 fn pipe_rejects_duplicate_loft_elevations() {
     let e = pipe_err(
         "p = loft([(0,[(-1,-1),(1,-1),(1,1),(-1,1)]),(1,[(-1,-1),(1,-1),(1,1),(-1,1)]),(1,[(-1,-1),(1,-1),(1,1),(-1,1)])])",
