@@ -23,6 +23,9 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
+/// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
+const OVERLAP_HINT: &str = "Split the shells into separate parts or use union=true with mirror, array or radial.";
+
 #[derive(Debug, Error)]
 pub enum SceneError {
     #[error("unknown part '{0}' (existing parts: {1})")]
@@ -1289,7 +1292,7 @@ impl Scene {
             return Err(SceneError::InvariantViolation {
                 part: name.to_string(),
                 reason: format!(
-                    "overlapping/self-intersecting multi-shell {kind_label} ({} components overlap; use union=true or separate instances)",
+                    "overlapping/self-intersecting multi-shell {kind_label} ({} components overlap). {OVERLAP_HINT}",
                     inv.components
                 ),
             });
@@ -2162,7 +2165,7 @@ impl Scene {
                 all_manifold = false;
                 part_has_issue = true;
                 warnings.push(format!(
-                    "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
+                    "part '{name}' has overlapping/self-intersecting shells ({} components). {OVERLAP_HINT}",
                     inv.components
                 ));
             }
