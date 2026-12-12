@@ -584,6 +584,12 @@
       "kind": "bug",
       "file": "tests/accepted-names.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAADAAAAACsXCtk"
+    },
+    {
+      "id": "bare-axis-number",
+      "kind": "bug",
+      "file": "tests/bare-axis.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAMAAAAAEYGDww"
     }
   ]
 }
