@@ -77,6 +77,30 @@ The default `quad` shows front, right, top and isometric views. When a projected
 | `2` | Invalid CLI argument, missing required flag value, or unknown subcommand. |
 | `3` | Strict manifold/invariant check failed (`--strict` auto-rollback or `obs.ok == false`, e.g. `WT!=ok`, `NM>0`, self-intersection). |
 
+## Lint codes
+
+`sculta lint`, `eval --critique`, MCP `inspect({ lint: true })` and JS `session.lint()` report these codes.
+Thresholds appear in the order `general` (default), `mechanical` and `print`. Select a profile with `--profile`.
+
+Even a clean `sculta lint --profile print` report can miss an unsupported shelf.
+Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to check overhangs, bridges, cantilevers and bed adhesion.
+
+| Code | Severity | Reported when |
+| --- | --- | --- |
+| `INVALID_SOLID` | warn | The part is open or non-manifold, has inconsistent winding or non-finite vertices, or has negligible volume. Lint skips the other per-part checks. |
+| `FLOATING_SHELL` | warn | A part has more disconnected bodies than expected. Lint allows one body per placement, excludes sealed cavities and exempts parts made entirely of `text3d`. |
+| `DEGENERATE_FACES` | warn | More than 0.5% of the part's faces are slivers (all profiles). |
+| `THIN_WALL` | warn | The wall thickness estimate `2 * volume / area` is under 0.5% / 0.5% / 1% of the bounding box diagonal. |
+| `EXTREME_ASPECT` | warn | The longest bounding box side divided by the shortest exceeds 45 / 25 / 20. For sheets (middle side at least 3 times the shortest), the limits are 200 / 100 / 80. |
+| `RAW_BOX` | info | With `--raw-box`, the only object has 8 vertices and 6 faces. |
+| `OVERLAPPING_SHELLS` | warn | Shells of one valid part, or of an instance prototype, pass through each other. |
+| `SELF_INTERSECTION` | warn | Faces of one shell pass through each other. |
+| `PART_INTERSECTION` | warn | Two parts interpenetrate (contact kind `INTERSECTING`). |
+| `GRAZING_GAP` | warn | Two parts do not touch but are closer than 0.03% / 0.05% / 0.05% of the diagonal of their joint bbox, or than `--contact-tolerance LEN` when given (contact kind `NEAR_GAP`). |
+| `CONTACT_CHECK_INCOMPLETE` | warn | The contact check reached its budget of 4,096 part pairs, so some pairs were not checked. Reported on `scene`. |
+| `SCULTA_BOOLEAN_APPROXIMATE` | warn | A Boolean operation in the scene history used a shifted tool. The shift distance does not bound the error in the result. Reported on `scene`. |
+| `EMPTY_SCENE` | warn | The scene has no part or instance to check. `eval --critique` omits this warning because the observation already says `parts=0`. |
+
 ## Environment variables
 
 | Variable | Surface | Default | Effect |
