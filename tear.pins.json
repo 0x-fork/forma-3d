@@ -680,6 +680,12 @@
       "kind": "bug",
       "file": "tests/palette-names.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAFAAAAAKv0NWQ"
+    },
+    {
+      "id": "unpack-and-restore",
+      "kind": "bug",
+      "file": "tests/tuple-loops.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAMAAAAAFaCUVk"
     }
   ]
 }
