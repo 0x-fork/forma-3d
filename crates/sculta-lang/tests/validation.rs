@@ -309,6 +309,21 @@ fn pipe_surfaces_kernel_refusals_by_operation_name() {
 }
 
 #[test]
+fn pipe_open_imported_surface_points_to_solidify() {
+    // A one-triangle OBJ has three boundary edges and no cutter: the hint must not talk about one.
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.insert_asset("sheet.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec());
+    let load = r#"p = load("sheet.obj")"#;
+    let e = eval_script(&mut s, Dialect::Pipe, load).unwrap_err();
+    assert!(e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter"), "{e}");
+    assert!(s.part_names().is_empty());
+
+    eval_script(&mut s, Dialect::Pipe, &format!("{load} | solidify(0.05)")).unwrap();
+    assert_eq!(s.part_names(), ["p"]);
+}
+
+#[test]
 fn pipe_radial_rejects_an_axis_that_is_not_a_letter() {
     // radial(axis=) used to read any value that is not a string, and "", as z. A bare x, y or z
     // that names a variable or part is that value, so the message says what it got.
