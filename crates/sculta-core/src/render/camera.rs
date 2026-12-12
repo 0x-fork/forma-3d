@@ -22,7 +22,7 @@ pub(super) struct Frame {
     scale: f64,
     pub perspective: bool,
     pub near: f64,
-    depth_min: f64,
+    depth_origin: f64,
     depth_span: f64,
 }
 
@@ -66,7 +66,11 @@ impl Frame {
             scale,
             perspective,
             near,
-            depth_min: lo,
+            // Put the far plane at zero in perspective. When a face crosses the
+            // near plane, visible depths otherwise cluster near 1 and rounding
+            // can swallow small steps across a scanline. Depth differences
+            // and the less-than comparison keep the same scale and direction.
+            depth_origin: if perspective { hi } else { lo },
             depth_span: (hi - lo).max(1e-12),
         })
     }
@@ -77,7 +81,7 @@ impl Frame {
 
     pub fn buffer_depth(&self, d: f64) -> f64 {
         let z = if self.perspective { -1.0 / d } else { d };
-        (z - self.depth_min) / self.depth_span
+        (z - self.depth_origin) / self.depth_span
     }
 
     pub fn project(&self, p: Vec3) -> [f64; 3] {
