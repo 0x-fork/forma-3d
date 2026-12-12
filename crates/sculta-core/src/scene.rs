@@ -402,12 +402,17 @@ impl Scene {
     }
 
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
+        let target = Path::new(path_or_key);
         if !self.allow_fs_import {
+            if let Some(hint) = target.extension().and_then(|s| s.to_str()).and_then(crate::import::step_import_hint) {
+                return Err(format!(
+                    "filesystem import disabled in sandboxed mode. {hint}, then attach the GLB as an asset or load it with native sculta"
+                ));
+            }
             return Err(format!(
                 "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
             ));
         }
-        let target = Path::new(path_or_key);
         let extra_roots = self.fs_import_roots();
         if self.fs_import_root.is_none() && extra_roots.is_empty() {
             return Ok(target.to_owned());

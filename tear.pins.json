@@ -614,6 +614,12 @@
       "kind": "bug",
       "file": "tests/step-load-hint.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
+    },
+    {
+      "id": "sandbox-step-conversion",
+      "kind": "bug",
+      "file": "tests/step-load-hint.tear.ts",
+      "token": "tpbt1_VFBCVAEBx32qYJzE-7wBAAgKAAAAAKuhkSY"
     }
   ]
 }

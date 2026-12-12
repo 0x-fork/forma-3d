@@ -325,6 +325,20 @@ fn pipe_load_of_a_step_file_names_the_sculta_cad_import() {
 }
 
 #[test]
+fn sandbox_step_load_points_to_a_glb_without_requesting_a_step_upload() {
+    let mut scene = Scene::new();
+    scene.allow_fs_import = false;
+    for ext in ["STEP", "stp"] {
+        let src = format!("p = load(\"plate.{ext}\")");
+        let err = eval_script(&mut scene, Dialect::Pipe, &src).unwrap_err();
+        assert!(err.contains("filesystem import disabled") && err.contains("sculta-cad import-step"), "{err}");
+        assert!(!err.contains("upload 'plate."), "{err}");
+    }
+    let err = eval_script(&mut scene, Dialect::Pipe, "p = load(\"plate.glb\")").unwrap_err();
+    assert!(err.contains("upload 'plate.glb'") && !err.contains("sculta-cad"), "{err}");
+}
+
+#[test]
 fn pipe_surfaces_kernel_refusals_by_operation_name() {
     assert!(pipe_err("p = text3d(\"A\u{e7}\", height=0.5, depth=0.1)").contains("text3d: unsupported character"));
     assert!(pipe_err("p = revolve([(0,0),(1,0),(-0.5,1),(0,1)])").contains("negative radius"));
