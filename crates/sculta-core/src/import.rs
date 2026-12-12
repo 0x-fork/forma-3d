@@ -1227,6 +1227,11 @@ pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -
         "glb" => read_glb_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes(bytes),
         "stl" => read_stl_bytes(bytes),
+        ext @ ("step" | "stp") => Err(format!(
+            "unsupported import extension '.{ext}' (supported: .glb, .obj, .stl). \
+             Convert STEP with the optional CLI `sculta-cad import-step part.{ext} --out part.glb`, \
+             then use load(\"part.glb\")"
+        )),
         other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
     }
 }

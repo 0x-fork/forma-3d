@@ -608,6 +608,12 @@
       "kind": "bug",
       "file": "tests/render-hint.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAKAAAAAMblMLE"
+    },
+    {
+      "id": "step-load-conversion",
+      "kind": "bug",
+      "file": "tests/step-load-hint.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
     }
   ]
 }
