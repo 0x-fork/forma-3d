@@ -14,25 +14,29 @@ fn eval_strict(script: &str) -> (Scene, Observation) {
 
 fn eval_err(script: &str) -> String {
     let mut s = Scene::new();
-    eval_script(&mut s, Dialect::Pipe, script).unwrap_err()
+    eval_script(&mut s, Dialect::Pipe, script).expect_err("invalid icosphere arguments")
 }
 
 #[test]
 fn icosphere_levels_and_invariants() {
     let (s, obs) = eval_strict("ico = icosphere(1)");
-    assert!(obs.warnings.is_empty(), "unexpected warnings: {:?}", obs.warnings);
-    let m = s.get_part("ico").unwrap();
+    assert!(
+        obs.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        obs.warnings
+    );
+    let m = s.get_part("ico").expect("ico part");
     assert_eq!((m.verts.len(), m.faces.len()), (42, 80), "default subdiv=1");
     let inv = MeshInvariants::compute(m);
     assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
     assert_eq!(inv.genus, 0);
 
     let (s, _) = eval_strict("ico = icosphere(2, subdiv=0)");
-    assert_eq!(s.get_part("ico").unwrap().faces.len(), 20);
+    assert_eq!(s.get_part("ico").expect("ico part").faces.len(), 20);
     let (s, _) = eval_strict("ico = icosphere(2, level=2)");
-    assert_eq!(s.get_part("ico").unwrap().faces.len(), 320);
+    assert_eq!(s.get_part("ico").expect("ico part").faces.len(), 320);
     let (s, _) = eval_strict("ico = icosphere(2, subdiv=5)");
-    assert_eq!(s.get_part("ico").unwrap().faces.len(), 20480);
+    assert_eq!(s.get_part("ico").expect("ico part").faces.len(), 20480);
 
     assert!(sculta_lang::SPEC_PIPE.contains("icosphere(r,subdiv=1)"));
 }
@@ -40,11 +44,14 @@ fn icosphere_levels_and_invariants() {
 #[test]
 fn icosphere_placement_and_determinism() {
     let (s, _) = eval_strict("ico = icosphere(1, z0=2)");
-    let bb = s.get_part("ico").unwrap().aabb();
-    assert!((bb.min.z - 2.0).abs() < 1e-12, "z0 rests the bottom at 2: {bb:?}");
+    let bb = s.get_part("ico").expect("ico part").aabb();
+    assert!(
+        (bb.min.z - 2.0).abs() < 1e-12,
+        "z0 rests the bottom at 2: {bb:?}"
+    );
 
     let (s, _) = eval_strict("ico = icosphere(1, at=(1, 2, 3))");
-    let c = s.get_part("ico").unwrap().aabb().center();
+    let c = s.get_part("ico").expect("ico part").aabb().center();
     assert!(
         (c.x - 1.0).abs() < 1e-12 && (c.y - 2.0).abs() < 1e-12 && (c.z - 3.0).abs() < 1e-12,
         "at= centers the icosphere: {c:?}"
@@ -53,12 +60,12 @@ fn icosphere_placement_and_determinism() {
     let (a, _) = eval_strict("ico = icosphere(1.5, subdiv=2)");
     let (b, _) = eval_strict("ico = icosphere(1.5, subdiv=2)");
     assert_eq!(
-        a.get_part("ico").unwrap().verts,
-        b.get_part("ico").unwrap().verts
+        a.get_part("ico").expect("ico part").verts,
+        b.get_part("ico").expect("ico part").verts
     );
     assert_eq!(
-        a.get_part("ico").unwrap().faces.len(),
-        b.get_part("ico").unwrap().faces.len()
+        a.get_part("ico").expect("ico part").faces.len(),
+        b.get_part("ico").expect("ico part").faces.len()
     );
 }
 
@@ -76,4 +83,29 @@ fn icosphere_rejects_invalid_arguments() {
 
     let e = eval_err("ico = icosphere(1, 2, 3)");
     assert!(e.contains("at most 2 positional"), "{e}");
+}
+
+#[test]
+fn compact_ico_matches_pipe_and_rejects_invalid_levels() {
+    let (pipe, _) = eval_strict("p = icosphere(2, 2, z0=3)");
+    let mut scene = Scene::new();
+    eval_script(&mut scene, Dialect::Compact, "new p ico 2 2 z0 3").expect("compact ico");
+    assert_eq!(
+        scene.get_part("p").expect("p part").verts,
+        pipe.get_part("p").expect("p part").verts
+    );
+    for level in ["-1", "1.5", "6"] {
+        let code = format!("new p icosphere 2 {level}");
+        let err = eval_script(&mut scene, Dialect::Compact, &code)
+            .expect_err("invalid icosphere arguments");
+        assert!(
+            err.contains(if level == "6" {
+                "81920 faces"
+            } else {
+                "whole numbers"
+            }),
+            "{err}"
+        );
+        assert_eq!(scene.get_part("p").expect("p part").faces.len(), 320);
+    }
 }

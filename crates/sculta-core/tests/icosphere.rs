@@ -29,14 +29,20 @@ fn icosphere_is_closed_manifold() {
         let m = make_icosphere(1.0, subdiv, 1);
         let inv = MeshInvariants::compute(&m);
         assert!(inv.watertight, "subdiv {subdiv} is not watertight");
-        assert!(inv.consistent_winding, "subdiv {subdiv} winding is inconsistent");
+        assert!(
+            inv.consistent_winding,
+            "subdiv {subdiv} winding is inconsistent"
+        );
         assert_eq!(inv.non_manifold_edges, 0, "subdiv {subdiv}");
         assert_eq!(inv.boundary_edges, 0, "subdiv {subdiv}");
         assert_eq!(inv.components, 1, "subdiv {subdiv}");
         assert_eq!(inv.genus, 0, "subdiv {subdiv}");
         assert_eq!(inv.euler, 2, "subdiv {subdiv}");
         assert_eq!(inv.tris, m.faces.len(), "subdiv {subdiv}");
-        assert!(m.faces.iter().all(|f| f.verts.len() == 3), "subdiv {subdiv}");
+        assert!(
+            m.faces.iter().all(|f| f.verts.len() == 3),
+            "subdiv {subdiv}"
+        );
     }
 }
 
