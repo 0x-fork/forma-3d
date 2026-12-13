@@ -770,6 +770,12 @@
       "kind": "bug",
       "file": "tests/glb-compression.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAsYAAAAAG1fXf8"
+    },
+    {
+      "id": "contact-budget-counts",
+      "kind": "bug",
+      "file": "tests/contact-budget.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIHAAAAAABaSv8"
     }
   ]
 }
