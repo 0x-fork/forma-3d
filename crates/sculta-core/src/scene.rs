@@ -1,6 +1,7 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
+use crate::import::GlbImportWarnings;
 use crate::boolean::{
     boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck, ToolNudge,
     BOOLEAN_APPROXIMATE_CODE,
@@ -390,8 +391,23 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
     ) -> Result<PolyMesh, String> {
+        self.load_asset_mesh_with_warnings(path_or_key, yup, &mut GlbImportWarnings::default())
+    }
+
+    /// Load a mesh and report discarded GLB texture features.
+    pub fn load_asset_mesh_with_warnings(
+        &self,
+        path_or_key: &str,
+        yup: Option<bool>,
+        warnings: &mut GlbImportWarnings,
+    ) -> Result<PolyMesh, String> {
         let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
-        let mut mesh = if let Some(bytes) = self.assets.get(path_or_key) {
+        let is_glb = ext.map_or(self.assets.contains_key(path_or_key), |e| {
+            e.eq_ignore_ascii_case("glb")
+        });
+        let mut mesh = if is_glb {
+            crate::import::read_glb_with_warnings(&self.glb_source(path_or_key)?, yup, warnings)?
+        } else if let Some(bytes) = self.assets.get(path_or_key) {
             crate::import::import_mesh_bytes_with_opts(bytes, ext.unwrap_or("glb"), yup)?
         } else {
             crate::import::import_mesh_with_opts(&self.resolve_import_path(path_or_key)?, yup)?
@@ -399,9 +415,6 @@ impl Scene {
         // glTF positions are always metres (and `.glb` export scales to
         // metres), so convert them back to the scene unit. `.obj`/`.stl`
         // carry no unit and are read as model units, matching their export.
-        let is_glb = ext.map_or(self.assets.contains_key(path_or_key), |e| {
-            e.eq_ignore_ascii_case("glb")
-        });
         let k = self.unit.meters_per_unit();
         if is_glb && k != 1.0 {
             let s = 1.0 / k;
@@ -466,8 +479,18 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
     ) -> Result<Vec<(String, PolyMesh)>, String> {
+        self.load_glb_parts_with_warnings(path_or_key, yup, &mut GlbImportWarnings::default())
+    }
+
+    /// Read static parts and report discarded GLB texture features.
+    pub fn load_glb_parts_with_warnings(
+        &self,
+        path_or_key: &str,
+        yup: Option<bool>,
+        warnings: &mut GlbImportWarnings,
+    ) -> Result<Vec<(String, PolyMesh)>, String> {
         Ok(self
-            .load_glb_parts_with_groups(path_or_key, yup)?
+            .read_scene_parts(path_or_key, yup, None, warnings)?
             .into_iter()
             .map(|(name, _, mesh)| (name, mesh))
             .collect())
@@ -480,7 +503,14 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
     ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-        self.read_scene_parts(path_or_key, yup, None)
+        self.read_scene_parts(path_or_key, yup, None, &mut GlbImportWarnings::default())
+    }
+
+    fn glb_source(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        if let Some(bytes) = self.assets.get(path) {
+            return Ok(std::borrow::Cow::Borrowed(bytes));
+        }
+        crate::import::read_glb_file(&self.resolve_import_path(path)?).map(std::borrow::Cow::Owned)
     }
 
     fn read_scene_parts(
@@ -488,15 +518,10 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
         frames: Option<&mut crate::import::GroupFrames>,
+        warnings: &mut GlbImportWarnings,
     ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-        let file;
-        let bytes = if let Some(bytes) = self.assets.get(path_or_key) {
-            bytes.as_slice()
-        } else {
-            file = crate::import::read_glb_file(&self.resolve_import_path(path_or_key)?)?;
-            &file
-        };
-        let mut parts = crate::import::read_glb_geometry(bytes, yup, true, frames)?;
+        let bytes = self.glb_source(path_or_key)?;
+        let mut parts = crate::import::read_glb_geometry(&bytes, yup, true, frames, warnings)?;
         let scale = 1.0 / self.unit.meters_per_unit();
         if scale != 1.0 {
             for (_, _, mesh) in &mut parts {
@@ -514,8 +539,19 @@ impl Scene {
         yup: Option<bool>,
         keep_frames: bool,
     ) -> Result<Vec<String>, SceneError> {
+        self.import_glb_scene_with_warnings(path, yup, keep_frames, &mut GlbImportWarnings::default())
+    }
+
+    /// Place a GLB scene and report discarded texture features.
+    pub fn import_glb_scene_with_warnings(
+        &mut self,
+        path: &str,
+        yup: Option<bool>,
+        keep_frames: bool,
+        warnings: &mut GlbImportWarnings,
+    ) -> Result<Vec<String>, SceneError> {
         let mut frames = crate::import::GroupFrames::new();
-        let parts = self.read_scene_parts(path, yup, keep_frames.then_some(&mut frames))
+        let parts = self.read_scene_parts(path, yup, keep_frames.then_some(&mut frames), warnings)
             .map_err(SceneError::OpFailed)?;
         for (path, frame) in &mut frames {
             for t in &mut frame.translation {

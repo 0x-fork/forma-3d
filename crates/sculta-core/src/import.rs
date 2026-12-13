@@ -445,7 +445,15 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
 /// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
 pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
-    read_glb_geometry(bytes, yup_override, false, None)?
+    read_glb_with_warnings(bytes, yup_override, &mut GlbImportWarnings::default())
+}
+
+pub(crate) fn read_glb_with_warnings(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+    warnings: &mut GlbImportWarnings,
+) -> Result<PolyMesh, String> {
+    read_glb_geometry(bytes, yup_override, false, None, warnings)?
         .pop()
         .map(|(_, _, mesh)| mesh)
         .ok_or_else(|| "GLB contained no triangle meshes".into())
@@ -463,7 +471,7 @@ pub fn read_glb_parts_with_groups(
     bytes: &[u8],
     yup_override: Option<bool>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-    read_glb_geometry(bytes, yup_override, true, None)
+    read_glb_geometry(bytes, yup_override, true, None, &mut GlbImportWarnings::default())
 }
 
 fn is_helper_node(name: &str) -> bool {
@@ -657,11 +665,49 @@ fn rigid_frame(m: [[f64; 4]; 4], yup: bool) -> Option<crate::instancing::Trs> {
     Some(frame)
 }
 
+/// Distinct texture losses from the primitives actually loaded, in encounter order.
+#[derive(Default)]
+pub struct GlbImportWarnings(Vec<&'static str>);
+
+impl GlbImportWarnings {
+    fn record(&mut self, kind: &'static str) {
+        if !self.0.contains(&kind) {
+            self.0.push(kind);
+        }
+    }
+
+    fn material(&mut self, mat: &Value) {
+        if mat.get("normalTexture").is_some() {
+            self.record("normal maps");
+        }
+        if mat.get("occlusionTexture").is_some() {
+            self.record("occlusion maps");
+        }
+        if mat["pbrMetallicRoughness"].get("metallicRoughnessTexture").is_some() {
+            self.record("metallic-roughness maps");
+        }
+    }
+
+    fn dropped_image(&mut self, info: &Value, kind: &'static str) {
+        if texture_uv_set(info) != 0 {
+            self.record("textures sampled from TEXCOORD_1+");
+        } else {
+            self.record(kind);
+        }
+    }
+
+    /// Format one diagnostic after a successful import.
+    pub fn message(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| format!("GLB features not kept on import: {}", self.0.join(", ")))
+    }
+}
+
 pub(crate) fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
     separate_parts: bool,
     mut frames: Option<&mut GroupFrames>,
+    warnings: &mut GlbImportWarnings,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
@@ -1104,6 +1150,7 @@ pub(crate) fn read_glb_geometry(
                     if out.materials.is_empty() {
                         out.materials.push(Material::default());
                     }
+                    warnings.material(mval);
                     let base_info = pbr.and_then(|p| p.get("baseColorTexture"));
                     let emissive_info = mval.get("emissiveTexture");
                     let base_color_tex = read_texture(base_info, &gltf, buffer_views, bin, &mut images);
@@ -1116,6 +1163,12 @@ pub(crate) fn read_glb_geometry(
                     } else {
                         None
                     };
+                    if let Some(info) = base_info.filter(|_| base_color_tex.is_none()) {
+                        warnings.dropped_image(info, "base-color images");
+                    }
+                    if let Some(info) = emissive_info.filter(|_| emissive_tex.is_none()) {
+                        warnings.dropped_image(info, "emissive images");
+                    }
                     let uv_xf = base_xf.or_else(|| emissive_tex.as_ref().map(|_| emissive_xf))
                         .unwrap_or_else(|| texture_transform(None));
                     let slot = out.materials.len() as u16;
@@ -1137,6 +1190,11 @@ pub(crate) fn read_glb_geometry(
                 });
             let mat_slot = mat.map(|(slot, _)| slot);
             let uv_xf = mat.map_or(texture_transform(None), |(_, xf)| xf);
+            if prim["attributes"].as_object().is_some_and(|attrs| {
+                attrs.keys().any(|key| key.starts_with("TEXCOORD_") && key != "TEXCOORD_0")
+            }) {
+                warnings.record("extra UV sets TEXCOORD_1+");
+            }
             let local_uvs = read_texcoord0(prim, accessors, buffer_views, bin, pos_count, &uv_xf)?;
 
             // Read triangle local indices (0..pos_count) so both vertices and COLOR_0 align.
