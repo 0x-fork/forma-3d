@@ -640,6 +640,13 @@ section(flange, 0.0)
 
   // Issue #58: --scene renders & draws all named parts, and --view selects single-angle camera
   const twoPartCode = "a = box(1, 1, 1)\nb = sphere(0.5) | move(3, 0, 0)\n";
+  const conflicting = { part: "a", scene: true };
+  const conflict = /Choose 'part' or 'scene=true'/;
+  await assert.rejects(exportMesh(twoPartCode, "glb", conflicting), conflict);
+  await assert.rejects(renderPng(twoPartCode, 128, conflicting), conflict);
+  await assert.rejects(drawSvg(twoPartCode, conflicting), conflict);
+  assert.ok((await exportMesh(twoPartCode, "glb", { part: "a" })).length > 0);
+  assert.ok((await exportMesh(twoPartCode, "glb", { scene: true })).length > 0);
   const singlePng = join(tmp, "single.png");
   const singleSvg = join(tmp, "single.svg");
   const scenePng = join(tmp, "scene.png");
