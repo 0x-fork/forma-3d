@@ -638,6 +638,53 @@ fn test_glb_images_only_written_where_they_can_be_sampled() {
 }
 
 #[test]
+fn test_glb_import_applies_khr_texture_transform_to_texcoord0() {
+    // gltfpack writes TEXCOORD_0 as unorm16 and scales it back with KHR_texture_transform on each
+    // textureInfo. Faces hold plain UVs, so the import applies offset * rotation * scale to them.
+    let glb = write_glb_bytes(&textured_box(), true).expect("export");
+    let (json, bin) = parse_glb(&glb);
+    let plain = read_glb_bytes(&glb).expect("import");
+    let import = |base: serde_json::Value, emissive: serde_json::Value| {
+        let mut json = json.clone();
+        json["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"] = base;
+        json["materials"][0]["emissiveTexture"]["extensions"]["KHR_texture_transform"] = emissive;
+        read_glb_bytes(&assemble_glb(&json, bin)).expect("import with KHR_texture_transform")
+    };
+    let label = |m: &PolyMesh| m.materials.iter().find(|m| m.name == "label").expect("label material").clone();
+    // Each corner's UV as the file has it (V down), next to the same corner of the plain import.
+    let file_uvs = |m: &PolyMesh| -> Vec<([f64; 2], [f64; 2])> {
+        assert_eq!(m.faces.len(), plain.faces.len());
+        let uv = |f: &sculta_core::mesh::Face| f.uvs.iter().map(|t| [f64::from(t[0]), 1.0 - f64::from(t[1])]).collect::<Vec<_>>();
+        m.faces.iter().zip(&plain.faces).flat_map(|(a, b)| uv(a).into_iter().zip(uv(b))).collect()
+    };
+
+    let xf = serde_json::json!({ "offset": [0.25, -0.5], "rotation": 0.3, "scale": [2.0, 0.5] });
+    let moved = import(xf.clone(), xf);
+    let (sin, cos) = 0.3f64.sin_cos();
+    for (got, [u, v]) in file_uvs(&moved) {
+        let want = [cos * 2.0 * u + sin * 0.5 * v + 0.25, -sin * 2.0 * u + cos * 0.5 * v - 0.5];
+        assert!((got[0] - want[0]).abs() < 1e-5 && (got[1] - want[1]).abs() < 1e-5, "{got:?} != {want:?}");
+    }
+    assert!(label(&moved).base_color_tex.is_some() && label(&moved).emissive_tex.is_some(), "one transform serves both images");
+
+    // The extension's own example: "only the lower left quadrant of the source image".
+    let quadrant = serde_json::json!({ "offset": [0, 1], "rotation": std::f64::consts::FRAC_PI_2, "scale": [0.5, 0.5] });
+    for (got, [u, v]) in file_uvs(&import(quadrant.clone(), quadrant)) {
+        assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v), "unwrap() packs into the unit square");
+        assert!(got[0] > -1e-5 && got[0] < 0.5 + 1e-5 && got[1] > 0.5 - 1e-5 && got[1] < 1.0 + 1e-5, "{got:?}");
+    }
+
+    // Faces hold one UV set: it follows the base-colour image, and an emissive image that needs
+    // another transform, or that the extension points at TEXCOORD_1, is dropped.
+    let scale2 = serde_json::json!({ "scale": [2.0, 2.0] });
+    for emissive in [serde_json::json!({ "scale": [3.0, 3.0] }), serde_json::json!({ "scale": [2.0, 2.0], "texCoord": 1 })] {
+        let m = import(scale2.clone(), emissive);
+        assert!(label(&m).base_color_tex.is_some() && label(&m).emissive_tex.is_none());
+        assert!(file_uvs(&m).iter().all(|(got, [u, v])| (got[0] - 2.0 * u).abs() < 1e-5 && (got[1] - 2.0 * v).abs() < 1e-5));
+    }
+}
+
+#[test]
 fn test_glb_import_copies_no_more_image_bytes_than_the_file_holds() {
     // Many images may point at the same bytes; each is copied, so the copies are capped at the
     // size of the binary chunk instead of growing with the number of images.
