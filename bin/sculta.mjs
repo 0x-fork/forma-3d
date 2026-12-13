@@ -62,7 +62,7 @@ function usageErr(msg) {
 
 function requireVal(args, i, flag, hint) {
   const value = args[i + 1];
-  if (value === undefined || /^(?:--|-[A-Za-z]$)/.test(value)) {
+  if (value === undefined || value.trim() === "" || /^(?:--|-[A-Za-z]$)/.test(value)) {
     usageErr(`${flag} requires ${hint}`);
   }
   return value;
@@ -236,6 +236,7 @@ async function main() {
     }
   }
 
+  if (inFile === "") usageErr("empty input path (use - for stdin)");
   if (cmd === "render" && !renderPath) {
     usageErr("'sculta render' requires '--out preview.png'");
   }
