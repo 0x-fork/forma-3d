@@ -246,6 +246,13 @@ async function main() {
   const requireExt = (flag, p, ext) => {
     if (extname(p).toLowerCase() !== `.${ext}`) usageErr(`${flag} expects a .${ext} path (got '${p}')`);
   };
+  // Check the entire batch before opening any destination for writing.
+  const supported = new Set([".glb", ".obj", ".stl", ".3mf", ".step", ".stp", ".svg", ".png", ".blend"]);
+  for (const path of outPaths) {
+    if (!supported.has(extname(path).toLowerCase())) {
+      usageErr(`unsupported --out path '${path}' (expected ${[...supported].join(", ")})`);
+    }
+  }
   if (renderPath) requireExt(cmd === "render" ? "--out" : "--render", renderPath, "png");
   if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
 
