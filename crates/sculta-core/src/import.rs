@@ -612,6 +612,100 @@ fn rigid_frame(m: [[f64; 4]; 4], yup: bool) -> Option<crate::instancing::Trs> {
     Some(frame)
 }
 
+/// glTF features this importer drops, named for a `load()` warning (#471
+/// direction 2): normal/occlusion/metallic-roughness maps, texture transforms,
+/// UV sets beyond `TEXCOORD_0`, and base/emissive textures sampled from a
+/// `TEXCOORD_1+` set. Base-colour and emissive images on `TEXCOORD_0` are kept
+/// as bytes, so they are not listed. Pure JSON scan: invalid GLBs yield an
+/// empty list and the load itself reports the real error.
+pub fn glb_dropped_features(bytes: &[u8]) -> Vec<&'static str> {
+    fn push_kind(out: &mut Vec<&'static str>, kind: &'static str) {
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    fn scan_tex_info(info: &Value, kept_slot: bool, out: &mut Vec<&'static str>) {
+        if info
+            .get("extensions")
+            .and_then(|e| e.get("KHR_texture_transform"))
+            .is_some()
+        {
+            push_kind(out, "texture transforms");
+        }
+        if kept_slot && info.get("texCoord").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            push_kind(out, "textures sampled from TEXCOORD_1+");
+        }
+    }
+    if bytes.len() < 20
+        || u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0x4654_6C67
+    {
+        return Vec::new();
+    }
+    let mut off = 12usize;
+    let mut gltf: Option<Value> = None;
+    while bytes.len().saturating_sub(off) >= 8 {
+        let clen = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+        let ctype = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
+        off += 8;
+        let Some(end) = off.checked_add(clen) else { break };
+        if end > bytes.len() {
+            break;
+        }
+        if ctype == 0x4E4F_534A {
+            gltf = serde_json::from_slice(&bytes[off..end]).ok();
+            break;
+        }
+        off = end;
+    }
+    let Some(gltf) = gltf else {
+        return Vec::new();
+    };
+    let mut out: Vec<&'static str> = Vec::new();
+    if let Some(materials) = gltf.get("materials").and_then(Value::as_array) {
+        for m in materials {
+            let pbr = m.get("pbrMetallicRoughness");
+            if let Some(info) = m.get("normalTexture") {
+                push_kind(&mut out, "normal maps");
+                scan_tex_info(info, false, &mut out);
+            }
+            if let Some(info) = m.get("occlusionTexture") {
+                push_kind(&mut out, "occlusion maps");
+                scan_tex_info(info, false, &mut out);
+            }
+            if let Some(info) = pbr.and_then(|p| p.get("metallicRoughnessTexture")) {
+                push_kind(&mut out, "metallic-roughness maps");
+                scan_tex_info(info, false, &mut out);
+            }
+            if let Some(info) = pbr.and_then(|p| p.get("baseColorTexture")) {
+                scan_tex_info(info, true, &mut out);
+            }
+            if let Some(info) = m.get("emissiveTexture") {
+                scan_tex_info(info, true, &mut out);
+            }
+        }
+    }
+    if let Some(meshes) = gltf.get("meshes").and_then(Value::as_array) {
+        for mesh in meshes {
+            for prim in mesh
+                .get("primitives")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(attrs) = prim.get("attributes").and_then(Value::as_object) {
+                    if attrs
+                        .keys()
+                        .any(|k| k.starts_with("TEXCOORD_") && k != "TEXCOORD_0")
+                    {
+                        push_kind(&mut out, "extra UV sets TEXCOORD_1+");
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,

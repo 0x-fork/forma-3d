@@ -3144,12 +3144,19 @@ impl<'a> Parser<'a> {
                 if name == "load_solid" {
                     let parts = self.scene.load_glb_parts(path, yup)
                         .map_err(|e| format!("{ctx}: {e}"))?;
-                    sculta_core::import::union_glb_parts(parts)
-                        .map_err(|e| format!("{ctx}: {e}"))?
+                    let mesh = sculta_core::import::union_glb_parts(parts)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    if let Some(w) = self.scene.glb_dropped_feature_warning(path) {
+                        self.scene.push_warning(format!("{ctx}: {w}"));
+                    }
+                    mesh
                 } else {
                     let frames = kw.get("frames").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                     let names = self.scene.import_glb_scene(path, yup, frames)
                         .map_err(|err| self.map_scene_err(&ctx, err))?;
+                    if let Some(w) = self.scene.glb_dropped_feature_warning(path) {
+                        self.scene.push_warning(format!("{ctx}: {w}"));
+                    }
                     for part in names {
                         self.vars.remove(&part);
                     }
@@ -3168,9 +3175,14 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?;
-                self.scene
+                let mesh = self
+                    .scene
                     .load_asset_mesh_with_opts(path_or_key, yup)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(w) = self.scene.glb_dropped_feature_warning(path_or_key) {
+                    self.scene.push_warning(format!("{ctx}: {w}"));
+                }
+                mesh
             }
             _ => {
                 // Some names are both a call and a pipe op (group, anchor): list each once.

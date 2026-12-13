@@ -383,6 +383,36 @@ impl Scene {
         self.assets.insert(key, bytes);
     }
 
+    /// Warning text naming the GLB features `load()` drops for this asset or
+    /// file (#471 direction 2), or None when nothing is dropped, the path is
+    /// not a GLB, or it cannot be read (the load itself reports that error).
+    pub fn glb_dropped_feature_warning(&self, path_or_key: &str) -> Option<String> {
+        let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
+        let is_glb = ext.map_or(self.assets.contains_key(path_or_key), |e| {
+            e.eq_ignore_ascii_case("glb")
+        });
+        if !is_glb {
+            return None;
+        }
+        let file;
+        let bytes: &[u8] = if let Some(bytes) = self.assets.get(path_or_key) {
+            bytes.as_slice()
+        } else {
+            file =
+                crate::import::read_glb_file(&self.resolve_import_path(path_or_key).ok()?).ok()?;
+            &file
+        };
+        let dropped = crate::import::glb_dropped_features(bytes);
+        if dropped.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "GLB features not kept on import: {}",
+                dropped.join(", ")
+            ))
+        }
+    }
+
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk,
     /// with an optional explicit `yup` override for `.glb` imports.
     pub fn load_asset_mesh_with_opts(

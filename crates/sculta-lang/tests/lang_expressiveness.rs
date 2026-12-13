@@ -889,3 +889,60 @@ fn test_torus_rejects_minor_radius_not_below_major() {
     let (s, _) = eval_strict("ring = torus(1, 0.99)");
     assert!(s.get_part("ring").is_ok());
 }
+
+#[test]
+fn test_load_warns_about_dropped_glb_features() {
+    // Export a plain box GLB, inject a normal map into its material JSON, and
+    // load it back as an asset: the dropped feature is named in a warning,
+    // while the plain GLB loads silently (#471 direction 2).
+    fn glb_with_normal_map(glb: &[u8]) -> Vec<u8> {
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let bin_off = 20 + json_len;
+        let bin_len = u32::from_le_bytes(glb[bin_off..bin_off + 4].try_into().unwrap()) as usize;
+        let bin = &glb[bin_off + 8..bin_off + 8 + bin_len];
+        if doc["materials"].is_null() {
+            doc["materials"] = serde_json::json!([{}]);
+        }
+        doc["materials"][0]["normalTexture"] = serde_json::json!({"index": 0});
+        doc["textures"] = serde_json::json!([{"source": 0}]);
+        doc["images"] = serde_json::json!([{"bufferView": 0, "mimeType": "image/png"}]);
+        let mut json_bytes = serde_json::to_vec(&doc).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&((12 + 8 + json_bytes.len() + 8 + bin.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(bin);
+        out
+    }
+
+    let (exporter, _) = eval_strict("b = box(1, 1, 1)");
+    let plain = exporter
+        .export_mesh_bytes(exporter.get_part("b").unwrap(), "glb")
+        .unwrap();
+
+    let mut s = Scene::new();
+    s.insert_asset("plain.glb", plain.clone());
+    let obs = eval_script(&mut s, Dialect::Pipe, "x = load(\"plain.glb\")").unwrap();
+    assert!(s.get_part("x").is_ok());
+    assert!(!obs.text.contains("not kept"), "plain GLB must stay silent:\n{}", obs.text);
+
+    let mut s2 = Scene::new();
+    s2.insert_asset("dropped.glb", glb_with_normal_map(&plain));
+    let obs = eval_script(&mut s2, Dialect::Pipe, "x = load(\"dropped.glb\")").unwrap();
+    assert!(s2.get_part("x").is_ok(), "{}", obs.text);
+    assert!(
+        obs.text.contains("GLB features not kept on import: normal maps"),
+        "{}",
+        obs.text
+    );
+}
