@@ -387,6 +387,20 @@ section(flange, 0.0)
   for (const p of [multiSceneGlb, multiScene3mf, multiSceneStl, multiSceneStep]) {
     assert.ok(statSync(p).size > 200, `CLI --scene export empty: ${p}`);
   }
+  const preserved = join(tmp, "existing.GLB");
+  writeFileSync(preserved, "previous export");
+  for (const flags of [[], ["--scene"]]) {
+    for (const bad of ["unsupported.fbx", "no-extension"]) {
+      const path = join(tmp, bad);
+      const result = spawnSync(process.execPath, [cli, "eval", ...flags, "--json", "-o", preserved, "-o", path], boxInput);
+      assert.equal(result.status, 1);
+      const { error } = JSON.parse(result.stdout);
+      assert.ok(error.includes(path));
+      if (bad.endsWith(".fbx")) assert.match(error, /\.glb/);
+      assert.equal(readFileSync(preserved, "utf8"), "previous export");
+      assert.equal(existsSync(path), false);
+    }
+  }
   const skipped = join(tmp, "skipped.glb");
   const empty = spawnSync(process.execPath, [cli, "eval", "--out", skipped, "-o", "bad.stl,"], boxInput);
   assert.equal(empty.status, 2);

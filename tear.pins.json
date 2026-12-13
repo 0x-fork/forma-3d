@@ -776,6 +776,12 @@
       "kind": "bug",
       "file": "tests/contact-budget.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIHAAAAAABaSv8"
+    },
+    {
+      "id": "preserve-batch-files",
+      "kind": "bug",
+      "file": "tests/batch-outputs.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAQAAAAAPyChas"
     }
   ]
 }

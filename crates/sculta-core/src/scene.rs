@@ -1123,7 +1123,7 @@ impl Scene {
                 crate::export::unsupported_export_extension(
                     "scene export",
                     &ext,
-                    &["glb", "blend", "obj", "3mf", "stl", "step", "stp", "png", "svg"],
+                    crate::export::SCENE_FILE_FORMATS,
                 ),
             )),
         }
