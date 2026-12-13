@@ -752,6 +752,12 @@
       "kind": "bug",
       "file": "tests/batch-guidance.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAHAAAAANvW6jw"
+    },
+    {
+      "id": "3mf-reload-guidance",
+      "kind": "bug",
+      "file": "tests/printing-roundtrip.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
     }
   ]
 }

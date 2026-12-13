@@ -1409,7 +1409,9 @@ pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -
         "stl" => read_stl_bytes(bytes),
         other => {
             let mut error = format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)");
-            if let Some(hint) = step_import_hint(other) {
+            if other == "3mf" {
+                error.push_str(". 3MF is export-only. To reload at the same scale, export .glb from the original model and use the same scene unit.");
+            } else if let Some(hint) = step_import_hint(other) {
                 error.push_str(&format!(". {hint}, then use load(\"part.glb\")"));
             }
             Err(error)
