@@ -473,8 +473,25 @@ fn is_helper_node(name: &str) -> bool {
     })
 }
 
+/// Rows of a 2D affine UV transform: `u' = r[0]*u + r[1]*v + r[2]` for each row `r`.
+type UvTransform = [[f64; 3]; 2];
+
+/// `KHR_texture_transform` on a glTF `textureInfo` as `offset * rotation * scale` in the file's
+/// UV space (V down); the identity without the extension.
+fn texture_transform(info: Option<&Value>) -> UvTransform {
+    let ext = info.map_or(&Value::Null, |i| &i["extensions"]["KHR_texture_transform"]);
+    let pair = |key: &str, default: f64| [0usize, 1].map(|i| ext[key][i].as_f64().unwrap_or(default));
+    let (offset, scale) = (pair("offset", 0.0), pair("scale", 1.0));
+    let (sin, cos) = ext["rotation"].as_f64().unwrap_or(0.0).sin_cos();
+    [
+        [cos * scale[0], sin * scale[1], offset[0]],
+        [-sin * scale[0], cos * scale[1], offset[1]],
+    ]
+}
+
 /// Optional per-vertex `TEXCOORD_0` (glTF 2.0 "Vertex Attributes": VEC2 as float32, unorm8 or unorm16),
-/// flipped to Sculta's V-up convention so the GLB writer's `1 - v` gives back the file's values.
+/// moved by `xf` (the `KHR_texture_transform` the material's images sample it through) and
+/// flipped to Sculta's V-up convention so the GLB writer's `1 - v` gives back the transformed values.
 /// A layout this reader does not handle (another type, a count that is not POSITION's, no bufferView) drops the UVs.
 fn read_texcoord0(
     prim: &Value,
@@ -482,6 +499,7 @@ fn read_texcoord0(
     buffer_views: &[Value],
     bin: &[u8],
     pos_count: usize,
+    xf: &UvTransform,
 ) -> Result<Option<Vec<[f32; 2]>>, String> {
     let Some(acc_i) = prim.get("attributes").and_then(|a| a.get("TEXCOORD_0")).and_then(|v| v.as_u64()) else {
         return Ok(None);
@@ -534,7 +552,12 @@ fn read_texcoord0(
         (0..count)
             .map(|i| {
                 let base = off + i * stride;
-                [comp(base), 1.0 - comp(base + comp_sz)]
+                let (u, v) = (f64::from(comp(base)), f64::from(comp(base + comp_sz)));
+                let [u, v] = xf.map(|r| {
+                    let t = (r[0] * u + r[1] * v + r[2]) as f32;
+                    if t.is_finite() { t } else { 0.0 }
+                });
+                [u, 1.0 - v]
             })
             .collect(),
     ))
@@ -551,6 +574,14 @@ struct ImageCache {
     budget: usize,
 }
 
+// An extension can override the UV set on the textureInfo.
+fn texture_uv_set(info: &Value) -> u64 {
+    info["extensions"]["KHR_texture_transform"].get("texCoord")
+        .or_else(|| info.get("texCoord"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// The image a glTF `textureInfo` points at, kept as its PNG or JPEG bytes with its sampler.
 /// Dropped (None) when it samples another UV set than `TEXCOORD_0`, lives outside the GLB
 /// binary chunk, or is not PNG or JPEG. `images` keeps one shared copy per glTF image.
@@ -562,7 +593,7 @@ fn read_texture(
     cache: &mut ImageCache,
 ) -> Option<Texture> {
     let info = info?;
-    if info.get("texCoord").and_then(Value::as_u64).unwrap_or(0) != 0 {
+    if texture_uv_set(info) != 0 {
         return None;
     }
     let tex = gltf.get("textures")?.get(usize::try_from(info.get("index")?.as_u64()?).ok()?)?;
@@ -843,7 +874,7 @@ pub(crate) fn read_glb_geometry(
     let mut out = PolyMesh::new();
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut weld_quant: Option<f64> = None;
-    let mut mat_map: HashMap<usize, u16> = HashMap::new();
+    let mut mat_map: HashMap<usize, (u16, UvTransform)> = HashMap::new();
     let mut images = ImageCache { images: HashMap::new(), budget: bin.len() };
 
     let mut parts = Vec::new();
@@ -1010,16 +1041,14 @@ pub(crate) fn read_glb_geometry(
                 None
             };
 
-            let local_uvs = read_texcoord0(prim, accessors, buffer_views, bin, pos_count)?;
-
-            // Optional PBR material
-            let mat_slot: Option<u16> = prim
+            // Optional PBR material, with the UV transform its images sample TEXCOORD_0 through
+            let mat: Option<(u16, UvTransform)> = prim
                 .get("material")
                 .and_then(|v| v.as_u64())
                 .map(|mi| mi as usize)
                 .and_then(|mi| {
-                    if let Some(&slot) = mat_map.get(&mi) {
-                        return Some(slot);
+                    if let Some(&cached) = mat_map.get(&mi) {
+                        return Some(cached);
                     }
                     let mval = mats_arr?.get(mi)?;
                     let pbr = mval.get("pbrMetallicRoughness");
@@ -1075,9 +1104,20 @@ pub(crate) fn read_glb_geometry(
                     if out.materials.is_empty() {
                         out.materials.push(Material::default());
                     }
-                    let base_color_tex =
-                        read_texture(pbr.and_then(|p| p.get("baseColorTexture")), &gltf, buffer_views, bin, &mut images);
-                    let emissive_tex = read_texture(mval.get("emissiveTexture"), &gltf, buffer_views, bin, &mut images);
+                    let base_info = pbr.and_then(|p| p.get("baseColorTexture"));
+                    let emissive_info = mval.get("emissiveTexture");
+                    let base_color_tex = read_texture(base_info, &gltf, buffer_views, bin, &mut images);
+                    // Faces hold one UV set, so it takes the transform of the first image kept;
+                    // an emissive image that needs a different one is dropped.
+                    let base_xf = base_color_tex.as_ref().map(|_| texture_transform(base_info));
+                    let emissive_xf = texture_transform(emissive_info);
+                    let emissive_tex = if base_xf.is_none_or(|xf| xf == emissive_xf) {
+                        read_texture(emissive_info, &gltf, buffer_views, bin, &mut images)
+                    } else {
+                        None
+                    };
+                    let uv_xf = base_xf.or_else(|| emissive_tex.as_ref().map(|_| emissive_xf))
+                        .unwrap_or_else(|| texture_transform(None));
                     let slot = out.materials.len() as u16;
                     out.materials.push(Material {
                         name,
@@ -1092,9 +1132,12 @@ pub(crate) fn read_glb_geometry(
                         base_color_tex,
                         emissive_tex,
                     });
-                    mat_map.insert(mi, slot);
-                    Some(slot)
+                    mat_map.insert(mi, (slot, uv_xf));
+                    Some((slot, uv_xf))
                 });
+            let mat_slot = mat.map(|(slot, _)| slot);
+            let uv_xf = mat.map_or(texture_transform(None), |(_, xf)| xf);
+            let local_uvs = read_texcoord0(prim, accessors, buffer_views, bin, pos_count, &uv_xf)?;
 
             // Read triangle local indices (0..pos_count) so both vertices and COLOR_0 align.
             let local_indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {

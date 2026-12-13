@@ -734,6 +734,12 @@
       "kind": "bug",
       "file": "tests/obj-continuation.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
+    },
+    {
+      "id": "atlas-uvs",
+      "kind": "bug",
+      "file": "tests/glb-transform.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
     }
   ]
 }
