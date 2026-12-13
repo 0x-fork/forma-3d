@@ -181,7 +181,7 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 
 ### What survives a `.glb` import → export round trip
 
-`load("asset.glb")` is a geometry and PBR-factor importer, not a full glTF scene passthrough. Distinguish between attributes preserved from an input `.glb` and attributes generated fresh by Sculta operators before export:
+`load("asset.glb")` is a geometry and PBR-factor importer, not a full glTF scene passthrough. `.3mf` is export-only (there is no `.3mf` reader): for geometry you want to load back at the same scale, export `.glb` instead — glTF is in metres, so a `units("mm")` part round-trips exactly. Distinguish between attributes preserved from an input `.glb` and attributes generated fresh by Sculta operators before export:
 
 | glTF 2.0 data | Imported on `load()` | Exported on `.glb` write | Notes |
 | --- | --- | --- | --- |
