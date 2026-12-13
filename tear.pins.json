@@ -716,6 +716,12 @@
       "kind": "bug",
       "file": "tests/native/rail-depth.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
+    },
+    {
+      "id": "paint-midpoint",
+      "kind": "bug",
+      "file": "tests/native/perspective-paint.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
     }
   ]
 }
