@@ -3037,6 +3037,9 @@ pub fn array_linear_bounded(
         }
         inst_bbs.push(ibb);
     }
+    if !union_all {
+        acc.placement_count = mesh.placement_count.max(1).saturating_mul(count);
+    }
     Ok(acc)
 }
 
@@ -3129,6 +3132,9 @@ pub fn array_radial_ex_bounded(
             }
         }
         inst_bbs.push(ibb);
+    }
+    if !union_all {
+        acc.placement_count = mesh.placement_count.max(1).saturating_mul(count);
     }
     Ok(acc)
 }

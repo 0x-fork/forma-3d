@@ -586,7 +586,7 @@ pub struct PolyMesh {
     pub render_meta: Option<Box<MeshRenderMeta>>,
     #[serde(default)]
     pub surfaces: Vec<AnalyticSurface>,
-    /// Number of bodies explicitly requested by a multi-point placement.
+    /// Number of bodies requested by multi-point placements or non-union patterns.
     /// This local lint hint is cleared when separate meshes are combined.
     #[serde(skip)]
     pub placement_count: usize,
