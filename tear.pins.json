@@ -710,6 +710,12 @@
       "kind": "bug",
       "file": "tests/native/hidden-edges.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "rail-in-front",
+      "kind": "bug",
+      "file": "tests/native/rail-depth.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
     }
   ]
 }

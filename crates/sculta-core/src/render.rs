@@ -122,6 +122,20 @@ fn blend_pixel(dst: &mut [u8], opacity: Option<&mut u8>, src: [f32; 3], a: f32) 
     }
 }
 
+// Anchor the screen-space gradients at the farthest perspective vertex.
+// A near-plane vertex can project hundreds of thousands of pixels away.
+// Subtracting it from both far vertices loses their separation in f32.
+// Rotate the attributes together to preserve winding and corner colours.
+fn raster_order(z0: f32, z1: f32, z2: f32) -> [usize; 3] {
+    if z0 >= 0.0 || z0 >= z1.max(z2) {
+        [0, 1, 2]
+    } else if z1 >= z2 {
+        [1, 2, 0]
+    } else {
+        [2, 0, 1]
+    }
+}
+
 impl Framebuffer {
     fn reset(&mut self, w: usize, h: usize) {
         self.w = w;
@@ -155,7 +169,7 @@ impl Framebuffer {
         if self.zbuf.len() != z_len {
             self.zbuf.resize(z_len, 2.0);
         }
-        // Valid projected depth is strictly in [0.0, 1.0]; 2.0 is finite sentinel for fast branchless SSAO.
+        // Depth spans [-1, 0] in perspective and [0, 1] otherwise. Keep 2 as the SSAO sentinel.
         self.zbuf.fill(2.0);
     }
 
@@ -181,6 +195,8 @@ impl Framebuffer {
         color: [u8; 3],
         vp: (i32, i32, i32, i32), // (x0, y0, x1, y1)
     ) {
+        let order = raster_order(p0[2], p1[2], p2[2]);
+        let [p0, p1, p2] = order.map(|i| [p0, p1, p2][i]);
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         let abs_area = area.abs();
         if abs_area < 1e-4 {
@@ -300,6 +316,9 @@ impl Framebuffer {
         c2: [f32; 3],
         vp: (i32, i32, i32, i32),
     ) {
+        let order = raster_order(p0[2], p1[2], p2[2]);
+        let [p0, p1, p2] = order.map(|i| [p0, p1, p2][i]);
+        let [c0, c1, c2] = order.map(|i| [c0, c1, c2][i]);
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         let abs_area = area.abs();
         if abs_area < 1e-4 {
@@ -477,6 +496,9 @@ impl Framebuffer {
         if a <= 1e-4 {
             return;
         }
+        let order = raster_order(p0[2], p1[2], p2[2]);
+        let [p0, p1, p2] = order.map(|i| [p0, p1, p2][i]);
+        let [c0, c1, c2] = order.map(|i| [c0, c1, c2][i]);
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         let abs_area = area.abs();
         if abs_area < 1e-4 {
@@ -842,6 +864,45 @@ mod look_at_camera_tests {
             }).max().unwrap_or(0);
             assert!(spread <= 8, "colour spread {spread} over the overlap: {samples:?}");
         });
+    }
+
+    #[test]
+    fn perspective_keeps_the_nearer_rail_in_front_of_a_wall() {
+        let mut mesh = PolyMesh::new();
+        for (size, center, color) in [
+            ([0.14, 10., 2.7], [1.24, 4., 1.47], [1., 0., 0., 1.]),
+            ([0.12, 7.5, 0.54], [1.1, 4.25, 1.5], [0., 1., 0., 1.]),
+        ] {
+            let mut part = make_box(size[0], size[1], size[2], 0);
+            part.translate(Vec3::from_array(center));
+            let mat = part.add_material(crate::mesh::Material { color, ..Default::default() });
+            for face in &mut part.faces {
+                face.mat_id = mat;
+            }
+            mesh.append_mesh(&part);
+        }
+        for distance in [5., 1., 4., 6.] {
+            let c = Camera {
+                eye: [0., 2.5, 1.5],
+                target: [0., 2.5 + distance, 1.5],
+                width: 640,
+                height: 360,
+                ortho_height: None,
+                fov_y_degrees: Some(54.),
+                ..camera()
+            };
+            render_camera_png_bytes(&mesh, &c).expect("render rail");
+            // These rays hit the green face at x = 1.04 before the red wall at x = 1.17.
+            RENDER_POOL.with(|pool| {
+                let fb = pool.borrow();
+                for y in 165..195 {
+                    for x in 495..545 {
+                        let i = (y * fb.w + x) * 3;
+                        assert!(fb.rgb[i + 1] > fb.rgb[i], "wall at ({x}, {y}), target {distance}");
+                    }
+                }
+            });
+        }
     }
 
     #[test]
