@@ -90,7 +90,8 @@ pub(crate) fn expand_range(
     };
     if count_i64 as usize > max_iters {
         return Err(format!(
-            "{ctx}: range count ({count_i64}) exceeds limit ({max_iters})"
+            "{ctx}: range count ({count_i64}) exceeds limit ({max_iters}). \
+             Split into ranges of {max_iters} or fewer, one call each"
         ));
     }
     let count = count_i64 as usize;
