@@ -246,13 +246,6 @@ async function main() {
   const requireExt = (flag, p, ext) => {
     if (extname(p).toLowerCase() !== `.${ext}`) usageErr(`${flag} expects a .${ext} path (got '${p}')`);
   };
-  // Check the entire batch before opening any destination for writing.
-  const supported = new Set([".glb", ".obj", ".stl", ".3mf", ".step", ".stp", ".svg", ".png", ".blend"]);
-  for (const path of outPaths) {
-    if (!supported.has(extname(path).toLowerCase())) {
-      usageErr(`unsupported --out path '${path}' (expected ${[...supported].join(", ")})`);
-    }
-  }
   if (renderPath) requireExt(cmd === "render" ? "--out" : "--render", renderPath, "png");
   if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
 
@@ -273,6 +266,22 @@ async function main() {
     if (smoothDeg !== null) exportDefaults.push(smoothDeg > 0 ? `smooth(${Math.min(smoothDeg, 180)})` : "flat()");
     if (exportDefaults.length > 0) session.eval(exportDefaults.join("\n") + "\n", { dialect: "pipe", strict });
     const obs = session.eval(src, { dialect, strict });
+
+    // Ask the engine for its format-specific diagnostic before opening any file.
+    // This preserves JSON errors and conversion hints (e.g. FBX via GLB).
+    if (outPaths.length > 1) {
+      const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "png", "blend"]);
+      for (const path of outPaths) {
+        const ext = extname(path).slice(1).toLowerCase();
+        if (supported.has(ext)) continue;
+        try {
+          if (exportScene) session.exportSceneBytes(ext);
+          else session.exportBytes(ext);
+        } catch (err) {
+          throw new Error(`${path}: ${err.message}`);
+        }
+      }
+    }
 
     const partCount = Object.keys(obs.parts ?? {}).length;
     const instMatch = /\binsts=(\d+)/.exec(obs.text ?? "");
