@@ -462,6 +462,15 @@ section(flange, 0.0)
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
 
+  // Empty shell substitutions must not disable previews or silently read stdin.
+  const untouched = join(tmp, "blank-option.stl");
+  for (const args of [["--render", ""], ["--draw", " "], [""], ["--", ""]]) {
+    const result = spawnSync(process.execPath, [cli, "eval", "-o", untouched, ...args], boxInput);
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /requires|empty input path/);
+    assert.equal(existsSync(untouched), false);
+  }
+
   // An absent option value must not consume the next option.
   const missingOutPath = spawnSync(process.execPath, [cli, "eval", "--out", "--json"], boxInput);
   assert.equal(missingOutPath.status, 2, missingOutPath.stderr);
