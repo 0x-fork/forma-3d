@@ -182,6 +182,38 @@ fn explicit_placements_only_excuse_the_requested_copies() {
 }
 
 #[test]
+fn non_union_patterns_only_excuse_the_requested_copies() {
+    for code in [
+        "drawers = box(1,1,1) | array(6,(2,0,0),union=false)",
+        "p = box(1,1,1) | radial(6,r=4,union=false)",
+        "p = box(1,1,1) | pattern_linear(3,(2,0,0),union=false) | array(2,(0,2,0),union=false)",
+        "p = box(1,1,1,at=[(0,0,0),(0,0,2)]) | pattern_radial(4,r=3,union=false)",
+    ] {
+        let report = eval_clean_scene(code).lint(LintOptions::default());
+        assert!(report.clean, "{code}: {:?}", report.findings);
+    }
+
+    // A stray body in the source or added afterwards must still be reported.
+    for code in [
+        "p = box(1,1,1) | add(box(1,1,1,at=(0,0,3))) | array(2,(2,0,0),union=false)",
+        "p = box(1,1,1) | radial(4,r=3,union=false) | add(box(1,1,1))",
+        "p = box(1,1,1) | array(2,(2,0,0),union=true)",
+    ] {
+        let report = eval_clean_scene(code).lint(LintOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.code == "FLOATING_SHELL"),
+            "{code}: {:?}",
+            report.findings
+        );
+    }
+
+    let thin = eval_clean_scene("p = box(10,10,0.02) | array(2,(12,0,0),union=false)");
+    let report = thin.lint(LintOptions::default());
+    assert!(report.findings.iter().any(|f| f.code == "THIN_WALL"));
+    assert!(!report.findings.iter().any(|f| f.code == "FLOATING_SHELL"));
+}
+
+#[test]
 fn sealed_cavities_are_not_floating_shells() {
     // One body each, with one or two voids sealed inside it; the last is an instanced prototype.
     for code in [

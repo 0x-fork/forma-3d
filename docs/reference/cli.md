@@ -88,7 +88,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | Code | Severity | Reported when |
 | --- | --- | --- |
 | `INVALID_SOLID` | warn | The part is open or non-manifold, has inconsistent winding or non-finite vertices, or has negligible volume. Lint skips the other per-part checks. |
-| `FLOATING_SHELL` | warn | A part has more disconnected bodies than expected. Lint allows one body per placement, excludes sealed cavities and exempts parts made entirely of `text3d`. |
+| `FLOATING_SHELL` | warn | A part has more disconnected bodies than expected. Lint allows one body per placement, including copies in linear and radial patterns with `union=false`. It excludes sealed cavities and exempts parts made entirely of `text3d`. |
 | `DEGENERATE_FACES` | warn | More than 0.5% of the part's faces are slivers (all profiles). |
 | `THIN_WALL` | warn | The wall thickness estimate `2 * volume / area` is under 0.5% / 0.5% / 1% of the bounding box diagonal. |
 | `EXTREME_ASPECT` | warn | The longest bounding box side divided by the shortest exceeds 45 / 25 / 20. For sheets (middle side at least 3 times the shortest), the limits are 200 / 100 / 80. |

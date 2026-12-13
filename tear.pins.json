@@ -722,6 +722,12 @@
       "kind": "bug",
       "file": "tests/native/perspective-paint.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
+    },
+    {
+      "id": "pattern-copy-count",
+      "kind": "bug",
+      "file": "tests/pattern-lint.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAQAAAAAOwG2_4"
     }
   ]
 }
