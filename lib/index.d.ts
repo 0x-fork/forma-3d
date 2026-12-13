@@ -159,7 +159,7 @@ export interface EvalOptions extends SessionEvalOptions {
 }
 
 export interface ExportOptions extends EvalOptions {
-  /** Named part to export (defaults to the last assigned part). */
+  /** Named part to export (defaults to the last assigned part). Cannot be combined with scene: true. */
   part?: string;
   /** Combine/export all named scene parts instead of only the last part (`.glb`, `.png`, `.svg`). */
   scene?: boolean;
