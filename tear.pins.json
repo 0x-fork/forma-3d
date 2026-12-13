@@ -746,6 +746,12 @@
       "kind": "bug",
       "file": "tests/glb-warnings.tear.ts",
       "token": "tpbt1_VFBCVAEBfm-GeODiGm4BAAEUAAAAAMAMgdg"
+    },
+    {
+      "id": "split-size",
+      "kind": "bug",
+      "file": "tests/batch-guidance.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAHAAAAANvW6jw"
     }
   ]
 }
