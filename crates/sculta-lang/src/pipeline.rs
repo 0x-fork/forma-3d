@@ -3366,7 +3366,11 @@ impl<'a> Parser<'a> {
         let placements = if let Some(at) = kw.get("at") {
             let pts = at.as_vec3_list(&ctx)?;
             if pts.len() > MAX_BATCH_POINTS {
-                return Err(format!("{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})", pts.len()));
+                return Err(format!(
+                    "{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS}). \
+                     Split into batches of {MAX_BATCH_POINTS} or fewer, one call each",
+                    pts.len()
+                ));
             }
             pts
         } else {

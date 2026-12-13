@@ -197,6 +197,8 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 
 Import safety budgets (`crates/sculta-core/src/import.rs`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits.
 
+Script evaluation limits (`crates/sculta-lang/src/pipeline.rs`), the same for the CLI, MCP, WASM, and the server except where noted: 512 items in one `range()`, 8,192 comprehension steps in total, 2,048 macro calls in total, 4,096 statements (the server lowers this to 1,024), 512 points in one `at=[...]`, 16 nested macro calls, and 128 parser levels (brackets and calls use two levels each, so they nest about 63 deep).
+
 ### Blender interoperability and companion boundaries
 
 Sculta focuses on fast headless procedural solid/mesh modeling, strict-by-default manifold booleans, CAD/slicer exports, engineering blueprints, and lightweight studio previews:

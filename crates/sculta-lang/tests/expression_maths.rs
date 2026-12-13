@@ -459,3 +459,18 @@ fn string_joins_share_a_budget_across_statements() {
     let script = format!("s = \"x\"\n{}", "s = s + s\n".repeat(24));
     assert!(err(&script).contains("string joins exceed"));
 }
+
+#[test]
+fn range_limit_error_points_at_the_split() {
+    // #459: the range() cap names the workaround (two calls of 512 or fewer,
+    // the pattern the 1,000-tile roof uses) instead of only the refusal.
+    assert_eq!(
+        err("xs = [i for i in range(1000)]"),
+        "line 1: list comprehension: range count (1000) exceeds limit (512). \
+         Split into ranges of 512 or fewer, one call each"
+    );
+    assert_num_in(
+        "xs = [i for i in range(512)]\nys = [i for i in range(512)]\nv = len(ys)",
+        512.0,
+    );
+}
