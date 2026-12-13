@@ -748,12 +748,18 @@ pub(crate) fn read_glb_geometry(
     // Optional compression can coexist with uncompressed fallback data.
     if let Some(required) = gltf.get("extensionsRequired").and_then(Value::as_array) {
         for name in required.iter().filter_map(Value::as_str) {
-            if matches!(name, "KHR_draco_mesh_compression" | "EXT_meshopt_compression") {
-                return Err(format!(
-                    "GLB requires glTF extension '{name}', which this importer cannot decode. \
-                     Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
-                ));
-            }
+            let hint = match name {
+                "KHR_draco_mesh_compression" | "EXT_meshopt_compression" => {
+                    "Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
+                }
+                "KHR_meshopt_compression" => {
+                    "Write an uncompressed, optimized copy with `gltfpack -i in.glb -o out.glb -noq`."
+                }
+                _ => continue,
+            };
+            return Err(format!(
+                "GLB requires glTF extension '{name}', which this importer cannot decode. {hint}"
+            ));
         }
     }
 

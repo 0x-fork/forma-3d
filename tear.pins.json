@@ -764,6 +764,12 @@
       "kind": "bug",
       "file": "tests/export-suggestions.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAMAAAAAEYGDww"
+    },
+    {
+      "id": "glb-decoder-KHR_meshopt_compression",
+      "kind": "bug",
+      "file": "tests/glb-compression.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAsYAAAAAG1fXf8"
     }
   ]
 }

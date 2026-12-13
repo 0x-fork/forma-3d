@@ -992,13 +992,17 @@ fn glb_import_reads_quantized_positions() {
 #[test]
 fn glb_import_names_a_required_compression_extension() {
     let plain = quantized_box_glb(5123, false, [0.0, 65535.0]);
-    for ext in ["KHR_draco_mesh_compression", "EXT_meshopt_compression"] {
+    for (ext, command) in [
+        ("KHR_draco_mesh_compression", "gltf-transform copy"),
+        ("EXT_meshopt_compression", "gltf-transform copy"),
+        ("KHR_meshopt_compression", "gltfpack -i in.glb -o out.glb -noq"),
+    ] {
         let (mut doc, bin) = parse_glb(&plain);
         doc["extensionsUsed"] = serde_json::json!(["KHR_mesh_quantization", ext]);
         doc["extensionsRequired"] = doc["extensionsUsed"].clone();
         match read_glb_bytes(&assemble_glb(&doc, bin)) {
             Ok(_) => panic!("{ext} is required but the import went ahead"),
-            Err(e) => assert!(e.contains(&format!("'{ext}'")) && e.contains("gltf-transform copy"), "{ext}: {e}"),
+            Err(e) => assert!(e.contains(&format!("'{ext}'")) && e.contains(command), "{ext}: {e}"),
         }
         // Only used: the uncompressed data is there for loaders without a decoder, so the import goes ahead.
         doc["extensionsRequired"] = serde_json::json!(["KHR_mesh_quantization"]);
