@@ -8,7 +8,7 @@ use sculta_core::Scene;
 use serde_json::{json, Value};
 
 fn glb_with_json(doc: &Value, bin: &[u8]) -> Vec<u8> {
-    let mut json_bytes = serde_json::to_vec(doc).unwrap();
+    let mut json_bytes = serde_json::to_vec(doc).expect("test doc serializes");
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
     }

@@ -896,11 +896,14 @@ fn test_load_warns_about_dropped_glb_features() {
     // load it back as an asset: the dropped feature is named in a warning,
     // while the plain GLB loads silently (#471 direction 2).
     fn glb_with_normal_map(glb: &[u8]) -> Vec<u8> {
-        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json_len =
+            u32::from_le_bytes(glb[12..16].try_into().expect("glb header")) as usize;
         let mut doc: serde_json::Value =
-            serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+            serde_json::from_slice(&glb[20..20 + json_len]).expect("glb json chunk");
         let bin_off = 20 + json_len;
-        let bin_len = u32::from_le_bytes(glb[bin_off..bin_off + 4].try_into().unwrap()) as usize;
+        let bin_len =
+            u32::from_le_bytes(glb[bin_off..bin_off + 4].try_into().expect("glb bin header"))
+                as usize;
         let bin = &glb[bin_off + 8..bin_off + 8 + bin_len];
         if doc["materials"].is_null() {
             doc["materials"] = serde_json::json!([{}]);
@@ -908,7 +911,7 @@ fn test_load_warns_about_dropped_glb_features() {
         doc["materials"][0]["normalTexture"] = serde_json::json!({"index": 0});
         doc["textures"] = serde_json::json!([{"source": 0}]);
         doc["images"] = serde_json::json!([{"bufferView": 0, "mimeType": "image/png"}]);
-        let mut json_bytes = serde_json::to_vec(&doc).unwrap();
+        let mut json_bytes = serde_json::to_vec(&doc).expect("mutated doc serializes");
         while json_bytes.len() % 4 != 0 {
             json_bytes.push(b' ');
         }
