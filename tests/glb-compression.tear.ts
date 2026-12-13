@@ -1,7 +1,7 @@
 import { choice, expect, host, test } from "@anomaly/tear/mbt";
 import { loadSculta, type ScultaSession } from "../lib/index.mjs";
 
-const extensions = ["KHR_draco_mesh_compression", "EXT_meshopt_compression"];
+const extensions = ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_meshopt_compression"];
 type Action = { op: "load" | "load_scene"; ext: string; required: boolean };
 
 // Keep the box bytes fixed and vary only the declared decoder requirement.
