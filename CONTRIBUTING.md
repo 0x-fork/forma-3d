@@ -14,6 +14,16 @@ npm run build:wasm && npm test   # WASM bundle + npm smoke tests
 
 Optional crates (excluded from `default-members`): `cargo build --release -p sculta-server`.
 
+## Release checklist
+
+Review changes on Mondays while development is active. Skip the release if there are no user-facing changes or the candidate fails verification.
+
+1. Keep `main` on the next development version (for example, `0.4.8-dev`). For a release PR, set the stable version in the Cargo workspace, npm package and both lockfiles. Update the version examples in the documentation.
+2. Run `npm run build:wasm && npm test` and commit the rebuilt `wasm/sculta.wasm`. The packed-package tests check the CLI, the version embedded in GLB exports and the examples in `SKILL.md`.
+3. Wait for CI and test native packaging with the Linux and macOS/Windows workflows. Publish the GitHub release at the merged commit with a matching tag such as `v0.4.8`. This triggers the npm and native release workflows. To retry npm publication manually, select the same tag.
+4. Verify the public npm package using `npx -y sculta-3d@latest --version`, run the documented examples against the registry tarball using `SCULTA_TARBALL=/path/to/package.tgz node tests/npm_docs_examples.mjs` from the tag, and check the native downloads and SHA-256 files.
+5. Immediately open a follow-up PR to advance both manifests and lockfiles to the next `-dev` version. Rebuild and commit the WASM file again. Keep the published examples on the stable version.
+
 ## Repo Layout
 
 - `crates/sculta-core` — mesh kernel, booleans, ops, UVs, spatial queries, preview renderer, import/export
