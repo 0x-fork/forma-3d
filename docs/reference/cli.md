@@ -13,7 +13,8 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `lint` | Yes | Yes | Evaluate a script and run deterministic Layer A craftsmanship lint + pairwise assembly contact graph. |
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
-| `inspect` | Yes | No | Inspect invariants and features of a mesh file. |
+| `inspect` | Yes | No | Inspect invariants and features of a mesh file (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`). |
+| `convert` | Yes | No | Convert 3D files between formats with unit scaling, axis conversion, pivot/smoothing, and multi-part preservation. |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
 | `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.7`). |
@@ -63,6 +64,21 @@ The default `quad` shows front, right, top and isometric views. When a projected
 
 - Native: `sculta draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] --out blueprint.svg [file|-]`
 - WASM: `sculta draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] --out blueprint.svg [file|-]`
+
+### `convert`
+
+Convert 3D assets directly between import formats (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`) and export formats (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.step`, `.stp`, `.svg`, `.png`, `.blend`):
+
+- Positional: `sculta convert [OPTIONS] <input> <output>`
+- Multi-output single pass: `sculta convert [OPTIONS] <input> -o a.glb,b.step,preview.png`
+- Options:
+  - `--from <fmt>` / `--to <fmt>`: explicit format override (inferred from file extensions by default).
+  - `--from-unit <m|cm|mm|um|in|ft>` and `--to-unit` / `--unit` / `-u <m|cm|mm|um|in|ft>`: unit scaling and metadata tagging (defaults to file unit for `.glb`/`.gltf` metres and `.3mf` XML unit).
+  - `--from-up <auto|y|z>` and `--to-up <auto|y|z>`: coordinate up-axis conversion (`auto` follows Y-up for glTF/GLB/Blend and Z-up for CAD/mesh formats).
+  - `--merge`: merge multi-part inputs into a single mesh (default preserves named parts and groups).
+  - `--pivot <origin|center|base>` and `--smooth <deg>`: glTF/GLB node pivot and auto-smooth angle (`0` = flat).
+  - `--size <px>` and `--view <quad|front|back|right|left|top|iso>`: preview options when writing `.png`.
+  - `--json`: emit a machine-readable JSON conversion report to stdout.
 
 ### `spec`
 

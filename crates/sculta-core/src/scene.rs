@@ -405,20 +405,54 @@ impl Scene {
         let is_glb = ext.map_or(self.assets.contains_key(path_or_key), |e| {
             e.eq_ignore_ascii_case("glb")
         });
+        let is_gltf = ext.is_some_and(|e| e.eq_ignore_ascii_case("gltf"));
+        let is_3mf = ext.is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
+        let mut declared_unit: Option<Unit> = None;
         let mut mesh = if is_glb {
+            declared_unit = Some(Unit::Meter);
             crate::import::read_glb_with_warnings(&self.glb_source(path_or_key)?, yup, warnings)?
+        } else if is_gltf {
+            declared_unit = Some(Unit::Meter);
+            if let Some(bytes) = self.assets.get(path_or_key) {
+                crate::import::read_gltf_with_warnings(bytes, None, yup, warnings)?
+            } else {
+                let resolved = self.resolve_import_path(path_or_key)?;
+                let bytes = std::fs::read(&resolved)
+                    .map_err(|e| format!("read {}: {e}", resolved.display()))?;
+                crate::import::read_gltf_with_warnings(&bytes, resolved.parent(), yup, warnings)?
+            }
+        } else if is_3mf {
+            let bytes = if let Some(b) = self.assets.get(path_or_key) {
+                std::borrow::Cow::Borrowed(b.as_slice())
+            } else {
+                let resolved = self.resolve_import_path(path_or_key)?;
+                let data = std::fs::read(&resolved)
+                    .map_err(|e| format!("read {}: {e}", resolved.display()))?;
+                std::borrow::Cow::Owned(data)
+            };
+            let (u, parts) = crate::import::read_3mf_parts(&bytes)?;
+            declared_unit = Some(u);
+            let mut iter = parts.into_iter();
+            let (_, mut merged) = iter
+                .next()
+                .ok_or_else(|| "3MF archive contained no valid triangle meshes".to_string())?;
+            for (_, part) in iter {
+                merged.append_mesh(&part);
+            }
+            merged
         } else if let Some(bytes) = self.assets.get(path_or_key) {
             crate::import::import_mesh_bytes_with_opts(bytes, ext.unwrap_or("glb"), yup)?
         } else {
             crate::import::import_mesh_with_opts(&self.resolve_import_path(path_or_key)?, yup)?
         };
-        // glTF positions are always metres (and `.glb` export scales to
-        // metres), so convert them back to the scene unit. `.obj`/`.stl`
-        // carry no unit and are read as model units, matching their export.
-        let k = self.unit.meters_per_unit();
-        if is_glb && k != 1.0 {
-            let s = 1.0 / k;
-            mesh.scale(Vec3::new(s, s, s));
+        // Formats with a declared physical unit (glTF/GLB = metres, 3MF = XML unit)
+        // scale into the active scene unit. Unitless formats (.obj/.stl/.ply/.off)
+        // are read directly in model units, matching their export.
+        if let Some(src_unit) = declared_unit {
+            let scale = src_unit.meters_per_unit() / self.unit.meters_per_unit();
+            if (scale - 1.0).abs() > 1e-12 {
+                mesh.scale(Vec3::new(scale, scale, scale));
+            }
         }
         Ok(mesh)
     }
@@ -812,8 +846,14 @@ impl Scene {
     /// using this scene's model unit.
     pub fn export_mesh_bytes(&self, mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
         self.require_unperturbed_session().map_err(|e| e.to_string())?;
+        let clean = ext.trim_start_matches('.');
+        if clean.eq_ignore_ascii_case("gltf") {
+            let glb = crate::export_opts::export_mesh_bytes_opts(mesh, "glb", &self.glb_options(true))?;
+            let glb = self.mark_approximate_glb(glb)?;
+            return crate::export::glb_to_gltf_bytes(&glb);
+        }
         let bytes = crate::export_opts::export_mesh_bytes_opts(mesh, ext, &self.glb_options(true))?;
-        if ext.trim_start_matches('.').eq_ignore_ascii_case("glb") {
+        if clean.eq_ignore_ascii_case("glb") {
             self.mark_approximate_glb(bytes)
         } else {
             Ok(bytes)
@@ -1047,11 +1087,15 @@ impl Scene {
     }
 
     /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
-    /// (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
+    /// (`glb`, `gltf`, `obj`, `stl`, `3mf`, `ply`, `off`, `step`, `stp`, `png`, `svg`).
     pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
         self.require_unperturbed_session()?;
         match ext.trim_start_matches('.').to_lowercase().as_str() {
             "glb" => self.export_scene_glb_bytes(true),
+            "gltf" => {
+                let glb = self.export_scene_glb_bytes(true)?;
+                crate::export::glb_to_gltf_bytes(&glb).map_err(SceneError::OpFailed)
+            }
             "obj" => {
                 let meshes = self.collect_scene_meshes()?;
                 let refs: Vec<(&str, &PolyMesh)> = meshes
@@ -1073,6 +1117,14 @@ impl Scene {
                 let merged = self.merged_scene_mesh()?;
                 crate::export::write_stl_binary_bytes(&merged).map_err(SceneError::OpFailed)
             }
+            "ply" => {
+                let merged = self.merged_scene_mesh()?;
+                crate::export::write_ply_bytes(&merged).map_err(SceneError::OpFailed)
+            }
+            "off" => {
+                let merged = self.merged_scene_mesh()?;
+                crate::export::write_off_bytes(&merged).map_err(SceneError::OpFailed)
+            }
             "step" | "stp" => {
                 let meshes = self.collect_scene_meshes()?;
                 let refs: Vec<(&str, &PolyMesh)> = meshes
@@ -1090,14 +1142,17 @@ impl Scene {
                 crate::export::unsupported_export_extension(
                     "scene export",
                     other,
-                    &["glb", "obj", "stl", "3mf", "step", "stp", "png", "svg"],
+                    &[
+                        "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "step", "stp", "png",
+                        "svg",
+                    ],
                 ),
             )),
         }
     }
 
     /// Export all named scene parts as a multi-part scene file
-    /// (`.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.stp`, `.png`, `.svg`).
+    /// (`.glb`, `.gltf`, `.blend`, `.obj`, `.3mf`, `.stl`, `.ply`, `.off`, `.step`, `.stp`, `.png`, `.svg`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_scene_path(&self, path: &Path) -> Result<usize, SceneError> {
         self.require_unperturbed_session()?;
@@ -1114,7 +1169,8 @@ impl Scene {
                 let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
                 Ok(len)
             }
-            "glb" | "obj" | "3mf" | "stl" | "step" | "stp" | "png" | "svg" => {
+            "glb" | "gltf" | "obj" | "3mf" | "stl" | "ply" | "off" | "step" | "stp" | "png"
+            | "svg" => {
                 let bytes = self.export_scene_bytes(&ext)?;
                 std::fs::write(path, &bytes).map_err(|e| SceneError::OpFailed(e.to_string()))?;
                 Ok(bytes.len())
@@ -2255,6 +2311,11 @@ impl Scene {
                 .ok_or_else(|| SceneError::UnknownPart(p.to_string(), self.part_list_str()))?;
             if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb")) {
                 let bytes = self.export_part_glb_bytes(Some(p))?;
+                std::fs::write(path, bytes)
+                    .map_err(|e| SceneError::OpFailed(format!("create {}: {e}", path.display())))?;
+            } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gltf")) {
+                let glb = self.export_part_glb_bytes(Some(p))?;
+                let bytes = crate::export::glb_to_gltf_bytes(&glb).map_err(SceneError::OpFailed)?;
                 std::fs::write(path, bytes)
                     .map_err(|e| SceneError::OpFailed(format!("create {}: {e}", path.display())))?;
             } else {

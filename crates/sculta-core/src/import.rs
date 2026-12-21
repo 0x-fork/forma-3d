@@ -583,7 +583,7 @@ fn gpu_instance_matrices(
     extension: &Value,
     accessors: &[Value],
     views: &[Value],
-    bin: &[u8],
+    buffers: &[&[u8]],
     remaining: usize,
 ) -> Result<Vec<[[f64; 4]; 4]>, String> {
     let attrs = extension["attributes"]
@@ -631,9 +631,7 @@ fn gpu_instance_matrices(
         let view = views
             .get(number(&acc["bufferView"])?)
             .ok_or("missing instance buffer view")?;
-        if view["buffer"] != 0 {
-            return Err("external instance buffer is unsupported".into());
-        }
+        let bin = buffer_slice(view, buffers)?;
         let start = view.get("byteOffset").map(number).transpose()?.unwrap_or(0);
         let length = number(&view["byteLength"])?;
         let bytes = start
@@ -746,7 +744,7 @@ fn read_texcoord0(
     prim: &Value,
     accessors: &[Value],
     buffer_views: &[Value],
-    bin: &[u8],
+    buffers: &[&[u8]],
     pos_count: usize,
     xf: &UvTransform,
 ) -> Result<Option<Vec<[f32; 2]>>, String> {
@@ -759,6 +757,7 @@ fn read_texcoord0(
         return Ok(None);
     };
     let bv = buffer_views.get(bv_i as usize).ok_or("GLB TEXCOORD_0 bufferView OOB")?;
+    let bin = buffer_slice(bv, buffers)?;
     let count = usize::try_from(acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
         .map_err(|_| "GLB TEXCOORD_0 count overflow")?;
     let normalized = acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -838,7 +837,8 @@ fn read_texture(
     info: Option<&Value>,
     gltf: &Value,
     buffer_views: &[Value],
-    bin: &[u8],
+    buffers: &[&[u8]],
+    base_dir: Option<&Path>,
     cache: &mut ImageCache,
 ) -> Option<Texture> {
     let info = info?;
@@ -853,10 +853,18 @@ fn read_texture(
         .images
         .entry(src)
         .or_insert_with(|| {
-            let bv = buffer_views.get(usize::try_from(img.get("bufferView")?.as_u64()?).ok()?)?;
-            let off = usize::try_from(bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0)).ok()?;
-            let len = usize::try_from(bv.get("byteLength")?.as_u64()?).ok()?;
-            let bytes = bin.get(off..off.checked_add(len)?)?;
+            let owned: Vec<u8>;
+            let bytes: &[u8] = if let Some(bv_idx) = img.get("bufferView").and_then(Value::as_u64) {
+                let bv = buffer_views.get(usize::try_from(bv_idx).ok()?)?;
+                let bin = buffer_slice(bv, buffers).ok()?;
+                let off = usize::try_from(bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0)).ok()?;
+                let len = usize::try_from(bv.get("byteLength")?.as_u64()?).ok()?;
+                bin.get(off..off.checked_add(len)?)?
+            } else {
+                let uri = img.get("uri").and_then(Value::as_str)?;
+                owned = resolve_gltf_uri_bytes(uri, base_dir, *budget).ok()?;
+                &owned
+            };
             // glTF 2.0 "Images": the first bytes identify the format.
             let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 "image/png"
@@ -943,11 +951,71 @@ impl GlbImportWarnings {
     }
 }
 
+fn buffer_slice<'a>(bv: &Value, buffers: &'a [&'a [u8]]) -> Result<&'a [u8], String> {
+    let idx = bv
+        .get("buffer")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    buffers
+        .get(idx)
+        .copied()
+        .ok_or_else(|| format!("glTF bufferView references missing buffer {idx}"))
+}
+
+fn resolve_gltf_uri_bytes(
+    uri: &str,
+    base_dir: Option<&Path>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let Some((_, payload)) = rest.split_once(";base64,") else {
+            return Err("glTF data URI must use base64 encoding".into());
+        };
+        return crate::codecs::base64_decode(payload, max_bytes);
+    }
+    let Some(dir) = base_dir else {
+        return Err(format!(
+            "glTF external URI '{uri}' cannot be loaded from raw bytes; embed as a data URI or load from a file path"
+        ));
+    };
+    let rel = Path::new(uri);
+    if rel.is_absolute()
+        || !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+    {
+        return Err(format!(
+            "glTF external URI '{uri}' must be a safe relative path"
+        ));
+    }
+    let full = dir.join(rel);
+    use std::io::Read;
+    let file = std::fs::File::open(&full)
+        .map_err(|e| format!("read glTF buffer '{}': {e}", full.display()))?;
+    let mut out = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("read glTF buffer '{}': {e}", full.display()))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "glTF external buffer '{uri}' exceeds max import size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
+struct GltfSources<'a> {
+    buffers: &'a [&'a [u8]],
+    base_dir: Option<&'a Path>,
+    image_budget: usize,
+}
+
 pub(crate) fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
     separate_parts: bool,
-    mut frames: Option<&mut GroupFrames>,
+    frames: Option<&mut GroupFrames>,
     warnings: &mut GlbImportWarnings,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
@@ -986,6 +1054,72 @@ pub(crate) fn read_glb_geometry(
     let json_bytes = json_slice.ok_or("GLB missing JSON chunk")?;
     let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
     let gltf: Value = serde_json::from_slice(json_bytes).map_err(|e| format!("GLB JSON parse: {e}"))?;
+    let buffers = [bin];
+    let sources = GltfSources {
+        buffers: &buffers,
+        base_dir: None,
+        image_budget: bin.len(),
+    };
+    read_gltf_document(&gltf, &sources, yup_override, separate_parts, frames, warnings)
+}
+
+pub(crate) fn read_gltf_geometry(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    yup_override: Option<bool>,
+    separate_parts: bool,
+    frames: Option<&mut GroupFrames>,
+    warnings: &mut GlbImportWarnings,
+) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    if bytes.len() > MAX_IMPORT_BYTES.saturating_mul(2) {
+        return Err(format!(
+            "glTF JSON exceeds max size ({} bytes)",
+            MAX_IMPORT_BYTES.saturating_mul(2)
+        ));
+    }
+    let gltf: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("glTF JSON parse: {e}"))?;
+    let mut owned_buffers: Vec<Vec<u8>> = Vec::new();
+    let mut remaining = MAX_IMPORT_BYTES;
+    if let Some(buf_arr) = gltf.get("buffers").and_then(Value::as_array) {
+        for (i, buf) in buf_arr.iter().enumerate() {
+            let uri = buf
+                .get("uri")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("glTF buffer[{i}] missing 'uri'"))?;
+            let decoded = resolve_gltf_uri_bytes(uri, base_dir, remaining)?;
+            remaining = remaining.saturating_sub(decoded.len());
+            owned_buffers.push(decoded);
+        }
+    }
+    let refs: Vec<&[u8]> = owned_buffers.iter().map(Vec::as_slice).collect();
+    let total_bufs: usize = refs.iter().map(|b| b.len()).sum();
+    let sources = GltfSources {
+        buffers: &refs,
+        base_dir,
+        image_budget: total_bufs.max(bytes.len()).min(MAX_IMPORT_BYTES),
+    };
+    read_gltf_document(
+        &gltf,
+        &sources,
+        yup_override,
+        separate_parts,
+        frames,
+        warnings,
+    )
+}
+
+fn read_gltf_document(
+    gltf: &Value,
+    sources: &GltfSources<'_>,
+    yup_override: Option<bool>,
+    separate_parts: bool,
+    mut frames: Option<&mut GroupFrames>,
+    warnings: &mut GlbImportWarnings,
+) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    let buffers = sources.buffers;
+    let base_dir = sources.base_dir;
+    let image_budget = sources.image_budget;
     // Optional compression can coexist with uncompressed fallback data.
     if let Some(required) = gltf.get("extensionsRequired").and_then(Value::as_array) {
         for name in required.iter().filter_map(Value::as_str) {
@@ -1109,7 +1243,7 @@ pub(crate) fn read_glb_geometry(
                     .or_else(|| meshes_arr.get(mesh_idx)?.get("name")?.as_str());
                 if let Some(ext) = nodes[ni]["extensions"].get("EXT_mesh_gpu_instancing") {
                     let remaining = MAX_GLB_MESH_INSTANCES - mesh_instances.len();
-                    for transform in gpu_instance_matrices(ext, accessors, buffer_views, bin, remaining)? {
+                    for transform in gpu_instance_matrices(ext, accessors, buffer_views, buffers, remaining)? {
                         mesh_instances.push((mesh_idx, mat4_mul(&world, &transform), name, group));
                     }
                 } else {
@@ -1168,7 +1302,10 @@ pub(crate) fn read_glb_geometry(
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut weld_quant: Option<f64> = None;
     let mut mat_map: HashMap<usize, (u16, UvTransform)> = HashMap::new();
-    let mut images = ImageCache { images: HashMap::new(), budget: bin.len() };
+    let mut images = ImageCache {
+        images: HashMap::new(),
+        budget: image_budget,
+    };
 
     let mut parts = Vec::new();
     let mut names = HashSet::new();
@@ -1195,6 +1332,7 @@ pub(crate) fn read_glb_geometry(
             let pos_acc = accessors.get(pos_acc_i as usize).ok_or("GLB POSITION accessor OOB")?;
             let pos_bv_i = pos_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB POSITION missing bufferView")? as usize;
             let pos_bv = buffer_views.get(pos_bv_i).ok_or("GLB POSITION bufferView OOB")?;
+            let pos_bin = buffer_slice(pos_bv, buffers)?;
             let pos_count = usize::try_from(pos_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
                 .map_err(|_| "GLB POSITION count overflow")?;
             let pos_bv_off = usize::try_from(pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
@@ -1219,7 +1357,7 @@ pub(crate) fn read_glb_geometry(
                 .and_then(|last| last.checked_mul(pos_stride))
                 .and_then(|span| pos_off.checked_add(span))
                 .and_then(|end| end.checked_add(pos_elem));
-            if pos_stride < pos_elem || pos_count == 0 || pos_end.is_none_or(|end| end > bin.len()) {
+            if pos_stride < pos_elem || pos_count == 0 || pos_end.is_none_or(|end| end > pos_bin.len()) {
                 return Err("GLB POSITION buffer slice out of bounds".into());
             }
             if pos_count > MAX_IMPORT_FACES * 3 {
@@ -1238,7 +1376,7 @@ pub(crate) fn read_glb_geometry(
             for i in 0..pos_count {
                 let p_off = pos_off + i * pos_stride;
                 let [x, y, z] = [0, 1, 2].map(|k| {
-                    let raw = &bin[p_off + k * pos_comp..];
+                    let raw = &pos_bin[p_off + k * pos_comp..];
                     // Normalized integers decode per the glTF 2.0 accessor rules.
                     let (value, max) = match pos_ctype {
                         5120 => (f64::from(raw[0] as i8), 127.0),
@@ -1278,6 +1416,7 @@ pub(crate) fn read_glb_geometry(
                     .and_then(|v| v.as_u64())
                     .ok_or("GLB COLOR_0 missing bufferView")? as usize;
                 let col_bv = buffer_views.get(col_bv_i).ok_or("GLB COLOR_0 bufferView OOB")?;
+                let col_bin = buffer_slice(col_bv, buffers)?;
                 let col_count = usize::try_from(col_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
                     .map_err(|_| "GLB COLOR_0 count overflow")?;
                 let ctype = col_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
@@ -1306,7 +1445,7 @@ pub(crate) fn read_glb_geometry(
                         .and_then(|last| last.checked_mul(stride))
                         .and_then(|span| off.checked_add(span))
                         .and_then(|e| e.checked_add(elem_sz));
-                    if stride >= elem_sz && end_opt.is_some_and(|e| e <= bin.len()) {
+                    if stride >= elem_sz && end_opt.is_some_and(|e| e <= col_bin.len()) {
                         let mut cols = Vec::with_capacity(col_count);
                         for i in 0..col_count {
                             let base = off + i * stride;
@@ -1314,10 +1453,10 @@ pub(crate) fn read_glb_geometry(
                             for (k, ch) in lin.iter_mut().enumerate().take(num_comps) {
                                 let o = base + k * comp_sz;
                                 *ch = match ctype {
-                                    5121 => bin[o] as f32 / 255.0,
-                                    5123 => u16::from_le_bytes([bin[o], bin[o + 1]]) as f32 / 65535.0,
+                                    5121 => col_bin[o] as f32 / 255.0,
+                                    5123 => u16::from_le_bytes([col_bin[o], col_bin[o + 1]]) as f32 / 65535.0,
                                     5126 => {
-                                        let v = f32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]);
+                                        let v = f32::from_le_bytes([col_bin[o], col_bin[o + 1], col_bin[o + 2], col_bin[o + 3]]);
                                         if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
                                     }
                                     _ => 1.0,
@@ -1402,13 +1541,13 @@ pub(crate) fn read_glb_geometry(
                     warnings.material(mval);
                     let base_info = pbr.and_then(|p| p.get("baseColorTexture"));
                     let emissive_info = mval.get("emissiveTexture");
-                    let base_color_tex = read_texture(base_info, &gltf, buffer_views, bin, &mut images);
+                    let base_color_tex = read_texture(base_info, gltf, buffer_views, buffers, base_dir, &mut images);
                     // Faces hold one UV set, so it takes the transform of the first image kept;
                     // an emissive image that needs a different one is dropped.
                     let base_xf = base_color_tex.as_ref().map(|_| texture_transform(base_info));
                     let emissive_xf = texture_transform(emissive_info);
                     let emissive_tex = if base_xf.is_none_or(|xf| xf == emissive_xf) {
-                        read_texture(emissive_info, &gltf, buffer_views, bin, &mut images)
+                        read_texture(emissive_info, gltf, buffer_views, buffers, base_dir, &mut images)
                     } else {
                         None
                     };
@@ -1444,13 +1583,14 @@ pub(crate) fn read_glb_geometry(
             }) {
                 warnings.record("extra UV sets TEXCOORD_1+");
             }
-            let local_uvs = read_texcoord0(prim, accessors, buffer_views, bin, pos_count, &uv_xf)?;
+            let local_uvs = read_texcoord0(prim, accessors, buffer_views, buffers, pos_count, &uv_xf)?;
 
             // Read triangle local indices (0..pos_count) so both vertices and COLOR_0 align.
             let local_indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {
                 let idx_acc = accessors.get(idx_acc_i as usize).ok_or("GLB indices accessor OOB")?;
                 let idx_bv_i = idx_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB indices missing bufferView")? as usize;
                 let idx_bv = buffer_views.get(idx_bv_i).ok_or("GLB indices bufferView OOB")?;
+                let idx_bin = buffer_slice(idx_bv, buffers)?;
                 let count = usize::try_from(idx_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
                     .map_err(|_| "GLB indices count overflow")?;
                 let ctype = idx_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5123);
@@ -1466,7 +1606,7 @@ pub(crate) fn read_glb_geometry(
                     other => return Err(format!("GLB unsupported index componentType {other}")),
                 };
                 let iend = count.checked_mul(elem_sz).and_then(|n| ioff.checked_add(n));
-                if iend.is_none_or(|end| end > bin.len()) {
+                if iend.is_none_or(|end| end > idx_bin.len()) {
                     return Err("GLB indices buffer out of bounds".into());
                 }
                 if count > MAX_IMPORT_FACES * 3 + 3 {
@@ -1476,9 +1616,9 @@ pub(crate) fn read_glb_geometry(
                 for i in 0..count {
                     let o = ioff + i * elem_sz;
                     let ix = match ctype {
-                        5121 => bin[o] as usize,
-                        5123 => u16::from_le_bytes([bin[o], bin[o + 1]]) as usize,
-                        5125 => u32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]) as usize,
+                        5121 => idx_bin[o] as usize,
+                        5123 => u16::from_le_bytes([idx_bin[o], idx_bin[o + 1]]) as usize,
+                        5125 => u32::from_le_bytes([idx_bin[o], idx_bin[o + 1], idx_bin[o + 2], idx_bin[o + 3]]) as usize,
                         _ => 0,
                     };
                     if ix >= local_v.len() {
@@ -1839,17 +1979,75 @@ pub(crate) fn step_import_hint(ext: &str) -> Option<String> {
     ))
 }
 
-/// Import mesh bytes by format extension (`glb`, `obj`, `stl`) with optional `yup` override for `.glb`.
+/// Import a glTF 2.0 JSON (`.gltf`) mesh from bytes (with embedded `data:` URIs).
+pub fn read_gltf_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
+    read_gltf_bytes_with_opts(bytes, None)
+}
+
+/// Import a glTF 2.0 JSON (`.gltf`) mesh from bytes with an optional explicit `yup` axis override.
+pub fn read_gltf_bytes_with_opts(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+) -> Result<PolyMesh, String> {
+    read_gltf_with_warnings(bytes, None, yup_override, &mut GlbImportWarnings::default())
+}
+
+pub(crate) fn read_gltf_with_warnings(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    yup_override: Option<bool>,
+    warnings: &mut GlbImportWarnings,
+) -> Result<PolyMesh, String> {
+    read_gltf_geometry(bytes, base_dir, yup_override, false, None, warnings)?
+        .pop()
+        .map(|(_, _, mesh)| mesh)
+        .ok_or_else(|| "glTF contained no triangle meshes".into())
+}
+
+/// Read a glTF 2.0 JSON (`.gltf`) scene as named parts with ancestor group paths.
+pub fn read_gltf_parts_with_groups(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    yup_override: Option<bool>,
+) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    read_gltf_geometry(
+        bytes,
+        base_dir,
+        yup_override,
+        true,
+        None,
+        &mut GlbImportWarnings::default(),
+    )
+}
+
+/// Read a glTF 2.0 JSON (`.gltf`) file from disk as named parts with ancestor group paths,
+/// resolving external relative `.bin` buffers and images against the `.gltf` file's parent directory.
+pub fn read_gltf_parts_with_groups_file(
+    path: &Path,
+    yup_override: Option<bool>,
+) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    read_gltf_parts_with_groups(&bytes, path.parent(), yup_override)
+}
+
+pub use crate::formats::{read_3mf_bytes, read_3mf_parts, read_obj_parts, read_off_bytes, read_ply_bytes};
+
+/// Import mesh bytes by format extension (`glb`, `gltf`, `obj`, `stl`, `3mf`, `ply`, `off`)
+/// with optional `yup` override for `.glb`/`.gltf`.
 pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => read_glb_bytes_with_opts(bytes, yup),
+        "gltf" => read_gltf_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes(bytes),
         "stl" => read_stl_bytes(bytes),
+        "3mf" => read_3mf_bytes(bytes),
+        "ply" => read_ply_bytes(bytes),
+        "off" => read_off_bytes(bytes),
         other => {
-            let mut error = format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)");
-            if other == "3mf" {
-                error.push_str(". 3MF is export-only. To reload at the same scale, export .glb from the original model and use the same scene unit.");
-            } else if let Some(hint) = step_import_hint(other) {
+            let mut error = format!(
+                "unsupported import extension '.{other}' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off)"
+            );
+            if let Some(hint) = step_import_hint(other) {
                 error.push_str(&format!(". {hint}, then use load(\"part.glb\")"));
             }
             Err(error)
@@ -1857,22 +2055,26 @@ pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -
     }
 }
 
-/// Import mesh bytes by format extension (`glb`, `obj`, `stl`).
+/// Import mesh bytes by format extension (`glb`, `gltf`, `obj`, `stl`, `3mf`, `ply`, `off`).
 pub fn import_mesh_bytes(bytes: &[u8], ext: &str) -> Result<PolyMesh, String> {
     import_mesh_bytes_with_opts(bytes, ext, None)
 }
 
-/// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`) with optional `yup` override for `.glb`.
+/// Import mesh file from disk by extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`)
+/// with optional `yup` override for `.glb`/`.gltf`.
 pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh, String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if ext.eq_ignore_ascii_case("gltf") {
+        return read_gltf_with_warnings(&bytes, path.parent(), yup, &mut GlbImportWarnings::default());
+    }
     import_mesh_bytes_with_opts(&bytes, ext, yup)
 }
 
-/// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`).
+/// Import mesh file from disk by extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`).
 pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
     import_mesh_with_opts(path, None)
 }

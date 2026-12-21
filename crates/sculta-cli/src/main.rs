@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 mod camera;
+mod convert_cmd;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Write one line to stdout, returning `false` cleanly when a downstream pipe (`head`, `grep -q`, etc.) closes early.
-fn write_stdout_line(line: &str) -> bool {
+pub(crate) fn write_stdout_line(line: &str) -> bool {
     let mut out = io::stdout().lock();
     match writeln!(out, "{line}").and_then(|()| out.flush()) {
         Ok(()) => true,
@@ -39,7 +40,8 @@ fn command_usage(cmd: &str) -> Option<String> {
         "draw" => format!(
             "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
         ),
-        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
+        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off)>".into(),
+        "convert" => "[--from FMT] [--to FMT] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
@@ -50,7 +52,7 @@ fn command_usage(cmd: &str) -> Option<String> {
 fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
-    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "version"]
+    let usage = ["eval", "lint", "render", "draw", "inspect", "convert", "spec", "version"]
         .iter()
         .filter_map(|cmd| command_usage(cmd))
         .collect::<Vec<_>>()
@@ -80,6 +82,8 @@ fn print_help() {
          \n\
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
+           sculta convert part.3mf part.glb\n\
+           sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png\n\
            sculta spec --topic deform     # also: curves, uv, remesh, scene\n\
          \n\
          EXIT CODES:\n\
@@ -91,7 +95,7 @@ fn print_help() {
 }
 
 // A following flag cannot be an option value. Leave negative numbers and "-" alone.
-fn option_value(args: &[String], i: usize) -> Option<&str> {
+pub(crate) fn option_value(args: &[String], i: usize) -> Option<&str> {
     let value = args.get(i + 1)?;
     if value.starts_with("--") || matches!(value.as_bytes(), [b'-', c] if c.is_ascii_alphabetic()) {
         return None;
@@ -209,6 +213,10 @@ fn main() {
             }
             return;
         }
+        "convert" => {
+            convert_cmd::run(&args);
+            return;
+        }
         "inspect" => {
             let mut unit = Unit::default();
             let mut as_json = false;
@@ -255,32 +263,82 @@ fn main() {
                 }
             }
             let Some(path_str) = mesh_file else {
-                eprintln!("ERR: `sculta inspect` requires a mesh file (.glb, .obj, or .stl)");
+                eprintln!("ERR: `sculta inspect` requires a mesh file (.glb, .gltf, .obj, .stl, .3mf, .ply, or .off)");
                 process::exit(2);
             };
             let path = PathBuf::from(&path_str);
             let t0 = std::time::Instant::now();
             let mut scene = Scene::new();
             scene.unit = unit;
-            // A GLB with several nodes is welded node by node, as `eval --scene` wrote it, so two
-            // parts that touch do not share a vertex and each node is checked on its own.
-            let is_glb = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb"));
-            let loaded = match is_glb.then(|| scene.load_glb_parts(&path_str, yup)) {
-                Some(Ok(parts)) => {
-                    let mut parts = parts.into_iter();
-                    let (name, mut mesh) = parts.next().expect("successful GLB import has a mesh");
-                    let mut invs = Vec::new();
-                    if !parts.as_slice().is_empty() {
-                        invs.push((name, MeshInvariants::compute(&mesh)));
-                        for (name, part) in parts {
-                            invs.push((name, MeshInvariants::compute(&part)));
-                            mesh.append_mesh(&part);
-                        }
+            // Multi-part GLB/glTF/3MF/OBJ files are welded per part so touching parts keep
+            // separate vertices and each part is reported individually.
+            let ext_lower = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let collect_parts = |parts: Vec<(String, sculta_core::PolyMesh)>| {
+                let mut iter = parts.into_iter();
+                let (name, mut mesh) = iter.next().expect("successful multi-part import has a mesh");
+                let mut invs = Vec::new();
+                if !iter.as_slice().is_empty() {
+                    invs.push((name, MeshInvariants::compute(&mesh)));
+                    for (name, part) in iter {
+                        invs.push((name, MeshInvariants::compute(&part)));
+                        mesh.append_mesh(&part);
                     }
-                    Ok((mesh, invs))
                 }
-                // Helper-only GLBs have no visual nodes. Keep the original mesh import for them.
-                _ => scene.load_asset_mesh_with_opts(&path_str, yup).map(|mesh| (mesh, Vec::new())),
+                (mesh, invs)
+            };
+            let loaded = match ext_lower.as_str() {
+                "glb" => match scene.load_glb_parts(&path_str, yup) {
+                    Ok(parts) => Ok(collect_parts(parts)),
+                    // Helper-only GLBs have no visual nodes. Keep the original mesh import for them.
+                    Err(_) => scene
+                        .load_asset_mesh_with_opts(&path_str, yup)
+                        .map(|mesh| (mesh, Vec::new())),
+                },
+                "gltf" => match sculta_core::import::read_gltf_parts_with_groups_file(&path, yup) {
+                    Ok(parts) => {
+                        let scale = 1.0 / unit.meters_per_unit();
+                        let scaled = parts
+                            .into_iter()
+                            .map(|(n, _, mut m)| {
+                                if (scale - 1.0).abs() > 1e-12 {
+                                    m.scale(sculta_core::math::Vec3::new(scale, scale, scale));
+                                }
+                                (n, m)
+                            })
+                            .collect();
+                        Ok(collect_parts(scaled))
+                    }
+                    Err(_) => scene
+                        .load_asset_mesh_with_opts(&path_str, yup)
+                        .map(|mesh| (mesh, Vec::new())),
+                },
+                "3mf" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_3mf_parts(&bytes))
+                    .map(|(src_unit, parts)| {
+                        let scale = src_unit.meters_per_unit() / unit.meters_per_unit();
+                        let scaled = parts
+                            .into_iter()
+                            .map(|(n, mut m)| {
+                                if (scale - 1.0).abs() > 1e-12 {
+                                    m.scale(sculta_core::math::Vec3::new(scale, scale, scale));
+                                }
+                                (n, m)
+                            })
+                            .collect();
+                        collect_parts(scaled)
+                    }),
+                "obj" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_obj_parts(&bytes))
+                    .map(collect_parts),
+                _ => scene
+                    .load_asset_mesh_with_opts(&path_str, yup)
+                    .map(|mesh| (mesh, Vec::new())),
             };
             match loaded {
                 Ok((mesh, part_invs)) => {

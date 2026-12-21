@@ -350,7 +350,10 @@ fn pipe_load_of_a_step_file_names_the_sculta_cad_import() {
         std::fs::write(&path, "ISO-10303-21;\nEND-ISO-10303-21;\n").expect("write the STEP file");
         let e = pipe_err(&format!("p = load({:?})", path.to_string_lossy()));
         let _ = std::fs::remove_file(&path);
-        assert!(e.contains("(supported: .glb, .obj, .stl)"), "{e}");
+        assert!(
+            e.contains("(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off)"),
+            "{e}"
+        );
         assert!(e.contains("sculta-cad import-step"), "{e}");
     }
 }

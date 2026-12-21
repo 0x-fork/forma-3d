@@ -287,7 +287,7 @@ pub fn write_glb_bytes_opts_named(
     add_glb_provenance(&glb, opts.unit, &[])
 }
 
-/// Export by extension string into memory bytes; `.glb` honours `opts.settings` (pivot, smoothing).
+/// Export by extension string into memory bytes; `.glb` and `.gltf` honour `opts.settings` (pivot, smoothing).
 pub fn export_mesh_bytes_opts(
     mesh: &PolyMesh,
     ext: &str,
@@ -295,6 +295,7 @@ pub fn export_mesh_bytes_opts(
 ) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => write_glb_bytes_opts(mesh, opts),
+        "gltf" => crate::export::glb_to_gltf_bytes(&write_glb_bytes_opts(mesh, opts)?),
         _ => export_mesh_bytes_with_unit(mesh, ext, opts.unit),
     }
 }
@@ -324,6 +325,11 @@ pub fn export_mesh_with_options_named(
         "glb" => {
             let bytes = write_glb_bytes_opts_named(mesh, opts, name)?;
             std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "gltf" => {
+            let glb = write_glb_bytes_opts_named(mesh, opts, name)?;
+            let gltf = crate::export::glb_to_gltf_bytes(&glb)?;
+            std::fs::write(path, gltf).map_err(|e| format!("create {}: {e}", path.display()))
         }
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => crate::export::write_blend_from_glb_bytes(&write_glb_bytes_opts_named(mesh, opts, name)?, path),

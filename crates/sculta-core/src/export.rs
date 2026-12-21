@@ -2997,9 +2997,6 @@ const EXPORT_ROUTES: &[(&str, &str)] = &[
     ("blend", "glb"),
     ("dae", "glb"),
     ("fbx", "glb"),
-    ("gltf", "glb"),
-    ("off", "obj"),
-    ("ply", "stl"),
     ("usd", "glb"),
     ("usdz", "glb"),
     ("vrml", "glb"),
@@ -3046,8 +3043,45 @@ fn one_edit_apart(a: &str, b: &str) -> bool {
     }
 }
 
-/// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes,
-/// treating model coordinates as metres.
+pub use crate::formats::{
+    glb_to_gltf_bytes, write_off_bytes, write_ply_ascii_bytes, write_ply_bytes,
+};
+
+/// Export a `PolyMesh` to self-contained glTF 2.0 JSON (`.gltf`) bytes with embedded base64 buffer.
+pub fn write_gltf_bytes_with_unit(
+    mesh: &PolyMesh,
+    yup: bool,
+    unit: Unit,
+) -> Result<Vec<u8>, String> {
+    let glb = write_glb_bytes_with_unit(mesh, yup, unit)?;
+    glb_to_gltf_bytes(&glb)
+}
+
+/// Export a `PolyMesh` to a self-contained glTF 2.0 JSON (`.gltf`) file.
+pub fn write_gltf_with_unit(
+    mesh: &PolyMesh,
+    path: &Path,
+    yup: bool,
+    unit: Unit,
+) -> Result<(), String> {
+    let bytes = write_gltf_bytes_with_unit(mesh, yup, unit)?;
+    std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+/// Export a `PolyMesh` to a binary little-endian Stanford `.ply` file.
+pub fn write_ply(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+    let bytes = write_ply_bytes(mesh)?;
+    std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+/// Export a `PolyMesh` to a Geomview `.off` file.
+pub fn write_off(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
+    let bytes = write_off_bytes(mesh)?;
+    std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+/// Export by extension string (`glb`, `gltf`, `obj`, `stl`, `3mf`, `ply`, `off`, `step`, `stp`)
+/// into memory bytes, treating model coordinates as metres.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
     export_mesh_bytes_with_unit(mesh, ext, Unit::Meter)
 }
@@ -3055,8 +3089,8 @@ pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> 
 /// Export by extension string into memory bytes for a model authored in `unit`.
 ///
 /// - `3mf` / `step` / `stp`: coordinates are kept in model units and the unit is declared in the file.
-/// - `glb`: glTF is defined in metres, so positions are scaled from `unit` to metres.
-/// - `obj` / `stl`: no unit field exists; coordinates are written in model units (slicers read STL as mm).
+/// - `glb` / `gltf`: glTF is defined in metres, so positions are scaled from `unit` to metres.
+/// - `obj` / `stl` / `ply` / `off`: no unit field exists; coordinates are written in model units.
 pub fn export_mesh_bytes_with_unit(
     mesh: &PolyMesh,
     ext: &str,
@@ -3064,14 +3098,17 @@ pub fn export_mesh_bytes_with_unit(
 ) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => write_glb_bytes_with_unit(mesh, true, unit),
+        "gltf" => write_gltf_bytes_with_unit(mesh, true, unit),
         "obj" => write_obj_bytes(mesh),
         "stl" => write_stl_binary_bytes(mesh),
         "3mf" => write_3mf_bytes_with_unit(mesh, unit),
+        "ply" => write_ply_bytes(mesh),
+        "off" => write_off_bytes(mesh),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
         other => Err(unsupported_export_extension(
             "export",
             other,
-            &["glb", "obj", "stl", "3mf", "step", "stp"],
+            &["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "step", "stp"],
         )),
     }
 }
@@ -3246,13 +3283,13 @@ pub(crate) fn write_named_blend_with_unit(
 }
 
 const MESH_FILE_FORMATS: &[&str] = &[
-    "glb", "obj", "stl", "3mf", "step", "stp",
+    "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "step", "stp",
     #[cfg(not(target_arch = "wasm32"))]
     "blend",
 ];
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCENE_FILE_FORMATS: &[&str] = &[
-    "glb", "blend", "obj", "3mf", "stl", "step", "stp", "png", "svg",
+    "glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "step", "stp", "png", "svg",
 ];
 
 /// Check a native mesh or scene file extension without opening the output path.
@@ -3296,9 +3333,16 @@ pub(crate) fn export_mesh_with_name(
         .unwrap_or_default();
     match ext.as_str() {
         "glb" => write_named_glb(mesh, path, true, unit, name),
+        "gltf" => {
+            let glb = write_named_glb_bytes(mesh, true, unit, name)?;
+            let gltf = glb_to_gltf_bytes(&glb)?;
+            std::fs::write(path, gltf).map_err(|e| format!("create {}: {e}", path.display()))
+        }
         "obj" => write_obj(mesh, path),
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf_with_unit(mesh, path, unit),
+        "ply" => write_ply(mesh, path),
+        "off" => write_off(mesh, path),
         "step" | "stp" => write_step_with_unit(mesh, path, unit),
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => write_named_blend_with_unit(mesh, path, unit, name),

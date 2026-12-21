@@ -15,11 +15,14 @@ pub mod boolean;
 #[doc(hidden)]
 pub mod bvh4;
 mod cdt;
+pub(crate) mod codecs;
+pub mod convert;
 pub mod curves;
 pub mod deform;
 pub mod export;
 pub mod export_opts;
 pub mod features;
+pub(crate) mod formats;
 pub mod fs_roots;
 pub mod import;
 pub mod instancing;
@@ -40,6 +43,10 @@ pub mod uv;
 pub mod uv_policy;
 
 pub use analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
+pub use convert::{
+    convert_bytes, convert_file, ConvertError, ConvertOptions, ConvertReport, Format, PartMode,
+    UpAxis,
+};
 pub use export_opts::{ExportSettings, GlbOptions};
 pub use features::{CylindricalFeature, MeshFeatures, PlanarRegion, WallThicknessReport};
 pub use invariants::{LintFinding, LintOptions, LintProfile, LintReport, LintSeverity, MeshInvariants};

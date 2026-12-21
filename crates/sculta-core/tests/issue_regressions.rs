@@ -1303,9 +1303,11 @@ fn issue_474_unsupported_mesh_exports_name_the_supported_route() {
         );
     }
 
-    // A sibling glTF spelling goes to the same binary container.
-    let err = export_mesh_bytes(&mesh, "gltf").unwrap_err();
+    // Unsupported sibling formats still name their closest supported target.
+    let err = export_mesh_bytes(&mesh, "dae").unwrap_err();
     assert!(err.contains("Closest supported format is .glb"), "{err}");
+    let err = export_mesh_bytes(&mesh, "amf").unwrap_err();
+    assert!(err.contains("Closest supported format is .3mf"), "{err}");
 
     // A single typo has a useful route. "stx" is equally close to STL and STP.
     for (ext, target) in [("stepp", ".step"), ("glx", ".glb"), ("ob", ".obj")] {
@@ -1318,7 +1320,7 @@ fn issue_474_unsupported_mesh_exports_name_the_supported_route() {
     }
 
     // Every supported format still writes, and extensions stay case-insensitive.
-    for ext in ["glb", "GLB", "obj", "Obj", "stl", "3mf", "step", "stp"] {
+    for ext in ["glb", "GLB", "gltf", "GLTF", "obj", "Obj", "stl", "3mf", "ply", "off", "step", "stp"] {
         let bytes = export_mesh_bytes(&mesh, ext).unwrap_or_else(|e| panic!("{ext}: {e}"));
         assert!(!bytes.is_empty(), "{ext}");
     }
@@ -1348,12 +1350,12 @@ fn issue_474_unsupported_scene_exports_name_the_supported_route() {
 
     let path = std::env::temp_dir().join(format!("sculta-474-scene-{}.fbx", std::process::id()));
     let err = scene.export_scene_path(&path).unwrap_err().to_string();
-    assert!(err.contains("supported: .glb, .blend"), "{err}");
+    assert!(err.contains("supported: .glb, .gltf, .blend"), "{err}");
     assert!(err.contains("Closest supported format is .glb"), "{err}");
     assert!(err.contains("Blender"), "{err}");
 
     // Every supported scene format still writes, and extensions stay case-insensitive.
-    for ext in ["glb", "GLB", "obj", "stl", "3mf", "step", "stp", "png", "svg"] {
+    for ext in ["glb", "GLB", "gltf", "obj", "stl", "3mf", "ply", "off", "step", "stp", "png", "svg"] {
         let bytes = scene.export_scene_bytes(ext).unwrap_or_else(|e| panic!("{ext}: {e}"));
         assert!(!bytes.is_empty(), "{ext}");
     }
