@@ -275,8 +275,179 @@ struct PackedGlbPrim {
     tangents: Vec<[f32; 4]>,
     colors: Vec<[u16; 4]>,
     indices: Vec<u32>,
+    tri_surfaces: Vec<Option<crate::analytic::SurfaceRef>>,
+    quad_tri_starts: Vec<u32>,
     bmin: [f32; 3],
     bmax: [f32; 3],
+}
+
+fn build_glb_topology_extras(
+    mesh: &PolyMesh,
+    prims: &[PackedGlbPrim],
+    yup: bool,
+    scale: f64,
+) -> (Option<serde_json::Value>, Vec<Option<serde_json::Value>>) {
+    use crate::analytic::AnalyticSurface;
+    use std::collections::HashMap;
+
+    let conv_pt = |p: Vec3| -> [f64; 3] {
+        let sp = p * scale;
+        if yup {
+            [sp.x, sp.z, -sp.y]
+        } else {
+            [sp.x, sp.y, sp.z]
+        }
+    };
+    let conv_dir = |d: Vec3| -> [f64; 3] {
+        let u = d.normalized();
+        if yup {
+            [u.x, u.z, -u.y]
+        } else {
+            [u.x, u.y, u.z]
+        }
+    };
+
+    let mut surf_remap: HashMap<u32, i32> = HashMap::new();
+    let mut surf_json: Vec<serde_json::Value> = Vec::new();
+    for p in prims {
+        for sr in p.tri_surfaces.iter().flatten() {
+            if surf_remap.contains_key(&sr.id) {
+                continue;
+            }
+            let Some(surf) = mesh.surfaces.get(sr.id as usize) else {
+                continue;
+            };
+            if !surf.is_valid() {
+                continue;
+            }
+            let val = match *surf {
+                AnalyticSurface::Plane {
+                    origin,
+                    normal,
+                    ref_dir,
+                } => serde_json::json!({
+                    "k": "plane",
+                    "o": conv_pt(origin),
+                    "n": conv_dir(normal),
+                    "x": conv_dir(ref_dir),
+                }),
+                AnalyticSurface::Cylinder {
+                    origin,
+                    axis,
+                    ref_dir,
+                    radius,
+                } => serde_json::json!({
+                    "k": "cyl",
+                    "o": conv_pt(origin),
+                    "a": conv_dir(axis),
+                    "x": conv_dir(ref_dir),
+                    "r": radius * scale,
+                }),
+                AnalyticSurface::Cone {
+                    origin,
+                    axis,
+                    ref_dir,
+                    base_radius,
+                    semi_angle,
+                } => serde_json::json!({
+                    "k": "cone",
+                    "o": conv_pt(origin),
+                    "a": conv_dir(axis),
+                    "x": conv_dir(ref_dir),
+                    "r": base_radius * scale,
+                    "sa": semi_angle,
+                }),
+                AnalyticSurface::Sphere {
+                    center,
+                    axis,
+                    ref_dir,
+                    radius,
+                } => serde_json::json!({
+                    "k": "sphere",
+                    "c": conv_pt(center),
+                    "a": conv_dir(axis),
+                    "x": conv_dir(ref_dir),
+                    "r": radius * scale,
+                }),
+                AnalyticSurface::Torus {
+                    center,
+                    axis,
+                    ref_dir,
+                    major_radius,
+                    minor_radius,
+                } => serde_json::json!({
+                    "k": "torus",
+                    "c": conv_pt(center),
+                    "a": conv_dir(axis),
+                    "x": conv_dir(ref_dir),
+                    "r": major_radius * scale,
+                    "r2": minor_radius * scale,
+                }),
+            };
+            let next_code = (surf_json.len() as i32) + 1;
+            surf_json.push(val);
+            surf_remap.insert(sr.id, next_code);
+        }
+    }
+
+    let mesh_extras = if surf_json.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({ "sculta_surfaces": surf_json }))
+    };
+
+    let mut prim_extras = Vec::with_capacity(prims.len());
+    for p in prims {
+        let mut obj = serde_json::Map::new();
+        if !surf_remap.is_empty() && !p.tri_surfaces.is_empty() {
+            let mut rle: Vec<[i32; 2]> = Vec::new();
+            let mut any_nonzero = false;
+            for sr_opt in &p.tri_surfaces {
+                let code = match sr_opt {
+                    Some(sr) => surf_remap
+                        .get(&sr.id)
+                        .copied()
+                        .map(|c| if sr.same_sense { c } else { -c })
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                if code != 0 {
+                    any_nonzero = true;
+                }
+                if let Some(last) = rle.last_mut().filter(|last| last[1] == code) {
+                    last[0] += 1;
+                } else {
+                    rle.push([1, code]);
+                }
+            }
+            if any_nonzero {
+                obj.insert("sculta_tri_surfaces".to_string(), serde_json::json!(rle));
+            }
+        }
+
+        if !p.quad_tri_starts.is_empty() {
+            let mut quad_runs: Vec<[u32; 2]> = Vec::new();
+            for &start in &p.quad_tri_starts {
+                if let Some(last) = quad_runs
+                    .last_mut()
+                    .filter(|last| last[0] + last[1] * 2 == start)
+                {
+                    last[1] += 1;
+                } else {
+                    quad_runs.push([start, 1]);
+                }
+            }
+            obj.insert("quad_tris".to_string(), serde_json::json!(quad_runs));
+        }
+
+        if obj.is_empty() {
+            prim_extras.push(None);
+        } else {
+            prim_extras.push(Some(serde_json::Value::Object(obj)));
+        }
+    }
+
+    (mesh_extras, prim_extras)
 }
 
 #[inline]
@@ -565,6 +736,8 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
         uvs: Vec<[f32; 2]>,
         colors: Vec<[u16; 4]>,
         indices: Vec<u32>,
+        tri_surfaces: Vec<Option<crate::analytic::SurfaceRef>>,
+        quad_tri_starts: Vec<u32>,
         bmin: [f32; 3],
         bmax: [f32; 3],
         keys: Vec<WeldKey>,
@@ -590,6 +763,8 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     Vec::new()
                 },
                 indices: Vec::with_capacity(nf * 6),
+                tri_surfaces: Vec::with_capacity(nf * 2),
+                quad_tri_starts: Vec::with_capacity(nf),
                 bmin: [f32::INFINITY; 3],
                 bmax: [f32::NEG_INFINITY; 3],
                 keys: Vec::with_capacity(v_est),
@@ -637,8 +812,17 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
         let has_face_uvs = f.uvs.len() == f.verts.len();
         let has_face_colors = f.colors.len() == f.verts.len();
         let cn = &corner_normals_flat[corner_offsets[fi]..corner_offsets[fi + 1]];
+        let face_surf = f.surface.filter(|sr| {
+            mesh.surfaces
+                .get(sr.id as usize)
+                .is_some_and(crate::analytic::AnalyticSurface::is_valid)
+        });
+        let tri_corners = mesh.triangulate_face_corners(fi);
+        let is_quad_face = f.verts.len() == 4 && tri_corners.len() == 2;
+        let prim_tri_before = (grp.indices.len() / 3) as u32;
+        let mut emitted_for_face = 0u32;
 
-        for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+        for [ca, cb, cc] in tri_corners {
             let va = mesh.verts[f.verts[ca]];
             let vb = mesh.verts[f.verts[cb]];
             let vc = mesh.verts[f.verts[cc]];
@@ -766,7 +950,12 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             }
             if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
                 grp.indices.extend_from_slice(&tri_idx);
+                grp.tri_surfaces.push(face_surf);
+                emitted_for_face += 1;
             }
+        }
+        if is_quad_face && emitted_for_face == 2 {
+            grp.quad_tri_starts.push(prim_tri_before);
         }
     }
 
@@ -788,6 +977,8 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                 tangents,
                 colors: g.colors,
                 indices: g.indices,
+                tri_surfaces: g.tri_surfaces,
+                quad_tri_starts: g.quad_tri_starts,
                 bmin: g.bmin,
                 bmax: g.bmax,
             }
@@ -818,10 +1009,12 @@ pub(crate) fn write_named_glb_bytes(
     name: &str,
 ) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
-    let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit());
+    let scale = unit.meters_per_unit();
+    let prims = pack_glb_primitives(mesh, yup, scale);
     if prims.is_empty() {
         return Err("cannot export empty mesh to GLB".into());
     }
+    let (mesh_extras, prim_extras) = build_glb_topology_extras(mesh, &prims, yup, scale);
 
     let est_bytes: usize = prims
         .iter()
@@ -1006,17 +1199,26 @@ pub(crate) fn write_named_glb_bytes(
             attrs.push_str(&format!(r#","COLOR_0":{col_acc}"#));
         }
         attrs.push('}');
+        let p_ext = match prim_extras.get(k).and_then(Option::as_ref) {
+            Some(ex) => format!(r#","extras":{ex}"#),
+            None => String::new(),
+        };
         if has_mats {
             prims_json.push_str(&format!(
-                r#"{{"attributes":{attrs},"indices":{idx_acc},"material":{},"mode":4}}"#,
+                r#"{{"attributes":{attrs},"indices":{idx_acc},"material":{},"mode":4{p_ext}}}"#,
                 p.gid
             ));
         } else {
             prims_json.push_str(&format!(
-                r#"{{"attributes":{attrs},"indices":{idx_acc},"mode":4}}"#,
+                r#"{{"attributes":{attrs},"indices":{idx_acc},"mode":4{p_ext}}}"#,
             ));
         }
     }
+
+    let mesh_ext = match mesh_extras {
+        Some(ref ex) => format!(r#","extras":{ex}"#),
+        None => String::new(),
+    };
 
     let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
     let mut textures = GlbTextures::default();
@@ -1086,7 +1288,7 @@ pub(crate) fn write_named_glb_bytes(
         )
     };
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"sculta-core 0.4","extras":{{"sculta_yup":{}{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{name_json}{}}}],"meshes":[{{"name":{name_json},"primitives":[{}]}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        r#"{{"asset":{{"version":"2.0","generator":"sculta-core 0.4","extras":{{"sculta_yup":{}{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{name_json}{}}}],"meshes":[{{"name":{name_json},"primitives":[{}]{mesh_ext}}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
         yup_flag,
         asset_decals_json,
         node_extras_json,
@@ -1235,9 +1437,10 @@ pub(crate) fn write_grouped_scene_glb(
         if packed.is_empty() {
             continue;
         }
+        let (mesh_extras, prim_extras) = build_glb_topology_extras(mesh, &packed, opts.yup, k);
 
         let mut prims: Vec<serde_json::Value> = Vec::with_capacity(packed.len());
-        for p in &packed {
+        for (p_idx, p) in packed.iter().enumerate() {
             while (bin.len() & 3) != 0 {
                 bin.push(0);
             }
@@ -1350,6 +1553,9 @@ pub(crate) fn write_grouped_scene_glb(
                 });
                 prim["material"] = serde_json::json!(mslot);
             }
+            if let Some(Some(pe)) = prim_extras.get(p_idx) {
+                prim["extras"] = pe.clone();
+            }
             prims.push(prim);
         }
 
@@ -1358,7 +1564,11 @@ pub(crate) fn write_grouped_scene_glb(
             .map(|&ii| instances[ii].name)
             .unwrap_or("mesh");
         let mid = gltf_meshes.len();
-        gltf_meshes.push(serde_json::json!({"name": mesh_name, "primitives": prims}));
+        let mut mesh_obj = serde_json::json!({"name": mesh_name, "primitives": prims});
+        if let Some(me) = mesh_extras {
+            mesh_obj["extras"] = me;
+        }
+        gltf_meshes.push(mesh_obj);
         proto_to_gltf_mesh[pi] = Some(mid);
     }
 

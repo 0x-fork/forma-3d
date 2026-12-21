@@ -273,6 +273,247 @@ fn mat4_transform_pt(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
     )
 }
 
+fn mat4_transform_dir(m: &[[f64; 4]; 4], d: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0][0] * d.x + m[0][1] * d.y + m[0][2] * d.z,
+        m[1][0] * d.x + m[1][1] * d.y + m[1][2] * d.z,
+        m[2][0] * d.x + m[2][1] * d.y + m[2][2] * d.z,
+    )
+}
+
+fn parse_glb_vec3(v: Option<&Value>) -> Option<Vec3> {
+    let arr = v?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let z = arr[2].as_f64()?;
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        Some(Vec3::new(x, y, z))
+    } else {
+        None
+    }
+}
+
+fn parse_glb_sculta_surfaces(
+    mobj: &Value,
+    world_m: &[[f64; 4]; 4],
+    convert_yup: bool,
+) -> Vec<Option<crate::analytic::AnalyticSurface>> {
+    use crate::analytic::{ortho_ref_dir, AnalyticSurface};
+
+    let Some(arr) = mobj
+        .get("extras")
+        .and_then(|e| e.get("sculta_surfaces"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let to_zup = |v: Vec3| -> Vec3 {
+        if convert_yup {
+            Vec3::new(v.x, -v.z, v.y)
+        } else {
+            v
+        }
+    };
+
+    let c0 = Vec3::new(world_m[0][0], world_m[1][0], world_m[2][0]);
+    let c1 = Vec3::new(world_m[0][1], world_m[1][1], world_m[2][1]);
+    let c2 = Vec3::new(world_m[0][2], world_m[1][2], world_m[2][2]);
+    let s0 = c0.len();
+    let s1 = c1.len();
+    let s2 = c2.len();
+    let det3 = mat4_det3(world_m);
+    let is_invertible = det3.abs() > 1e-18;
+    let is_uniform_ortho = is_invertible
+        && s0 > 1e-9
+        && (s1 - s0).abs() <= 1e-4 * s0
+        && (s2 - s0).abs() <= 1e-4 * s0
+        && c0.dot(c1).abs() <= 1e-4 * s0 * s1
+        && c0.dot(c2).abs() <= 1e-4 * s0 * s2
+        && c1.dot(c2).abs() <= 1e-4 * s1 * s2;
+    let uniform_scale = (s0 + s1 + s2) / 3.0;
+    let det_sign = if det3 < 0.0 { -1.0 } else { 1.0 };
+
+    let cof = [
+        [
+            world_m[1][1] * world_m[2][2] - world_m[1][2] * world_m[2][1],
+            world_m[1][2] * world_m[2][0] - world_m[1][0] * world_m[2][2],
+            world_m[1][0] * world_m[2][1] - world_m[1][1] * world_m[2][0],
+        ],
+        [
+            world_m[0][2] * world_m[2][1] - world_m[0][1] * world_m[2][2],
+            world_m[0][0] * world_m[2][2] - world_m[0][2] * world_m[2][0],
+            world_m[0][1] * world_m[2][0] - world_m[0][0] * world_m[2][1],
+        ],
+        [
+            world_m[0][1] * world_m[1][2] - world_m[0][2] * world_m[1][1],
+            world_m[0][2] * world_m[1][0] - world_m[0][0] * world_m[1][2],
+            world_m[0][0] * world_m[1][1] - world_m[0][1] * world_m[1][0],
+        ],
+    ];
+
+    let xform_pt = |p: Vec3| -> Vec3 { to_zup(mat4_transform_pt(world_m, p)) };
+    let xform_dir = |d: Vec3| -> Option<Vec3> {
+        let w = to_zup(mat4_transform_dir(world_m, d));
+        if w.len_sq() > 1e-18 {
+            Some(w.normalized())
+        } else {
+            None
+        }
+    };
+
+    arr.iter()
+        .take(65_536)
+        .map(|item| {
+            if !is_invertible {
+                return None;
+            }
+            let kind = item.get("k")?.as_str()?;
+            let surf = match kind {
+                "plane" => {
+                    let o = xform_pt(parse_glb_vec3(item.get("o"))?);
+                    let nl = parse_glb_vec3(item.get("n"))?;
+                    let nw = Vec3::new(
+                        cof[0][0] * nl.x + cof[0][1] * nl.y + cof[0][2] * nl.z,
+                        cof[1][0] * nl.x + cof[1][1] * nl.y + cof[1][2] * nl.z,
+                        cof[2][0] * nl.x + cof[2][1] * nl.y + cof[2][2] * nl.z,
+                    ) * det_sign;
+                    let nz = to_zup(nw);
+                    if nz.len_sq() <= 1e-18 {
+                        return None;
+                    }
+                    let n = nz.normalized();
+                    let rx = parse_glb_vec3(item.get("x")).and_then(xform_dir);
+                    AnalyticSurface::Plane {
+                        origin: o,
+                        normal: n,
+                        ref_dir: ortho_ref_dir(n, rx),
+                    }
+                }
+                "cyl" if is_uniform_ortho => {
+                    let o = xform_pt(parse_glb_vec3(item.get("o"))?);
+                    let a = xform_dir(parse_glb_vec3(item.get("a"))?)?;
+                    let rx = parse_glb_vec3(item.get("x")).and_then(xform_dir);
+                    let r = item.get("r")?.as_f64()? * uniform_scale;
+                    AnalyticSurface::Cylinder {
+                        origin: o,
+                        axis: a,
+                        ref_dir: ortho_ref_dir(a, rx),
+                        radius: r,
+                    }
+                }
+                "cone" if is_uniform_ortho => {
+                    let o = xform_pt(parse_glb_vec3(item.get("o"))?);
+                    let a = xform_dir(parse_glb_vec3(item.get("a"))?)?;
+                    let rx = parse_glb_vec3(item.get("x")).and_then(xform_dir);
+                    let r = item.get("r")?.as_f64()? * uniform_scale;
+                    let sa = item.get("sa")?.as_f64()?;
+                    AnalyticSurface::Cone {
+                        origin: o,
+                        axis: a,
+                        ref_dir: ortho_ref_dir(a, rx),
+                        base_radius: r,
+                        semi_angle: sa,
+                    }
+                }
+                "sphere" if is_uniform_ortho => {
+                    let c = xform_pt(parse_glb_vec3(item.get("c"))?);
+                    let a = parse_glb_vec3(item.get("a"))
+                        .and_then(xform_dir)
+                        .unwrap_or(Vec3::Z);
+                    let rx = parse_glb_vec3(item.get("x")).and_then(xform_dir);
+                    let r = item.get("r")?.as_f64()? * uniform_scale;
+                    AnalyticSurface::Sphere {
+                        center: c,
+                        axis: a,
+                        ref_dir: ortho_ref_dir(a, rx),
+                        radius: r,
+                    }
+                }
+                "torus" if is_uniform_ortho => {
+                    let c = xform_pt(parse_glb_vec3(item.get("c"))?);
+                    let a = xform_dir(parse_glb_vec3(item.get("a"))?)?;
+                    let rx = parse_glb_vec3(item.get("x")).and_then(xform_dir);
+                    let r = item.get("r")?.as_f64()? * uniform_scale;
+                    let r2 = item.get("r2")?.as_f64()? * uniform_scale;
+                    AnalyticSurface::Torus {
+                        center: c,
+                        axis: a,
+                        ref_dir: ortho_ref_dir(a, rx),
+                        major_radius: r,
+                        minor_radius: r2,
+                    }
+                }
+                _ => return None,
+            };
+            surf.is_valid().then_some(surf)
+        })
+        .collect()
+}
+
+fn merge_glb_quad_tris(
+    verts: &[Vec3],
+    local_uvs: Option<&[[f32; 2]]>,
+    t0: [usize; 3],
+    c0: [usize; 3],
+    t1: [usize; 3],
+    c1: [usize; 3],
+) -> Option<([usize; 4], [usize; 4])> {
+    for k0 in 0..3 {
+        let a = t0[k0];
+        let b = t0[(k0 + 1) % 3];
+        let c = t0[(k0 + 2) % 3];
+        for k1 in 0..3 {
+            if t1[k1] == b && t1[(k1 + 1) % 3] == a {
+                let d = t1[(k1 + 2) % 3];
+                if c == d || a == b || a == c || b == c || a == d || b == d {
+                    return None;
+                }
+                if let Some(uvs) = local_uvs {
+                    let uva0 = uvs[c0[k0]];
+                    let uva1 = uvs[c1[(k1 + 1) % 3]];
+                    let uvb0 = uvs[c0[(k0 + 1) % 3]];
+                    let uvb1 = uvs[c1[k1]];
+                    if (uva0[0] - uva1[0]).abs() > 1e-6
+                        || (uva0[1] - uva1[1]).abs() > 1e-6
+                        || (uvb0[0] - uvb1[0]).abs() > 1e-6
+                        || (uvb0[1] - uvb1[1]).abs() > 1e-6
+                    {
+                        return None;
+                    }
+                }
+                let pa = verts[a];
+                let pb = verts[b];
+                let pc = verts[c];
+                let pd = verts[d];
+                let n0 = (pb - pa).cross(pc - pa);
+                let n1 = (pa - pb).cross(pd - pb);
+                let nq = n0 + n1;
+                if n0.len_sq() <= 1e-24 || n1.len_sq() <= 1e-24 || nq.len_sq() <= 1e-24 {
+                    return None;
+                }
+                let alt0 = (pd - pa).cross(pc - pa);
+                let alt1 = (pc - pb).cross(pd - pb);
+                if alt0.dot(nq) <= 0.0 || alt1.dot(nq) <= 0.0 {
+                    return None;
+                }
+                let qv = [a, d, b, c];
+                let qc = [
+                    c0[k0],
+                    c1[(k1 + 2) % 3],
+                    c0[(k0 + 1) % 3],
+                    c0[(k0 + 2) % 3],
+                ];
+                return Some((qv, qc));
+            }
+        }
+    }
+    None
+}
+
 fn mat4_det3(m: &[[f64; 4]; 4]) -> f64 {
     m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
@@ -940,6 +1181,8 @@ pub(crate) fn read_glb_geometry(
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
         let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
         let flip_winding = mat4_det3(&world_m) < 0.0;
+        let parsed_surfs = parse_glb_sculta_surfaces(mobj, &world_m, convert_yup);
+        let mut surf_id_map: Vec<Option<u32>> = vec![None; parsed_surfs.len()];
         for prim in prims {
             // TRIANGLES (default) or TRIANGLE_STRIP.
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
@@ -1250,27 +1493,216 @@ pub(crate) fn read_glb_geometry(
 
             // Strip parity advances even across degenerate connector triangles.
             let stride = if mode == 5 { 1 } else { 3 };
-            for (i, tri_local) in local_indices.windows(3).step_by(stride).enumerate() {
-                if face_count >= MAX_IMPORT_FACES {
-                    return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+            let num_raw_tris = if mode == 5 {
+                local_indices.len().saturating_sub(2)
+            } else {
+                local_indices.len() / 3
+            };
+            let prim_extras = prim.get("extras");
+            let mut tri_surfs: Vec<Option<crate::analytic::SurfaceRef>> = Vec::new();
+            if mode == 4 && !parsed_surfs.is_empty() {
+                if let Some(rle_arr) = prim_extras
+                    .and_then(|e| e.get("sculta_tri_surfaces"))
+                    .and_then(Value::as_array)
+                {
+                    tri_surfs.reserve(num_raw_tris);
+                    for pair in rle_arr {
+                        if tri_surfs.len() >= num_raw_tris {
+                            break;
+                        }
+                        let Some(pair_arr) = pair.as_array().filter(|a| a.len() >= 2) else {
+                            continue;
+                        };
+                        let run = pair_arr[0]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(0)
+                            .min(num_raw_tris - tri_surfs.len());
+                        let code = pair_arr[1].as_i64().unwrap_or(0);
+                        let sr_opt = if code != 0 {
+                            let same_sense = code > 0;
+                            let idx = (code.unsigned_abs() as usize).saturating_sub(1);
+                            if idx < parsed_surfs.len() {
+                                let sid = match surf_id_map[idx] {
+                                    Some(existing) => Some(existing),
+                                    None => parsed_surfs[idx].map(|s| {
+                                        let id = out.add_surface(s);
+                                        surf_id_map[idx] = Some(id);
+                                        id
+                                    }),
+                                };
+                                sid.map(|id| crate::analytic::SurfaceRef::new(id, same_sense))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        tri_surfs.extend(std::iter::repeat_n(sr_opt, run));
+                    }
                 }
-                let tri = [local_v[tri_local[0]], local_v[tri_local[1]], local_v[tri_local[2]]];
-                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    let (ordered, col_ord) = if flip_winding ^ (mode == 5 && i % 2 != 0) {
-                        ([tri[0], tri[2], tri[1]], [tri_local[0], tri_local[2], tri_local[1]])
+            }
+
+            let mut quad_partner: Vec<usize> = Vec::new();
+            if mode == 4 {
+                if let Some(qruns) = prim_extras
+                    .and_then(|e| e.get("quad_tris"))
+                    .and_then(Value::as_array)
+                {
+                    quad_partner.resize(num_raw_tris, usize::MAX);
+                    for run in qruns {
+                        let Some(ra) = run.as_array().filter(|a| a.len() >= 2) else {
+                            continue;
+                        };
+                        let Some(start) = ra[0].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                            continue;
+                        };
+                        let Some(cnt) = ra[1].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                            continue;
+                        };
+                        for q in 0..cnt {
+                            let Some(t0) = start.checked_add(q.saturating_mul(2)) else {
+                                break;
+                            };
+                            let t1 = t0 + 1;
+                            if t1 >= num_raw_tris {
+                                break;
+                            }
+                            if quad_partner[t0] == usize::MAX && quad_partner[t1] == usize::MAX {
+                                quad_partner[t0] = t1;
+                                quad_partner[t1] = t0;
+                            }
+                        }
+                    }
+                }
+                if let Some(qpairs) = prim_extras
+                    .and_then(|e| e.get("quad_pairs"))
+                    .and_then(Value::as_array)
+                {
+                    if quad_partner.is_empty() {
+                        quad_partner.resize(num_raw_tris, usize::MAX);
+                    }
+                    for pair in qpairs {
+                        let Some(pa) = pair.as_array().filter(|a| a.len() >= 2) else {
+                            continue;
+                        };
+                        let Some(t0) = pa[0].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                            continue;
+                        };
+                        let Some(t1) = pa[1].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                            continue;
+                        };
+                        if t0 < num_raw_tris
+                            && t1 < num_raw_tris
+                            && t0 != t1
+                            && quad_partner[t0] == usize::MAX
+                            && quad_partner[t1] == usize::MAX
+                        {
+                            quad_partner[t0] = t1;
+                            quad_partner[t1] = t0;
+                        }
+                    }
+                }
+            }
+
+            if quad_partner.is_empty() {
+                for (i, tri_local) in local_indices.windows(3).step_by(stride).enumerate() {
+                    if face_count >= MAX_IMPORT_FACES {
+                        return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+                    }
+                    let tri = [local_v[tri_local[0]], local_v[tri_local[1]], local_v[tri_local[2]]];
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                        let (ordered, col_ord) = if flip_winding ^ (mode == 5 && i % 2 != 0) {
+                            ([tri[0], tri[2], tri[1]], [tri_local[0], tri_local[2], tri_local[1]])
+                        } else {
+                            ([tri[0], tri[1], tri[2]], [tri_local[0], tri_local[1], tri_local[2]])
+                        };
+                        face_count += 1;
+                        let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
+                        if let Some(slot) = mat_slot {
+                            out.faces[fi].mat_id = slot;
+                        }
+                        if let Some(sr) = tri_surfs.get(i).copied().flatten() {
+                            out.faces[fi].surface = Some(sr);
+                        }
+                        if let Some(ref cols) = local_colors {
+                            out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]];
+                        }
+                        if let Some(ref uvs) = local_uvs {
+                            out.faces[fi].uvs = vec![uvs[col_ord[0]], uvs[col_ord[1]], uvs[col_ord[2]]];
+                        }
+                    }
+                }
+            } else {
+                let mut raw_tris: Vec<Option<([usize; 3], [usize; 3])>> =
+                    Vec::with_capacity(num_raw_tris);
+                for tri_local in local_indices.chunks_exact(3) {
+                    let tri = [local_v[tri_local[0]], local_v[tri_local[1]], local_v[tri_local[2]]];
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                        let (ordered, col_ord) = if flip_winding {
+                            ([tri[0], tri[2], tri[1]], [tri_local[0], tri_local[2], tri_local[1]])
+                        } else {
+                            ([tri[0], tri[1], tri[2]], [tri_local[0], tri_local[1], tri_local[2]])
+                        };
+                        raw_tris.push(Some((ordered, col_ord)));
                     } else {
-                        ([tri[0], tri[1], tri[2]], [tri_local[0], tri_local[1], tri_local[2]])
+                        raw_tris.push(None);
+                    }
+                }
+                let mut consumed = vec![false; num_raw_tris];
+                for ti in 0..num_raw_tris {
+                    if consumed[ti] {
+                        continue;
+                    }
+                    let Some((t0, c0)) = raw_tris[ti] else {
+                        continue;
                     };
+                    if face_count >= MAX_IMPORT_FACES {
+                        return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+                    }
+                    let s0 = tri_surfs.get(ti).copied().flatten();
+                    let partner = quad_partner[ti];
+                    if partner > ti && partner < num_raw_tris && !consumed[partner] {
+                        let s1 = tri_surfs.get(partner).copied().flatten();
+                        if s0 == s1 {
+                            if let Some((t1, c1)) = raw_tris[partner] {
+                                if let Some((qv, qc)) = merge_glb_quad_tris(
+                                    &out.verts,
+                                    local_uvs.as_deref(),
+                                    t0,
+                                    c0,
+                                    t1,
+                                    c1,
+                                ) {
+                                    consumed[partner] = true;
+                                    face_count += 1;
+                                    let fi = out.add_face(SmallVec::from_slice(&qv), 0, Some("imported"));
+                                    if let Some(slot) = mat_slot {
+                                        out.faces[fi].mat_id = slot;
+                                    }
+                                    out.faces[fi].surface = s0;
+                                    if let Some(ref cols) = local_colors {
+                                        out.faces[fi].colors = vec![cols[qc[0]], cols[qc[1]], cols[qc[2]], cols[qc[3]]];
+                                    }
+                                    if let Some(ref uvs) = local_uvs {
+                                        out.faces[fi].uvs = vec![uvs[qc[0]], uvs[qc[1]], uvs[qc[2]], uvs[qc[3]]];
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     face_count += 1;
-                    let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
+                    let fi = out.add_face(SmallVec::from_slice(&t0), 0, Some("imported"));
                     if let Some(slot) = mat_slot {
                         out.faces[fi].mat_id = slot;
                     }
+                    out.faces[fi].surface = s0;
                     if let Some(ref cols) = local_colors {
-                        out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]];
+                        out.faces[fi].colors = vec![cols[c0[0]], cols[c0[1]], cols[c0[2]]];
                     }
                     if let Some(ref uvs) = local_uvs {
-                        out.faces[fi].uvs = vec![uvs[col_ord[0]], uvs[col_ord[1]], uvs[col_ord[2]]];
+                        out.faces[fi].uvs = vec![uvs[c0[0]], uvs[c0[1]], uvs[c0[2]]];
                     }
                 }
             }

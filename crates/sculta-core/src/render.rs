@@ -889,8 +889,13 @@ mod look_at_camera_tests {
             mesh.append_mesh(&part);
         }
         assert_uniform_overlap(&mesh);
-        let bytes = crate::export::write_glb_bytes(&mesh, true).unwrap();
-        let reloaded = crate::import::read_glb_bytes(&bytes).unwrap();
+        let quad_bytes = crate::export::write_glb_bytes(&mesh, true).unwrap();
+        let reloaded_quads = crate::import::read_glb_bytes(&quad_bytes).unwrap();
+        assert!(reloaded_quads.faces.iter().all(|f| f.verts.len() == 4));
+        assert_uniform_overlap(&reloaded_quads);
+
+        let tri_bytes = crate::export::write_glb_bytes(&mesh.triangulated(), true).unwrap();
+        let reloaded = crate::import::read_glb_bytes(&tri_bytes).unwrap();
         assert!(reloaded.faces.iter().all(|f| f.verts.len() == 3));
         assert_uniform_overlap(&reloaded);
     }

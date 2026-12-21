@@ -589,5 +589,6 @@ pub fn make_sweep_advanced(
         m.add_face(end_cap, op_id, Some("cap_end"));
     }
     m.ensure_outward_winding();
+    crate::primitives::tag_sweep_or_loft_planar_surfaces(&mut m);
     Ok(m)
 }

@@ -569,44 +569,531 @@ pub fn make_revolve_with_warning(
     }
     m.ensure_outward_winding();
     if segs >= MIN_ANALYTIC_CURVED_SEGS {
-        for (i, ni, fis) in band_faces {
-            let (r0, z0) = pts[i];
-            let (r1, z1) = pts[ni];
-            let dz = z1 - z0;
-            let dr = r1 - r0;
-            let surf_opt = if dz.abs() <= 1e-9 {
-                let n0 = m.face_normal(fis[0]);
-                let nz = if n0.z >= 0.0 { Vec3::Z } else { -Vec3::Z };
-                Some(AnalyticSurface::plane(Vec3::new(0.0, 0.0, z0), nz))
-            } else if dr.abs() <= 1e-9 && r0 > 1e-7 {
-                Some(AnalyticSurface::cylinder(Vec3::ZERO, Vec3::Z, r0))
-            } else if dz.abs() > 1e-9 && dr.abs() > 1e-9 {
-                let semi = (dr.abs() / dz.abs()).atan();
-                if r1 > r0 {
-                    let axis = if dz > 0.0 { Vec3::Z } else { -Vec3::Z };
-                    Some(AnalyticSurface::cone(Vec3::new(0.0, 0.0, z0), axis, r0, semi))
-                } else {
-                    let axis = if dz > 0.0 { -Vec3::Z } else { Vec3::Z };
-                    Some(AnalyticSurface::cone(Vec3::new(0.0, 0.0, z1), axis, r1, semi))
+        tag_revolve_analytic_surfaces(&mut m, &pts, &band_faces);
+    }
+    Ok((m, warning))
+}
+
+fn fit_revolve_circular_arc(
+    pts: &[(f64, f64)],
+    band_faces: &[(usize, usize, Vec<usize>)],
+    b_start: usize,
+    b_end: usize,
+) -> Option<AnalyticSurface> {
+    let m = b_end.checked_sub(b_start)?;
+    if m < 3 {
+        return None;
+    }
+    let mut poly = Vec::with_capacity(m + 1);
+    poly.push(pts[band_faces[b_start].0]);
+    for band in &band_faces[b_start..b_end] {
+        poly.push(pts[band.1]);
+    }
+    let mut r_min = f64::INFINITY;
+    let mut r_max = f64::NEG_INFINITY;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for &(r, z) in &poly {
+        r_min = r_min.min(r);
+        r_max = r_max.max(r);
+        z_min = z_min.min(z);
+        z_max = z_max.max(z);
+    }
+    let span = (r_max - r_min).hypot(z_max - z_min);
+    if !span.is_finite() || span <= 1e-7 {
+        return None;
+    }
+    let closed_ring = (poly[m].0 - poly[0].0).hypot(poly[m].1 - poly[0].1) <= 1e-5 * span;
+    let (i0, i1, i2) = if closed_ring {
+        (0, m / 3, (2 * m) / 3)
+    } else {
+        (0, m / 2, m)
+    };
+    if i0 == i1 || i1 == i2 || i0 == i2 {
+        return None;
+    }
+    let (r0, z0) = poly[i0];
+    let (r1, z1) = poly[i1];
+    let (r2, z2) = poly[i2];
+    let ar = r1 - r0;
+    let az = z1 - z0;
+    let br = r2 - r0;
+    let bz = z2 - z0;
+    let det = 2.0 * (ar * bz - az * br);
+    if !det.is_finite() || det.abs() <= 1e-12 * span * span {
+        return None;
+    }
+    let a2 = ar * ar + az * az;
+    let b2 = br * br + bz * bz;
+    let mut rc = r0 + (bz * a2 - az * b2) / det;
+    let mut zc = z0 + (ar * b2 - br * a2) / det;
+    let unique_pts = if closed_ring { &poly[..m] } else { &poly[..] };
+    let np = unique_pts.len() as f64;
+
+    // 2 Gauss-Newton radial polish steps
+    for _ in 0..2 {
+        let mut rad_sum = 0.0;
+        for &(r, z) in unique_pts {
+            rad_sum += (r - rc).hypot(z - zc);
+        }
+        let rad_est = rad_sum / np;
+        if !rad_est.is_finite() || rad_est <= 1e-7 {
+            return None;
+        }
+        let mut j00 = 0.0;
+        let mut j01 = 0.0;
+        let mut j11 = 0.0;
+        let mut g0 = 0.0;
+        let mut g1 = 0.0;
+        for &(r, z) in unique_pts {
+            let dr = rc - r;
+            let dz = zc - z;
+            let d = dr.hypot(dz);
+            if d <= 1e-12 {
+                return None;
+            }
+            let jr = dr / d;
+            let jz = dz / d;
+            let err = d - rad_est;
+            j00 += jr * jr;
+            j01 += jr * jz;
+            j11 += jz * jz;
+            g0 += jr * err;
+            g1 += jz * err;
+        }
+        // Subtract rank-1 mean projection from normal matrix for joint `(rc, zc, R)` update
+        let det_j = j00 * j11 - j01 * j01;
+        if det_j > 1e-9 {
+            rc -= (j11 * g0 - j01 * g1) / det_j;
+            zc -= (j00 * g1 - j01 * g0) / det_j;
+        }
+    }
+
+    let mut rad = unique_pts
+        .iter()
+        .map(|&(r, z)| (r - rc).hypot(z - zc))
+        .sum::<f64>()
+        / np;
+    if !rad.is_finite() || rad <= 1e-7 || rad > 1e4 * span {
+        return None;
+    }
+
+    // Snap near-axis circle centers onto exact Z revolution axis (`Sphere`)
+    let is_sphere = rc.abs() <= 1.5e-3 * rad;
+    if is_sphere {
+        rc = 0.0;
+        for _ in 0..2 {
+            let r_mean = unique_pts
+                .iter()
+                .map(|&(r, z)| r.hypot(z - zc))
+                .sum::<f64>()
+                / np;
+            let mut jzz = 0.0;
+            let mut gz = 0.0;
+            for &(r, z) in unique_pts {
+                let dz = zc - z;
+                let d = r.hypot(dz);
+                if d <= 1e-12 {
+                    return None;
                 }
-            } else {
+                let jz = dz / d;
+                jzz += jz * jz;
+                gz += jz * (d - r_mean);
+            }
+            if jzz > 1e-9 {
+                zc -= gz / jzz;
+            }
+        }
+        rad = unique_pts
+            .iter()
+            .map(|&(r, z)| r.hypot(z - zc))
+            .sum::<f64>()
+            / np;
+    }
+
+    for &(r, z) in &poly {
+        let d = (r - rc).hypot(z - zc);
+        if (d - rad).abs() > 1.5e-3 * rad {
+            return None;
+        }
+    }
+
+    let wrap_pi_local = |a: f64| -> f64 {
+        let tau = std::f64::consts::TAU;
+        (a + PI).rem_euclid(tau) - PI
+    };
+    let mut step_angles = Vec::with_capacity(m);
+    let mut sign = 0.0_f64;
+    let mut total_ang = 0.0_f64;
+    for w in poly.windows(2) {
+        let a0 = (w[0].1 - zc).atan2(w[0].0 - rc);
+        let a1 = (w[1].1 - zc).atan2(w[1].0 - rc);
+        let da = wrap_pi_local(a1 - a0);
+        if da.abs() < 1e-3 || da.abs() > 1.40 {
+            return None;
+        }
+        if sign == 0.0 {
+            sign = da.signum();
+        } else if da * sign <= 0.0 {
+            return None;
+        }
+        step_angles.push(da.abs());
+        total_ang += da.abs();
+    }
+    if !(0.20..=std::f64::consts::TAU + 1e-3).contains(&total_ang) {
+        return None;
+    }
+    for w in step_angles.windows(2) {
+        let ratio = w[1] / w[0];
+        if !(0.15..=6.5).contains(&ratio) {
+            return None;
+        }
+    }
+
+    if is_sphere {
+        let s = AnalyticSurface::sphere(Vec3::new(0.0, 0.0, zc), rad);
+        s.is_valid().then_some(s)
+    } else if rc > rad * (1.0 + 1e-4) {
+        let s = AnalyticSurface::torus(Vec3::new(0.0, 0.0, zc), Vec3::Z, rc, rad);
+        s.is_valid().then_some(s)
+    } else {
+        None
+    }
+}
+
+fn revolve_band_linear_surface(
+    m: &PolyMesh,
+    pts: &[(f64, f64)],
+    i: usize,
+    ni: usize,
+    sample_fi: usize,
+) -> Option<AnalyticSurface> {
+    let (r0, z0) = pts[i];
+    let (r1, z1) = pts[ni];
+    let dz = z1 - z0;
+    let dr = r1 - r0;
+    let surf = if dz.abs() <= 1e-9 {
+        let n0 = m.face_normal(sample_fi);
+        let nz = if n0.z >= 0.0 { Vec3::Z } else { -Vec3::Z };
+        AnalyticSurface::plane(Vec3::new(0.0, 0.0, z0), nz)
+    } else if dr.abs() <= 1e-9 && r0 > 1e-7 {
+        AnalyticSurface::cylinder(Vec3::ZERO, Vec3::Z, r0)
+    } else if dz.abs() > 1e-9 && dr.abs() > 1e-9 {
+        let semi = (dr.abs() / dz.abs()).atan();
+        if r1 > r0 {
+            let axis = if dz > 0.0 { Vec3::Z } else { -Vec3::Z };
+            AnalyticSurface::cone(Vec3::new(0.0, 0.0, z0), axis, r0, semi)
+        } else {
+            let axis = if dz > 0.0 { -Vec3::Z } else { Vec3::Z };
+            AnalyticSurface::cone(Vec3::new(0.0, 0.0, z1), axis, r1, semi)
+        }
+    } else {
+        return None;
+    };
+    surf.is_valid().then_some(surf)
+}
+
+fn same_revolve_linear_surface(a: AnalyticSurface, b: AnalyticSurface) -> bool {
+    match (a, b) {
+        (
+            AnalyticSurface::Plane {
+                origin: oa,
+                normal: na,
+                ..
+            },
+            AnalyticSurface::Plane {
+                origin: ob,
+                normal: nb,
+                ..
+            },
+        ) => na.dot(nb) >= 1.0 - 1e-8 && (ob - oa).dot(na).abs() <= 1e-6,
+        (
+            AnalyticSurface::Cylinder { radius: ra, .. },
+            AnalyticSurface::Cylinder { radius: rb, .. },
+        ) => (ra - rb).abs() <= 1e-6,
+        (
+            AnalyticSurface::Cone {
+                origin: oa,
+                axis: axa,
+                base_radius: bra,
+                semi_angle: saa,
+                ..
+            },
+            AnalyticSurface::Cone {
+                origin: ob,
+                axis: axb,
+                base_radius: brb,
+                semi_angle: sab,
+                ..
+            },
+        ) => {
+            if axa.dot(axb) < 1.0 - 1e-8 || (saa - sab).abs() > 1e-5 {
+                return false;
+            }
+            let ta = saa.tan();
+            let tb = sab.tan();
+            if ta.abs() <= 1e-9 || tb.abs() <= 1e-9 {
+                return false;
+            }
+            let apex_a = oa - axa * (bra / ta);
+            let apex_b = ob - axb * (brb / tb);
+            (apex_a - apex_b).len() <= 1e-5
+        }
+        _ => false,
+    }
+}
+
+fn assign_revolve_run(
+    m: &mut PolyMesh,
+    band_faces: &[(usize, usize, Vec<usize>)],
+    surf: AnalyticSurface,
+    b_lo: usize,
+    b_hi: usize,
+) {
+    let f0 = band_faces[b_lo].2[0];
+    let c0 = m.face_centroid(f0);
+    let fn0 = m.face_normal(f0);
+    let same_sense = fn0.dot(surf.unit_normal(c0)) >= 0.0;
+    let sid = m.add_surface(surf);
+    let sr = SurfaceRef::new(sid, same_sense);
+    for band in &band_faces[b_lo..b_hi] {
+        for &fi in &band.2 {
+            m.faces[fi].surface = Some(sr);
+        }
+    }
+}
+
+fn tag_revolve_analytic_surfaces(
+    m: &mut PolyMesh,
+    pts: &[(f64, f64)],
+    band_faces: &[(usize, usize, Vec<usize>)],
+) {
+    let nb = band_faces.len();
+    if nb == 0 {
+        return;
+    }
+
+    // Split `band_faces` into contiguous profile chains (`band[k].1 == band[k+1].0`)
+    let mut chain_start = 0usize;
+    while chain_start < nb {
+        let mut chain_end = chain_start + 1;
+        while chain_end < nb && band_faces[chain_end - 1].1 == band_faces[chain_end].0 {
+            chain_end += 1;
+        }
+
+        let mut b = chain_start;
+        let mut pending_lin: Option<(AnalyticSurface, bool, usize, usize)> = None;
+
+        while b < chain_end {
+            let longest_arc_from = |start: usize| -> Option<(usize, AnalyticSurface)> {
+                if chain_end.saturating_sub(start) < 3 {
+                    return None;
+                }
+                for end in ((start + 3)..=chain_end).rev() {
+                    if let Some(s) = fit_revolve_circular_arc(pts, band_faces, start, end) {
+                        return Some((end, s));
+                    }
+                }
                 None
             };
-            if let Some(surf) = surf_opt {
-                if surf.is_valid() {
-                    let c0 = m.face_centroid(fis[0]);
-                    let fn0 = m.face_normal(fis[0]);
-                    let same_sense = fn0.dot(surf.unit_normal(c0)) >= 0.0;
-                    let sid = m.add_surface(surf);
-                    let sr = SurfaceRef::new(sid, same_sense);
-                    for fi in fis {
-                        m.faces[fi].surface = Some(sr);
+
+            let mut chosen_arc = longest_arc_from(b);
+            if let Some((end_cur, _)) = chosen_arc {
+                if b + 1 < chain_end {
+                    if let Some((end_next, _)) = longest_arc_from(b + 1) {
+                        if end_next.saturating_sub(b + 1) > end_cur.saturating_sub(b) {
+                            chosen_arc = None;
+                        }
                     }
+                }
+            }
+
+            if let Some((b_arc_end, arc_surf)) = chosen_arc {
+                if let Some((s, _, lo, hi)) = pending_lin.take() {
+                    assign_revolve_run(m, band_faces, s, lo, hi);
+                }
+                assign_revolve_run(m, band_faces, arc_surf, b, b_arc_end);
+                b = b_arc_end;
+                continue;
+            }
+
+            let (i, ni, ref fis) = band_faces[b];
+            if let Some(lin_surf) = revolve_band_linear_surface(m, pts, i, ni, fis[0]) {
+                let c0 = m.face_centroid(fis[0]);
+                let fn0 = m.face_normal(fis[0]);
+                let sense = fn0.dot(lin_surf.unit_normal(c0)) >= 0.0;
+                if let Some((prev_s, prev_sense, _, ref mut hi)) = pending_lin {
+                    if prev_sense == sense && same_revolve_linear_surface(prev_s, lin_surf) {
+                        *hi = b + 1;
+                    } else {
+                        if let Some((s, _, lo, prev_hi)) = pending_lin.take() {
+                            assign_revolve_run(m, band_faces, s, lo, prev_hi);
+                        }
+                        pending_lin = Some((lin_surf, sense, b, b + 1));
+                    }
+                } else {
+                    pending_lin = Some((lin_surf, sense, b, b + 1));
+                }
+            } else if let Some((s, _, lo, hi)) = pending_lin.take() {
+                assign_revolve_run(m, band_faces, s, lo, hi);
+            }
+            b += 1;
+        }
+        if let Some((s, _, lo, hi)) = pending_lin.take() {
+            assign_revolve_run(m, band_faces, s, lo, hi);
+        }
+        chain_start = chain_end;
+    }
+}
+
+/// Tag exact planar end-caps (`bottom`, `top`, `cap_start`, `cap_end`) and sharp-creased flat
+/// prism walls on `loft` / `sweep` meshes without fragmenting smooth curved quad mantles.
+pub(crate) fn tag_sweep_or_loft_planar_surfaces(m: &mut PolyMesh) {
+    if m.faces.is_empty() || m.verts.is_empty() {
+        return;
+    }
+    let mut bb_min = Vec3::splat(f64::INFINITY);
+    let mut bb_max = Vec3::splat(f64::NEG_INFINITY);
+    for &v in &m.verts {
+        bb_min = bb_min.min(v);
+        bb_max = bb_max.max(v);
+    }
+    let diag = (bb_max - bb_min).len().max(1e-6);
+    let plane_tol = 1e-5 * diag;
+
+    // 1. Tag exact planar end-cap groups (`bottom`, `top`, `cap_start`, `cap_end`)
+    for cap_tag in ["bottom", "top", "cap_start", "cap_end"] {
+        let cap_faces: Vec<usize> = m
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| {
+                (f.surface.is_none()
+                    && f.tags.iter().any(|t| t.as_str() == cap_tag)
+                    && m.face_area(fi) > 1e-14)
+                    .then_some(fi)
+            })
+            .collect();
+        if cap_faces.is_empty() {
+            continue;
+        }
+        let n0 = m.face_normal(cap_faces[0]);
+        if n0.len_sq() < 0.25 {
+            continue;
+        }
+        let p0 = m.face_centroid(cap_faces[0]);
+        let all_coplanar = cap_faces.iter().all(|&fi| {
+            m.face_normal(fi).dot(n0) >= 1.0 - 1e-5
+                && m.faces[fi]
+                    .verts
+                    .iter()
+                    .all(|&vi| (m.verts[vi] - p0).dot(n0).abs() <= plane_tol)
+        });
+        if all_coplanar {
+            let surf = AnalyticSurface::plane(p0, n0);
+            if surf.is_valid() {
+                let sid = m.add_surface(surf);
+                let sr = SurfaceRef::new(sid, true);
+                for fi in cap_faces {
+                    m.faces[fi].surface = Some(sr);
                 }
             }
         }
     }
-    Ok((m, warning))
+
+    // 2. Tag sharp-bounded flat CAD walls (e.g. straight prism sweeps / linear polygonal lofts)
+    //    while leaving smooth curved quad mantles (`surface = None`) intact.
+    let nf = m.faces.len();
+    let mut edge_faces: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    let mut face_n = Vec::with_capacity(nf);
+    let mut face_exact_planar = vec![false; nf];
+    for fi in 0..nf {
+        let n = m.face_normal(fi);
+        face_n.push(n);
+        let fv = &m.faces[fi].verts;
+        if m.faces[fi].surface.is_none() && fv.len() >= 3 && m.face_area(fi) > 1e-14 && n.len_sq() > 0.25 {
+            let p0 = m.verts[fv[0]];
+            if fv.iter().all(|&vi| (m.verts[vi] - p0).dot(n).abs() <= 1e-6 * diag) {
+                face_exact_planar[fi] = true;
+            }
+        }
+        for k in 0..fv.len() {
+            let u = fv[k];
+            let v = fv[(k + 1) % fv.len()];
+            let key = if u < v { (u, v) } else { (v, u) };
+            edge_faces.entry(key).or_default().push(fi);
+        }
+    }
+
+    let cos_sharp = 35.0_f64.to_radians().cos();
+    let mut visited = vec![false; nf];
+    let mut queue = std::collections::VecDeque::new();
+    for start in 0..nf {
+        if visited[start] || !face_exact_planar[start] {
+            continue;
+        }
+        let n0 = face_n[start];
+        let p0 = m.verts[m.faces[start].verts[0]];
+        visited[start] = true;
+        queue.push_back(start);
+        let mut comp = Vec::new();
+        while let Some(fi) = queue.pop_front() {
+            comp.push(fi);
+            let fv = &m.faces[fi].verts;
+            for k in 0..fv.len() {
+                let u = fv[k];
+                let v = fv[(k + 1) % fv.len()];
+                let key = if u < v { (u, v) } else { (v, u) };
+                if let Some(inc) = edge_faces.get(&key) {
+                    for &nb in inc {
+                        if !visited[nb]
+                            && face_exact_planar[nb]
+                            && face_n[nb].dot(n0) >= 1.0 - 1e-6
+                            && m.faces[nb]
+                                .verts
+                                .iter()
+                                .all(|&vi| (m.verts[vi] - p0).dot(n0).abs() <= 1e-5 * diag)
+                        {
+                            visited[nb] = true;
+                            queue.push_back(nb);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut in_comp = vec![false; nf];
+        for &fi in &comp {
+            in_comp[fi] = true;
+        }
+        let mut sharp_bounded = true;
+        'outer: for &fi in &comp {
+            let fv = &m.faces[fi].verts;
+            for k in 0..fv.len() {
+                let u = fv[k];
+                let v = fv[(k + 1) % fv.len()];
+                let key = if u < v { (u, v) } else { (v, u) };
+                if let Some(inc) = edge_faces.get(&key) {
+                    for &nb in inc {
+                        if !in_comp[nb] && face_n[nb].dot(n0) > cos_sharp {
+                            sharp_bounded = false;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if sharp_bounded {
+            let surf = AnalyticSurface::plane(m.face_centroid(comp[0]), n0);
+            if surf.is_valid() {
+                let sid = m.add_surface(surf);
+                let sr = SurfaceRef::new(sid, true);
+                for fi in comp {
+                    m.faces[fi].surface = Some(sr);
+                }
+            }
+        }
+    }
 }
 
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter
@@ -1227,6 +1714,7 @@ pub fn make_loft_ext(
             );
         }
         m.ensure_outward_winding();
+        tag_sweep_or_loft_planar_surfaces(&mut m);
         return Ok(m);
     }
 
@@ -1259,6 +1747,7 @@ pub fn make_loft_ext(
         .collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
+    tag_sweep_or_loft_planar_surfaces(&mut m);
     Ok(m)
 }
 
@@ -1568,6 +2057,7 @@ pub fn make_sweep(
         m.add_face(end_cap, op_id, Some("cap_end"));
     }
     m.ensure_outward_winding();
+    tag_sweep_or_loft_planar_surfaces(&mut m);
     Ok(m)
 }
 
