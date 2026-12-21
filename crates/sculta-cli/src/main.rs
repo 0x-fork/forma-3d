@@ -40,8 +40,8 @@ fn command_usage(cmd: &str) -> Option<String> {
         "draw" => format!(
             "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
         ),
-        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off)>".into(),
-        "convert" => "[--from FMT] [--to FMT] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
+        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>".into(),
+        "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
@@ -52,11 +52,13 @@ fn command_usage(cmd: &str) -> Option<String> {
 fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
-    let usage = ["eval", "lint", "render", "draw", "inspect", "convert", "spec", "version"]
-        .iter()
-        .filter_map(|cmd| command_usage(cmd))
-        .collect::<Vec<_>>()
-        .join("\n  ");
+    let usage = [
+        "eval", "lint", "render", "draw", "inspect", "convert", "spec", "version",
+    ]
+    .iter()
+    .filter_map(|cmd| command_usage(cmd))
+    .collect::<Vec<_>>()
+    .join("\n  ");
     write_stdout_line(&format!(
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n\
          USAGE:\n  {usage}\n  sculta help [subcommand]\n  sculta --help\n\n\
@@ -136,11 +138,16 @@ fn main() {
         print_help();
         return;
     }
-    let help_flag = args[1..].iter().take_while(|arg| arg.as_str() != "--").any(|arg| is_help(arg));
+    let help_flag = args[1..]
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| is_help(arg));
     if cmd == "help" || (!matches!(cmd, "--version" | "-V") && help_flag) {
         let topic = if cmd == "help" { &args[1] } else { cmd };
         let usage = command_usage(topic).unwrap_or_else(|| unknown_command(topic));
-        write_stdout_line(&format!("USAGE:\n  {usage}\n\n  -h, --help  Print this help"));
+        write_stdout_line(&format!(
+            "USAGE:\n  {usage}\n\n  -h, --help  Print this help"
+        ));
         return;
     }
 
@@ -169,7 +176,9 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene)");
+                            eprintln!(
+                                "ERR: --topic requires value (deform|curves|uv|remesh|scene)"
+                            );
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());
@@ -180,7 +189,9 @@ fn main() {
                         i += 1;
                     }
                     arg if arg.starts_with('-') => {
-                        eprintln!("ERR: unknown flag '{arg}' for `sculta spec`. Run `sculta --help`.");
+                        eprintln!(
+                            "ERR: unknown flag '{arg}' for `sculta spec`. Run `sculta --help`."
+                        );
                         process::exit(2);
                     }
                     arg if topic.is_none() => {
@@ -249,7 +260,9 @@ fn main() {
                         i += 1;
                     }
                     arg if arg.starts_with('-') => {
-                        eprintln!("ERR: unknown flag '{arg}' for `sculta inspect`. Run `sculta --help`.");
+                        eprintln!(
+                            "ERR: unknown flag '{arg}' for `sculta inspect`. Run `sculta --help`."
+                        );
                         process::exit(2);
                     }
                     arg if mesh_file.is_none() => {
@@ -263,7 +276,7 @@ fn main() {
                 }
             }
             let Some(path_str) = mesh_file else {
-                eprintln!("ERR: `sculta inspect` requires a mesh file (.glb, .gltf, .obj, .stl, .3mf, .ply, or .off)");
+                eprintln!("ERR: `sculta inspect` requires a mesh or 2D file (.glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, or .svg)");
                 process::exit(2);
             };
             let path = PathBuf::from(&path_str);
@@ -279,7 +292,9 @@ fn main() {
                 .unwrap_or_default();
             let collect_parts = |parts: Vec<(String, sculta_core::PolyMesh)>| {
                 let mut iter = parts.into_iter();
-                let (name, mut mesh) = iter.next().expect("successful multi-part import has a mesh");
+                let (name, mut mesh) = iter
+                    .next()
+                    .expect("successful multi-part import has a mesh");
                 let mut invs = Vec::new();
                 if !iter.as_slice().is_empty() {
                     invs.push((name, MeshInvariants::compute(&mesh)));
@@ -290,6 +305,19 @@ fn main() {
                 }
                 (mesh, invs)
             };
+            let scale_parts = |src_unit: Unit, parts: Vec<(String, sculta_core::PolyMesh)>| {
+                let scale = src_unit.meters_per_unit() / unit.meters_per_unit();
+                let scaled = parts
+                    .into_iter()
+                    .map(|(n, mut m)| {
+                        if (scale - 1.0).abs() > 1e-12 {
+                            m.scale(sculta_core::math::Vec3::new(scale, scale, scale));
+                        }
+                        (n, m)
+                    })
+                    .collect();
+                collect_parts(scaled)
+            };
             let loaded = match ext_lower.as_str() {
                 "glb" => match scene.load_glb_parts(&path_str, yup) {
                     Ok(parts) => Ok(collect_parts(parts)),
@@ -299,19 +327,10 @@ fn main() {
                         .map(|mesh| (mesh, Vec::new())),
                 },
                 "gltf" => match sculta_core::import::read_gltf_parts_with_groups_file(&path, yup) {
-                    Ok(parts) => {
-                        let scale = 1.0 / unit.meters_per_unit();
-                        let scaled = parts
-                            .into_iter()
-                            .map(|(n, _, mut m)| {
-                                if (scale - 1.0).abs() > 1e-12 {
-                                    m.scale(sculta_core::math::Vec3::new(scale, scale, scale));
-                                }
-                                (n, m)
-                            })
-                            .collect();
-                        Ok(collect_parts(scaled))
-                    }
+                    Ok(parts) => Ok(scale_parts(
+                        Unit::Meter,
+                        parts.into_iter().map(|(n, _, m)| (n, m)).collect(),
+                    )),
                     Err(_) => scene
                         .load_asset_mesh_with_opts(&path_str, yup)
                         .map(|mesh| (mesh, Vec::new())),
@@ -319,19 +338,43 @@ fn main() {
                 "3mf" => std::fs::read(&path)
                     .map_err(|e| format!("read {}: {e}", path.display()))
                     .and_then(|bytes| sculta_core::import::read_3mf_parts(&bytes))
-                    .map(|(src_unit, parts)| {
-                        let scale = src_unit.meters_per_unit() / unit.meters_per_unit();
-                        let scaled = parts
-                            .into_iter()
-                            .map(|(n, mut m)| {
-                                if (scale - 1.0).abs() > 1e-12 {
-                                    m.scale(sculta_core::math::Vec3::new(scale, scale, scale));
-                                }
-                                (n, m)
-                            })
-                            .collect();
-                        collect_parts(scaled)
-                    }),
+                    .map(|(src_unit, parts)| scale_parts(src_unit, parts)),
+                "usda" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_usda_parts(&bytes))
+                    .map(|(src_unit, _, parts)| scale_parts(src_unit, parts)),
+                "usdz" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_usdz_parts(&bytes))
+                    .map(|(src_unit, _, parts)| scale_parts(src_unit, parts)),
+                "dae" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_dae_parts(&bytes))
+                    .map(|(src_unit, _, parts)| scale_parts(src_unit, parts)),
+                "amf" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_amf_parts(&bytes))
+                    .map(|(src_unit, parts)| scale_parts(src_unit, parts)),
+                "x3d" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| {
+                        sculta_core::import::read_x3d_parts(&bytes, yup.unwrap_or(true))
+                    })
+                    .map(collect_parts),
+                "wrl" | "vrml" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| {
+                        sculta_core::import::read_wrl_parts(&bytes, yup.unwrap_or(true))
+                    })
+                    .map(collect_parts),
+                "fbx" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_fbx_parts(&bytes))
+                    .map(|(src_unit, _, parts)| scale_parts(src_unit, parts)),
+                "vox" => std::fs::read(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))
+                    .and_then(|bytes| sculta_core::import::read_vox_parts(&bytes))
+                    .map(collect_parts),
                 "obj" => std::fs::read(&path)
                     .map_err(|e| format!("read {}: {e}", path.display()))
                     .and_then(|bytes| sculta_core::import::read_obj_parts(&bytes))
@@ -345,14 +388,13 @@ fn main() {
                     let inv = MeshInvariants::compute(&mesh);
                     let feats = sculta_core::features::extract_features(&mesh);
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("mesh");
+                    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
                     // One line per node; the tags line is left out, it only repeats `imported`.
                     let part_lines: String = part_invs
                         .iter()
-                        .filter_map(|(n, i)| Some(format!("\n  {}", i.summary_line(n).lines().next()?)))
+                        .filter_map(|(n, i)| {
+                            Some(format!("\n  {}", i.summary_line(n).lines().next()?))
+                        })
                         .collect();
                     let text = format!(
                         "OK [{ms:.2}ms]\n{}{part_lines}\n{}",
@@ -382,7 +424,9 @@ fn main() {
                 }
                 Err(e) => {
                     if as_json {
-                        write_stdout_line(&serde_json::json!({ "ok": false, "error": e }).to_string());
+                        write_stdout_line(
+                            &serde_json::json!({ "ok": false, "error": e }).to_string(),
+                        );
                     } else {
                         eprintln!("ERR: {e}");
                     }
@@ -505,7 +549,10 @@ fn main() {
                     process::exit(2);
                 }
                 render_size = args[i + 1].parse::<u32>().unwrap_or_else(|_| {
-                    eprintln!("ERR: invalid --size '{}': expected positive integer up to 4294967295", args[i + 1]);
+                    eprintln!(
+                        "ERR: invalid --size '{}': expected positive integer up to 4294967295",
+                        args[i + 1]
+                    );
                     process::exit(2);
                 }) as usize;
                 if render_size == 0 {
@@ -597,14 +644,18 @@ fn main() {
                     eprintln!("ERR: --pivot requires value (origin|center|base)");
                     process::exit(2);
                 }
-                export_settings.pivot = sculta_core::Pivot::parse(&args[i + 1]).unwrap_or_else(|e| {
-                    eprintln!("ERR: {e}");
-                    process::exit(2);
-                });
+                export_settings.pivot =
+                    sculta_core::Pivot::parse(&args[i + 1]).unwrap_or_else(|e| {
+                        eprintln!("ERR: {e}");
+                        process::exit(2);
+                    });
                 i += 2;
             }
             "--smooth" => {
-                let deg = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|d| d.is_finite() && *d >= 0.0);
+                let deg = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|d| d.is_finite() && *d >= 0.0);
                 let Some(deg) = deg else {
                     eprintln!("ERR: --smooth requires an angle in degrees (e.g. 35; 0 = flat)");
                     process::exit(2);
@@ -702,7 +753,9 @@ fn main() {
             }
             let fail_output = |msg: String| -> ! {
                 if as_json {
-                    write_stdout_line(&serde_json::json!({ "ok": false, "error": msg }).to_string());
+                    write_stdout_line(
+                        &serde_json::json!({ "ok": false, "error": msg }).to_string(),
+                    );
                 } else {
                     eprintln!("ERR: {msg}");
                 }
@@ -711,7 +764,10 @@ fn main() {
             // Reject an unsupported later format before replacing any earlier output.
             if out_paths.len() > 1 {
                 for out in &out_paths {
-                    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                    if out
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                    {
                         continue; // CLI previews use the renderer, even for single parts.
                     }
                     if let Err(err) = sculta_core::export::validate_export_path(out, export_scene) {
@@ -720,7 +776,10 @@ fn main() {
                 }
             }
             for out in out_paths.iter().chain(render_path.iter()) {
-                if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                if out
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                {
                     let res = if let Some(ref path) = camera_path {
                         camera::render(&scene, export_scene, path, out)
                     } else if export_scene {
@@ -761,10 +820,14 @@ fn main() {
             if is_lint_cmd {
                 let rep = lint_report.expect("is_lint_cmd forces critique = true");
                 if as_json {
-                    let mut value = serde_json::to_value(&rep).expect("LintReport serialization is infallible");
+                    let mut value =
+                        serde_json::to_value(&rep).expect("LintReport serialization is infallible");
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("warnings".into(), serde_json::json!(obs.warnings));
-                        obj.insert("boolean_approximate".into(), serde_json::json!(obs.boolean_approximate));
+                        obj.insert(
+                            "boolean_approximate".into(),
+                            serde_json::json!(obs.boolean_approximate),
+                        );
                     }
                     write_stdout_line(&value.to_string());
                 } else {
@@ -820,8 +883,14 @@ fn main() {
 /// Exit with a usage error unless `path` ends in `.{ext}` (any case): the render path always
 /// gets PNG bytes and the draw path always gets SVG, whatever the file is called.
 fn require_extension(flag: &str, path: &Path, ext: &str) {
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
-        eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    {
+        eprintln!(
+            "ERR: {flag} expects a .{ext} path (got '{}')",
+            path.display()
+        );
         process::exit(2);
     }
 }

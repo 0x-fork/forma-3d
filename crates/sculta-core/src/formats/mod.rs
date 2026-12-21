@@ -5,6 +5,31 @@
 //! - Multi-object Wavefront OBJ (`.obj`) part splitter (`o` / `g` groups)
 //! - glTF 2.0 JSON (`.gltf`) conversion from GLB bytes (embedded base64 data URI)
 
+mod cad2d;
+mod fbx;
+mod usd;
+mod vox;
+mod wrl;
+mod xml_formats;
+
+pub use cad2d::{
+    read_dxf_extruded, read_svg_extruded, write_dxf_mesh_bytes, write_dxf_section_bytes,
+    write_stl_ascii_bytes, write_svg_section_bytes,
+};
+pub use fbx::{read_fbx_bytes, read_fbx_parts};
+pub use usd::{
+    read_usda_bytes, read_usda_parts, read_usdz_bytes, read_usdz_parts,
+    write_scene_usda_bytes_with_unit, write_scene_usdz_bytes_with_unit, write_usda_bytes_with_unit,
+    write_usdz_bytes_with_unit,
+};
+pub use vox::{read_vox_bytes, read_vox_parts, write_vox_bytes};
+pub use wrl::{read_wrl_bytes, read_wrl_parts, write_scene_wrl_bytes, write_wrl_bytes};
+pub use xml_formats::{
+    read_amf_bytes, read_amf_parts, read_dae_bytes, read_dae_parts, read_x3d_bytes, read_x3d_parts,
+    write_amf_bytes_with_unit, write_dae_bytes_with_unit, write_scene_amf_bytes_with_unit,
+    write_scene_dae_bytes_with_unit, write_scene_x3d_bytes, write_x3d_bytes,
+};
+
 use crate::codecs::{base64_encode, read_zip_entries};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
@@ -14,24 +39,27 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
-const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_IMPORT_FACES: usize = 200_000;
-const MAX_IMPORT_VERTS: usize = MAX_IMPORT_FACES * 3;
+pub(crate) const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_IMPORT_FACES: usize = 200_000;
+pub(crate) const MAX_IMPORT_VERTS: usize = MAX_IMPORT_FACES * 3;
 const MAX_3MF_DEPTH: usize = 32;
 
-fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
+/// Named multi-part mesh list returned by scene-capable importers.
+pub type NamedParts = Vec<(String, PolyMesh)>;
+
+pub(crate) fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let inv = MeshInvariants::compute(mesh);
     if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
         mesh.flip_winding();
     }
 }
 
-fn exact_position_key(v: Vec3) -> (u64, u64, u64) {
+pub(crate) fn exact_position_key(v: Vec3) -> (u64, u64, u64) {
     let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
     (bits(v.x), bits(v.y), bits(v.z))
 }
 
-fn push_unique_name(base: &str, used: &mut HashSet<String>) -> String {
+pub(crate) fn push_unique_name(base: &str, used: &mut HashSet<String>) -> String {
     let cleaned = base.trim();
     let root = if cleaned.is_empty() { "part" } else { cleaned };
     if used.insert(root.to_string()) {
@@ -45,6 +73,118 @@ fn push_unique_name(base: &str, used: &mut HashSet<String>) -> String {
         }
         suffix += 1;
     }
+}
+
+pub(crate) fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn mat4_identity() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+pub(crate) fn mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0f64; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] =
+                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+pub(crate) fn mat4_det3(m: &[[f64; 4]; 4]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+pub(crate) fn mat4_apply(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
+    )
+}
+
+pub(crate) fn mat4_from_axis_angle(axis: Vec3, rad: f64) -> [[f64; 4]; 4] {
+    let len = axis.len();
+    if len <= 1e-12 {
+        return mat4_identity();
+    }
+    let u = axis * (1.0 / len);
+    let (s, c) = rad.sin_cos();
+    let t = 1.0 - c;
+    [
+        [
+            t * u.x * u.x + c,
+            t * u.x * u.y - s * u.z,
+            t * u.x * u.z + s * u.y,
+            0.0,
+        ],
+        [
+            t * u.x * u.y + s * u.z,
+            t * u.y * u.y + c,
+            t * u.y * u.z - s * u.x,
+            0.0,
+        ],
+        [
+            t * u.x * u.z - s * u.y,
+            t * u.y * u.z + s * u.x,
+            t * u.z * u.z + c,
+            0.0,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+pub(crate) fn unit_from_meters(meters_per_unit: f64) -> Unit {
+    const ALL: [Unit; 6] = [
+        Unit::Micrometer,
+        Unit::Millimeter,
+        Unit::Centimeter,
+        Unit::Meter,
+        Unit::Inch,
+        Unit::Foot,
+    ];
+    let mut best = Unit::Meter;
+    let mut best_err = f64::INFINITY;
+    for u in ALL {
+        let rel = ((meters_per_unit - u.meters_per_unit()) / u.meters_per_unit()).abs();
+        if rel < best_err {
+            best_err = rel;
+            best = u;
+        }
+    }
+    best
+}
+
+pub(crate) fn representative_color(mesh: &PolyMesh) -> [f32; 4] {
+    if let Some(m) = mesh.materials.first() {
+        return m.color;
+    }
+    if let Some(c) = mesh.faces.first().and_then(|f| f.colors.first()) {
+        return *c;
+    }
+    Material::default().color
 }
 
 // ===========================================================================
@@ -287,19 +427,19 @@ pub fn read_obj_parts(bytes: &[u8]) -> Result<Vec<(String, PolyMesh)>, String> {
 // ===========================================================================
 
 #[derive(Debug, Clone)]
-struct XmlTag {
-    name: String,
-    attrs: Vec<(String, String)>,
-    is_end: bool,
-    is_self_closing: bool,
+pub(crate) struct XmlTag {
+    pub(crate) name: String,
+    pub(crate) attrs: Vec<(String, String)>,
+    pub(crate) is_end: bool,
+    pub(crate) is_self_closing: bool,
 }
 
 impl XmlTag {
-    fn local_name(&self) -> &str {
+    pub(crate) fn local_name(&self) -> &str {
         self.name.rsplit(':').next().unwrap_or(&self.name)
     }
 
-    fn attr(&self, key: &str) -> Option<&str> {
+    pub(crate) fn attr(&self, key: &str) -> Option<&str> {
         self.attrs
             .iter()
             .find(|(k, _)| {
@@ -312,7 +452,13 @@ impl XmlTag {
     }
 }
 
-fn xml_unescape(s: &str) -> String {
+#[derive(Debug, Clone)]
+pub(crate) enum XmlEvent {
+    Tag(XmlTag),
+    Text(String),
+}
+
+pub(crate) fn xml_unescape(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -354,16 +500,26 @@ fn xml_unescape(s: &str) -> String {
     out
 }
 
-fn scan_xml_tags(xml: &str) -> Result<Vec<XmlTag>, String> {
+pub(crate) fn scan_xml_events(xml: &str) -> Result<Vec<XmlEvent>, String> {
     let bytes = xml.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut tags = Vec::new();
+    let mut events = Vec::new();
 
     while i < len {
         let Some(rel_lt) = xml[i..].find('<') else {
+            let tail = xml[i..].trim();
+            if !tail.is_empty() {
+                events.push(XmlEvent::Text(xml_unescape(tail)));
+            }
             break;
         };
+        if rel_lt > 0 {
+            let text = xml[i..i + rel_lt].trim();
+            if !text.is_empty() {
+                events.push(XmlEvent::Text(xml_unescape(text)));
+            }
+        }
         i += rel_lt + 1;
         if i >= len {
             break;
@@ -379,6 +535,10 @@ fn scan_xml_tags(xml: &str) -> Result<Vec<XmlTag>, String> {
             let end = xml[i + 8..]
                 .find("]]>")
                 .ok_or_else(|| "unterminated XML CDATA".to_string())?;
+            let text = xml[i + 8..i + 8 + end].trim();
+            if !text.is_empty() {
+                events.push(XmlEvent::Text(text.to_string()));
+            }
             i += 8 + end + 3;
             continue;
         }
@@ -475,14 +635,24 @@ fn scan_xml_tags(xml: &str) -> Result<Vec<XmlTag>, String> {
             attrs.push((key, val));
         }
 
-        tags.push(XmlTag {
+        events.push(XmlEvent::Tag(XmlTag {
             name,
             attrs,
             is_end,
             is_self_closing,
-        });
+        }));
     }
-    Ok(tags)
+    Ok(events)
+}
+
+fn scan_xml_tags(xml: &str) -> Result<Vec<XmlTag>, String> {
+    Ok(scan_xml_events(xml)?
+        .into_iter()
+        .filter_map(|ev| match ev {
+            XmlEvent::Tag(t) => Some(t),
+            XmlEvent::Text(_) => None,
+        })
+        .collect())
 }
 
 /// 3MF 4x3 affine matrix `[m00, m01, m02, m10, m11, m12, m20, m21, m22, m30, m31, m32]`
@@ -1746,7 +1916,7 @@ pub fn write_ply_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn fmt_coord(v: f64) -> String {
+pub(crate) fn fmt_coord(v: f64) -> String {
     if v == 0.0 {
         "0.000000".to_string()
     } else if v.abs() < 1e-2 || v.abs() >= 1e7 {

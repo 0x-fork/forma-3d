@@ -58,7 +58,10 @@ fn pipe_rejects_extra_positional_arguments() {
     }
     // The message names the command and lists what it accepts.
     let e = pipe_err("p = box(1,1,1) | shell(0.1, true, 0.3)");
-    assert!(e.contains("shell()") && e.contains("at most 2") && e.contains("open_top"), "{e}");
+    assert!(
+        e.contains("shell()") && e.contains("at most 2") && e.contains("open_top"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -147,17 +150,31 @@ fn pipe_deform_refines_only_faces_that_cross_the_axis() {
     fn end_face_tris(m: &sculta_core::mesh::PolyMesh) -> usize {
         let z0 = m.aabb().min.z;
         (0..m.faces.len())
-            .filter(|&fi| m.faces[fi].verts.iter().all(|&v| (m.verts[v].z - z0).abs() < 1e-9))
+            .filter(|&fi| {
+                m.faces[fi]
+                    .verts
+                    .iter()
+                    .all(|&v| (m.verts[v].z - z0).abs() < 1e-9)
+            })
             .map(|fi| m.triangulate_face(fi).len())
             .sum()
     }
     let gear = "g = gear(20, module=2, h=10)";
-    let twisted = |sd: usize| part(&format!("{gear} | deform(\"twist\", axis=z, angle=7.676, subdivs={sd})"));
+    let twisted = |sd: usize| {
+        part(&format!(
+            "{gear} | deform(\"twist\", axis=z, angle=7.676, subdivs={sd})"
+        ))
+    };
     let flat = end_face_tris(&part(gear));
     let (coarse, fine) = (twisted(2), twisted(24));
     assert_eq!(end_face_tris(&coarse), flat, "end faces were refined");
     assert_eq!(end_face_tris(&fine), flat, "end faces were refined");
-    assert!(coarse.faces.len() < fine.faces.len(), "subdivs=2 gave {} triangles, subdivs=24 {}", coarse.faces.len(), fine.faces.len());
+    assert!(
+        coarse.faces.len() < fine.faces.len(),
+        "subdivs=2 gave {} triangles, subdivs=24 {}",
+        coarse.faces.len(),
+        fine.faces.len()
+    );
 }
 
 #[test]
@@ -169,7 +186,10 @@ fn pipe_rejects_a_second_expression_on_the_same_line() {
         ("box(1,1,1) sphere(1)", "identifier 'sphere'"),
     ] {
         let e = pipe_err(src);
-        assert!(e.contains("unexpected") && e.contains(tok) && e.contains("end of statement"), "{src:?} -> {e}");
+        assert!(
+            e.contains("unexpected") && e.contains(tok) && e.contains("end of statement"),
+            "{src:?} -> {e}"
+        );
         assert!(e.lines().count() == 1, "one-line message expected: {e}");
     }
     let e = pipe_err("a = box(1,1,1)\nz = (1, 2, 3)[2]");
@@ -178,9 +198,17 @@ fn pipe_rejects_a_second_expression_on_the_same_line() {
     // A newline or ';' still separates statements, and a rejected line rolls back.
     let mut s = Scene::new();
     s.strict_manifold = true;
-    eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1); b = box(2,2,2)\nc = sphere(1)").unwrap();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "a = box(1,1,1); b = box(2,2,2)\nc = sphere(1)",
+    )
+    .unwrap();
     assert!(eval_script(&mut s, Dialect::Pipe, "d = box(1,1,1) [2]").is_err());
-    assert_eq!(s.part_names(), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+    assert_eq!(
+        s.part_names(),
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
 }
 
 #[test]
@@ -191,10 +219,20 @@ fn pipe_comments_start_with_hash() {
     let src = "# a whole-line comment\nbase = box(4, 2, 0.4)  # after a statement\nlid = box(1, 1, 1)\n  # between pipe steps\n  | mat(\"lid #2\")";
     eval_script(&mut s, Dialect::Pipe, src).expect("hash comments");
     assert_eq!(s.part_names(), vec!["base".to_string(), "lid".to_string()]);
-    assert_eq!(s.get_part("lid").expect("lid part").materials[0].name, "lid #2", "a # inside a string is not a comment");
+    assert_eq!(
+        s.get_part("lid").expect("lid part").materials[0].name,
+        "lid #2",
+        "a # inside a string is not a comment"
+    );
 
-    for src in ["// a comment\nb = box(1,1,1)", "/* a comment */\nb = box(1,1,1)"] {
-        assert!(pipe_err(src).starts_with("line 1:"), "{src:?} must not parse as a comment");
+    for src in [
+        "// a comment\nb = box(1,1,1)",
+        "/* a comment */\nb = box(1,1,1)",
+    ] {
+        assert!(
+            pipe_err(src).starts_with("line 1:"),
+            "{src:?} must not parse as a comment"
+        );
     }
 }
 
@@ -272,12 +310,30 @@ fn pipe_mirror_and_align_reject_an_empty_axis() {
     // An empty string names no axis: mirror("") and align("", ...) fail rather than act on x and z,
     // just as mirror() and align() with no axis fail with "missing axis".
     for (src, needle) in [
-        ("p = box(1,1,1) | mirror(\"\")", "line 1: | mirror(): invalid axis '' (use x, y, z)"),
-        ("p = box(1,1,1) | mirror(axis=\"\", union=false)", "| mirror(): invalid axis ''"),
-        ("p = mirror(box(1,1,1), \"\")", "| mirror(): invalid axis ''"),
-        ("p = box(1,1,1) | align(\"\", min, 0)", "line 1: | align(): invalid axis '' (use x, y, z)"),
-        ("p = box(1,1,1) | align(axis=\"\", mode=max, val=2)", "| align(): invalid axis ''"),
-        ("p = box(1,1,1)\nq = align(p, \"\", center, 1)", "line 2: | align(): invalid axis ''"),
+        (
+            "p = box(1,1,1) | mirror(\"\")",
+            "line 1: | mirror(): invalid axis '' (use x, y, z)",
+        ),
+        (
+            "p = box(1,1,1) | mirror(axis=\"\", union=false)",
+            "| mirror(): invalid axis ''",
+        ),
+        (
+            "p = mirror(box(1,1,1), \"\")",
+            "| mirror(): invalid axis ''",
+        ),
+        (
+            "p = box(1,1,1) | align(\"\", min, 0)",
+            "line 1: | align(): invalid axis '' (use x, y, z)",
+        ),
+        (
+            "p = box(1,1,1) | align(axis=\"\", mode=max, val=2)",
+            "| align(): invalid axis ''",
+        ),
+        (
+            "p = box(1,1,1)\nq = align(p, \"\", center, 1)",
+            "line 2: | align(): invalid axis ''",
+        ),
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
@@ -291,17 +347,61 @@ fn valid_mirror_and_align_axes_act_on_that_axis() {
     // mirrored axis only. Moved to (5,6,7), its lowest corner is (4.5,5.5,6.5), and align shifts
     // it along the named axis only. Axes take either case, and only their first letter counts.
     for (dialect, src, want) in [
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(x)", [-1.5, 1.5, 2.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(\"Y\")", [0.5, -2.5, 2.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(axis=z)", [0.5, 1.5, -3.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(\"xq\")", [-1.5, 1.5, 2.5]),
-        (Dialect::Pipe, "p = mirror(move(box(1,1,1), 1, 2, 3), \"z\")", [0.5, 1.5, -3.5]),
-        (Dialect::Compact, "new p box 1 1 1\nmov p 1 2 3\nmir p y", [0.5, -2.5, 2.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(x, min, 0)", [0.0, 5.5, 6.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(\"Y\", max, 1)", [4.5, 0.0, 6.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(axis=z, mode=center, val=2)", [4.5, 5.5, 1.5]),
-        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(\"zq\", min, 0)", [4.5, 5.5, 0.0]),
-        (Dialect::Pipe, "p = align(move(box(1,1,1), 5, 6, 7), \"x\", max, -1)", [-2.0, 5.5, 6.5]),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(x)",
+            [-1.5, 1.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(\"Y\")",
+            [0.5, -2.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(axis=z)",
+            [0.5, 1.5, -3.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(1,2,3) | mirror(\"xq\")",
+            [-1.5, 1.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = mirror(move(box(1,1,1), 1, 2, 3), \"z\")",
+            [0.5, 1.5, -3.5],
+        ),
+        (
+            Dialect::Compact,
+            "new p box 1 1 1\nmov p 1 2 3\nmir p y",
+            [0.5, -2.5, 2.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(x, min, 0)",
+            [0.0, 5.5, 6.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(\"Y\", max, 1)",
+            [4.5, 0.0, 6.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(axis=z, mode=center, val=2)",
+            [4.5, 5.5, 1.5],
+        ),
+        (
+            Dialect::Pipe,
+            "p = box(1,1,1) | move(5,6,7) | align(\"zq\", min, 0)",
+            [4.5, 5.5, 0.0],
+        ),
+        (
+            Dialect::Pipe,
+            "p = align(move(box(1,1,1), 5, 6, 7), \"x\", max, -1)",
+            [-2.0, 5.5, 6.5],
+        ),
     ] {
         let mut s = Scene::new();
         s.strict_manifold = true;
@@ -309,36 +409,74 @@ fn valid_mirror_and_align_axes_act_on_that_axis() {
             panic!("valid script rejected: {src} -> {e}");
         }
         let got = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap()).bbox_min;
-        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> bbox min {got:?}, want {want:?}");
+        assert!(
+            (0..3).all(|i| (got[i] - want[i]).abs() < 1e-9),
+            "{src} -> bbox min {got:?}, want {want:?}"
+        );
     }
 }
 
 #[test]
 fn pipe_camera_and_light_names_point_to_the_render_step() {
-    for src in ["camera()", "cam = camera(fov=30)", "light()", "sun()", "key = area_light(ev=1)", "p = box(1,1,1) | light()"] {
+    for src in [
+        "camera()",
+        "cam = camera(fov=30)",
+        "light()",
+        "sun()",
+        "key = area_light(ev=1)",
+        "p = box(1,1,1) | light()",
+    ] {
         let e = pipe_err(src);
-        assert!(e.contains("sculta render --camera") && e.contains("Jolteon") && !e.contains("did you mean"), "{src} -> {e}");
-        assert!(e.contains("accepted:") && e.lines().count() == 1, "{src} -> {e}");
+        assert!(
+            e.contains("sculta render --camera")
+                && e.contains("Jolteon")
+                && !e.contains("did you mean"),
+            "{src} -> {e}"
+        );
+        assert!(
+            e.contains("accepted:") && e.lines().count() == 1,
+            "{src} -> {e}"
+        );
     }
 }
 
 #[test]
 fn pipe_unknown_names_get_a_suggestion_and_the_accepted_list() {
     let e = pipe_err("p = bx(1,1,1)");
-    assert!(e.contains("unknown function 'bx'") && e.contains("did you mean 'box'") && e.contains("accepted:"), "{e}");
+    assert!(
+        e.contains("unknown function 'bx'")
+            && e.contains("did you mean 'box'")
+            && e.contains("accepted:"),
+        "{e}"
+    );
     let mut seen = std::collections::HashSet::new();
     let accepted = e.split("accepted: ").nth(1).unwrap_or_default().split(", ");
     let repeated: Vec<&str> = accepted.filter(|name| !seen.insert(*name)).collect();
-    assert!(repeated.is_empty(), "names listed twice: {repeated:?} in {e}");
+    assert!(
+        repeated.is_empty(),
+        "names listed twice: {repeated:?} in {e}"
+    );
     let e = pipe_err("p = box(1,1,1) | bevell(all, 0.1)");
-    assert!(e.contains("unknown pipeline op 'bevell'") && e.contains("did you mean 'bevel'"), "{e}");
-    assert!(e.contains("accepted:") && e.contains("bevel") && e.lines().count() == 1, "{e}");
+    assert!(
+        e.contains("unknown pipeline op 'bevell'") && e.contains("did you mean 'bevel'"),
+        "{e}"
+    );
+    assert!(
+        e.contains("accepted:") && e.contains("bevel") && e.lines().count() == 1,
+        "{e}"
+    );
     let e = pipe_err("p = box(1,1,1, foo=3)");
-    assert!(e.contains("box()") && e.contains("unknown keyword argument 'foo'") && e.contains("valid:"), "{e}");
+    assert!(
+        e.contains("box()") && e.contains("unknown keyword argument 'foo'") && e.contains("valid:"),
+        "{e}"
+    );
     let e = pipe_err("p = box(\"a\",1,1)");
     assert!(e.contains("box()") && e.contains("expected number"), "{e}");
     let e = pipe_err("p = cyl(1)");
-    assert!(e.contains("cyl()") && e.contains("missing argument 'h'"), "{e}");
+    assert!(
+        e.contains("cyl()") && e.contains("missing argument 'h'"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -346,12 +484,15 @@ fn pipe_load_of_a_step_file_names_the_sculta_cad_import() {
     // Core load() reads .glb, .obj and .stl. STEP import lives in the opt-in sculta-cad, so the
     // error names the command that turns the file into something load() reads.
     for ext in ["step", "STP"] {
-        let path = std::env::temp_dir().join(format!("sculta_load_step_{}.{ext}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("sculta_load_step_{}.{ext}", std::process::id()));
         std::fs::write(&path, "ISO-10303-21;\nEND-ISO-10303-21;\n").expect("write the STEP file");
         let e = pipe_err(&format!("p = load({:?})", path.to_string_lossy()));
         let _ = std::fs::remove_file(&path);
         assert!(
-            e.contains("(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off)"),
+            e.contains(
+                "(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)"
+            ),
             "{e}"
         );
         assert!(e.contains("sculta-cad import-step"), "{e}");
@@ -365,16 +506,23 @@ fn sandbox_step_load_points_to_a_glb_without_requesting_a_step_upload() {
     for ext in ["STEP", "stp"] {
         let src = format!("p = load(\"plate.{ext}\")");
         let err = eval_script(&mut scene, Dialect::Pipe, &src).unwrap_err();
-        assert!(err.contains("filesystem import disabled") && err.contains("sculta-cad import-step"), "{err}");
+        assert!(
+            err.contains("filesystem import disabled") && err.contains("sculta-cad import-step"),
+            "{err}"
+        );
         assert!(!err.contains("upload 'plate."), "{err}");
     }
     let err = eval_script(&mut scene, Dialect::Pipe, "p = load(\"plate.glb\")").unwrap_err();
-    assert!(err.contains("upload 'plate.glb'") && !err.contains("sculta-cad"), "{err}");
+    assert!(
+        err.contains("upload 'plate.glb'") && !err.contains("sculta-cad"),
+        "{err}"
+    );
 }
 
 #[test]
 fn pipe_surfaces_kernel_refusals_by_operation_name() {
-    assert!(pipe_err("p = text3d(\"A\u{e7}\", height=0.5, depth=0.1)").contains("text3d: unsupported character"));
+    assert!(pipe_err("p = text3d(\"A\u{e7}\", height=0.5, depth=0.1)")
+        .contains("text3d: unsupported character"));
     assert!(pipe_err("p = revolve([(0,0),(1,0),(-0.5,1),(0,1)])").contains("negative radius"));
     assert!(pipe_err("p = box(2,2,1) | inset(top, 5)").contains("does not fit"));
     assert!(pipe_err("p = box(2,2,1) | inset(top, 0)").contains("inset: amount"));
@@ -388,10 +536,16 @@ fn pipe_open_imported_surface_points_to_solidify() {
     // A one-triangle OBJ has three boundary edges and no cutter: the hint must not talk about one.
     let mut s = Scene::new();
     s.strict_manifold = true;
-    s.insert_asset("sheet.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec());
+    s.insert_asset(
+        "sheet.obj",
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec(),
+    );
     let load = r#"p = load("sheet.obj")"#;
     let e = eval_script(&mut s, Dialect::Pipe, load).unwrap_err();
-    assert!(e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter"), "{e}");
+    assert!(
+        e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter"),
+        "{e}"
+    );
     assert!(s.part_names().is_empty());
 
     eval_script(&mut s, Dialect::Pipe, &format!("{load} | solidify(0.05)")).unwrap();
@@ -424,13 +578,34 @@ fn pipe_deform_rejects_an_axis_that_is_not_a_letter() {
     // deform(axis=) did the same. Its 2nd positional argument is the axis, so deform("bend", 60)
     // used to drop the 60 and bend 45 degrees around z.
     for (src, needle) in [
-        ("p = box(0.4,0.4,3) | deform(\"bend\", axis=5, angle=60)", "line 1: | deform(): invalid axis: got 5, not x, y or z"),
-        ("p = box(0.4,0.4,3) | deform(\"bend\", 60)", "deform(): invalid axis: got 60"),
-        ("p = box(0.4,0.4,3) | deform(\"twist\", axis=(1,0,0))", "deform(): invalid axis: got a list"),
-        ("p = box(0.4,0.4,3) | deform(\"taper\", axis=\"\")", "deform(): invalid axis '' (use x, y, z)"),
-        ("x = 1\np = box(0.4,0.4,3) | deform(\"bend\", axis=x)", "line 2: | deform(): invalid axis: got 1, not x, y or z"),
-        ("p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=5)", "deform(): invalid axis: got 5"),
-        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], true)", "deform(): invalid axis: got true"),
+        (
+            "p = box(0.4,0.4,3) | deform(\"bend\", axis=5, angle=60)",
+            "line 1: | deform(): invalid axis: got 5, not x, y or z",
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"bend\", 60)",
+            "deform(): invalid axis: got 60",
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"twist\", axis=(1,0,0))",
+            "deform(): invalid axis: got a list",
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"taper\", axis=\"\")",
+            "deform(): invalid axis '' (use x, y, z)",
+        ),
+        (
+            "x = 1\np = box(0.4,0.4,3) | deform(\"bend\", axis=x)",
+            "line 2: | deform(): invalid axis: got 1, not x, y or z",
+        ),
+        (
+            "p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=5)",
+            "deform(): invalid axis: got 5",
+        ),
+        (
+            "p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], true)",
+            "deform(): invalid axis: got true",
+        ),
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
@@ -450,7 +625,10 @@ fn pipe_deform_rejects_an_unknown_axis_letter() {
         "p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=\"q\")",
     ] {
         let e = pipe_err(src);
-        assert!(e.contains("line 1: | deform(): invalid deform axis 'q' (use x, y, z)"), "{src} -> {e}");
+        assert!(
+            e.contains("line 1: | deform(): invalid deform axis 'q' (use x, y, z)"),
+            "{src} -> {e}"
+        );
         assert!(e.lines().count() == 1, "one-line message expected: {e}");
     }
 }
@@ -466,15 +644,42 @@ fn valid_radial_and_deform_axes_still_orient_the_part() {
     for (src, want) in [
         ("p = box(1,1,1) | radial(4, r=2)", [5.0, 5.0, 1.0]),
         ("p = box(1,1,1) | radial(4, r=2, axis=x)", [1.0, 5.0, 5.0]),
-        ("p = box(1,1,1) | radial(4, r=2, axis=\"Y\")", [5.0, 1.0, 5.0]),
-        ("p = box(1,1,1) | pattern_radial(4, 2, axis=\"xq\")", [1.0, 5.0, 5.0]),
-        ("p = box(0.4,0.4,3) | deform(\"twist\", angle=90)", [d, d, 3.0]),
-        ("p = box(3,0.4,0.4) | deform(\"twist\", axis=x, angle=90)", [3.0, d, d]),
-        ("p = box(0.4,3,0.4) | deform(\"twist\", \"Y\", 90)", [d, 3.0, d]),
-        ("p = box(3,0.4,0.4) | deform(\"twist\", axis=\"xq\", angle=90)", [3.0, d, d]),
-        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"x\")", [2.0, 0.4, 0.4]),
-        ("p = box(0.4,2,0.4) | deform(\"curve\", path=[(0,0,0),(0,2,0)], axis=y)", [0.4, 2.0, 0.4]),
-        ("p = box(0.4,0.4,2) | deform(\"curve\", path=[(0,0,0),(0,0,2)])", [0.4, 0.4, 2.0]),
+        (
+            "p = box(1,1,1) | radial(4, r=2, axis=\"Y\")",
+            [5.0, 1.0, 5.0],
+        ),
+        (
+            "p = box(1,1,1) | pattern_radial(4, 2, axis=\"xq\")",
+            [1.0, 5.0, 5.0],
+        ),
+        (
+            "p = box(0.4,0.4,3) | deform(\"twist\", angle=90)",
+            [d, d, 3.0],
+        ),
+        (
+            "p = box(3,0.4,0.4) | deform(\"twist\", axis=x, angle=90)",
+            [3.0, d, d],
+        ),
+        (
+            "p = box(0.4,3,0.4) | deform(\"twist\", \"Y\", 90)",
+            [d, 3.0, d],
+        ),
+        (
+            "p = box(3,0.4,0.4) | deform(\"twist\", axis=\"xq\", angle=90)",
+            [3.0, d, d],
+        ),
+        (
+            "p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"x\")",
+            [2.0, 0.4, 0.4],
+        ),
+        (
+            "p = box(0.4,2,0.4) | deform(\"curve\", path=[(0,0,0),(0,2,0)], axis=y)",
+            [0.4, 2.0, 0.4],
+        ),
+        (
+            "p = box(0.4,0.4,2) | deform(\"curve\", path=[(0,0,0),(0,0,2)])",
+            [0.4, 0.4, 2.0],
+        ),
     ] {
         let mut s = Scene::new();
         s.strict_manifold = true;
@@ -482,25 +687,58 @@ fn valid_radial_and_deform_axes_still_orient_the_part() {
             panic!("valid script rejected: {src} -> {e}");
         }
         let got = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
-        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
+        assert!(
+            (0..3).all(|i| (got[i] - want[i]).abs() < 1e-9),
+            "{src} -> size {got:?}, want {want:?}"
+        );
     }
 }
 
 #[test]
 fn compact_rejects_trailing_tokens_and_bad_enums() {
     for (src, needle) in [
-        ("new a box 1 1 1\nmov a 1 2 3 4", "mov: unexpected trailing token '4'"),
-        ("new a box 1 1 1\nscl a 1 2 3 4", "scl: unexpected trailing token"),
-        ("new a box 1 1 1\nshl a 0.1 open extra", "shl: unexpected trailing token 'extra'"),
-        ("new a box 1 1 1\nshl a 0.1 opn", "shl: expected open or closed"),
-        ("new a box 1 1 1\nins a top 0.1 0.1 9", "ins: unexpected trailing token"),
-        ("new a box 1 1 1\nsubdiv a 1 2", "subdiv: unexpected trailing token"),
-        ("new a box 1 1 1\nsubdiv a -1", "subdiv: n must be a whole number"),
-        ("new a box 1 1 1\nbev a all 0.1 2.5", "bev: segs must be a whole number"),
+        (
+            "new a box 1 1 1\nmov a 1 2 3 4",
+            "mov: unexpected trailing token '4'",
+        ),
+        (
+            "new a box 1 1 1\nscl a 1 2 3 4",
+            "scl: unexpected trailing token",
+        ),
+        (
+            "new a box 1 1 1\nshl a 0.1 open extra",
+            "shl: unexpected trailing token 'extra'",
+        ),
+        (
+            "new a box 1 1 1\nshl a 0.1 opn",
+            "shl: expected open or closed",
+        ),
+        (
+            "new a box 1 1 1\nins a top 0.1 0.1 9",
+            "ins: unexpected trailing token",
+        ),
+        (
+            "new a box 1 1 1\nsubdiv a 1 2",
+            "subdiv: unexpected trailing token",
+        ),
+        (
+            "new a box 1 1 1\nsubdiv a -1",
+            "subdiv: n must be a whole number",
+        ),
+        (
+            "new a box 1 1 1\nbev a all 0.1 2.5",
+            "bev: segs must be a whole number",
+        ),
         ("new a box 1 1 1\nmir a xyz", "mir: invalid axis 'xyz'"),
-        ("new a box 1 1 1\nmir a x y", "mir: unexpected trailing token"),
+        (
+            "new a box 1 1 1\nmir a x y",
+            "mir: unexpected trailing token",
+        ),
         ("new a box 1 1 1\nz0 a 1 2", "z0: unexpected trailing token"),
-        ("new a box 1 1 1\nundo now", "undo: unexpected trailing token"),
+        (
+            "new a box 1 1 1\nundo now",
+            "undo: unexpected trailing token",
+        ),
         ("new a box 1 1 1 9", "unexpected trailing token '9'"),
         ("frob a 1", "unknown command 'frob' (accepted:"),
         ("new a bx 1 1 1", "unknown primitive 'bx'"),
@@ -511,7 +749,12 @@ fn compact_rejects_trailing_tokens_and_bad_enums() {
     }
     let mut s = Scene::new();
     s.strict_manifold = true;
-    eval_script(&mut s, Dialect::Compact, "new a box 2 2 1\nmov a 1 2 3\nshl a 0.1 closed\nmir a x").unwrap();
+    eval_script(
+        &mut s,
+        Dialect::Compact,
+        "new a box 2 2 1\nmov a 1 2 3\nshl a 0.1 closed\nmir a x",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -545,9 +788,15 @@ fn compact_rejects_an_axis_other_than_x_y_z() {
     // `ax` takes x, y or z (any case) like the inline axis token; any other token or a missing
     // value is an error instead of a part left on z.
     for (src, needle) in [
-        ("new a cyl 0.5 2 ax q", "line 1: ax: invalid axis 'q' (usage: ax x|y|z)"),
+        (
+            "new a cyl 0.5 2 ax q",
+            "line 1: ax: invalid axis 'q' (usage: ax x|y|z)",
+        ),
         ("new a cyl 0.5 2 ax xq", "ax: invalid axis 'xq'"),
-        ("new a box 2 2 2\nsub a cyl 0.3 3 ax q", "line 2: ax: invalid axis 'q'"),
+        (
+            "new a box 2 2 2\nsub a cyl 0.3 3 ax q",
+            "line 2: ax: invalid axis 'q'",
+        ),
         ("new a cyl 0.5 2 ax", "line 1: ax requires x|y|z"),
     ] {
         let e = compact_err(src);
@@ -564,11 +813,23 @@ fn valid_primitive_axes_orient_the_part() {
         (Dialect::Pipe, "p = cyl(0.5, 2)", [1.0, 1.0, 2.0]),
         (Dialect::Pipe, "p = cyl(0.5, 2, axis=z)", [1.0, 1.0, 2.0]),
         (Dialect::Pipe, "p = cyl(0.5, 2, axis=x)", [2.0, 1.0, 1.0]),
-        (Dialect::Pipe, "p = cyl(0.5, 2, axis=\"X\")", [2.0, 1.0, 1.0]),
+        (
+            Dialect::Pipe,
+            "p = cyl(0.5, 2, axis=\"X\")",
+            [2.0, 1.0, 1.0],
+        ),
         (Dialect::Pipe, "p = cyl(0.5, 2, 32, \"y\")", [1.0, 2.0, 1.0]),
         (Dialect::Pipe, "p = cone(0.5, 0.25, 2, 16)", [1.0, 1.0, 2.0]),
-        (Dialect::Pipe, "p = cone(0.5, 0.25, 2, axis=y)", [1.0, 2.0, 1.0]),
-        (Dialect::Pipe, "p = pipe(0.5, 0.25, 2, 32, \"x\")", [2.0, 1.0, 1.0]),
+        (
+            Dialect::Pipe,
+            "p = cone(0.5, 0.25, 2, axis=y)",
+            [1.0, 2.0, 1.0],
+        ),
+        (
+            Dialect::Pipe,
+            "p = pipe(0.5, 0.25, 2, 32, \"x\")",
+            [2.0, 1.0, 1.0],
+        ),
         (Dialect::Compact, "new p cyl 0.5 2 ax x", [2.0, 1.0, 1.0]),
         (Dialect::Compact, "new p cyl 0.5 2 ax Y", [1.0, 2.0, 1.0]),
         (Dialect::Compact, "new p cyl 0.5 2 x", [2.0, 1.0, 1.0]),
@@ -579,7 +840,10 @@ fn valid_primitive_axes_orient_the_part() {
             panic!("valid script rejected: {src} -> {e}");
         }
         let got = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
-        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
+        assert!(
+            (0..3).all(|i| (got[i] - want[i]).abs() < 1e-9),
+            "{src} -> size {got:?}, want {want:?}"
+        );
     }
 }
 
@@ -594,7 +858,10 @@ fn pipe_clamps_zero_loft_segments_without_enabling_exact_mode() {
         &format!("p = loft({rings}, segs=0)"),
     )
     .expect("mixed rings should resample at the minimum count");
-    assert!(obs.warnings.iter().any(|w| w.contains("segs=0 clamped to 8")));
+    assert!(obs
+        .warnings
+        .iter()
+        .any(|w| w.contains("segs=0 clamped to 8")));
     assert_eq!(scene.get_part("p").expect("loft").verts.len(), 16);
 
     let err = pipe_err(&format!("p = loft({rings}, exact=true)"));
@@ -652,11 +919,17 @@ fn pipe_spec_kwargs_extrude2d_z0_and_readable_syntax_errors() {
     )
     .unwrap();
     let bb = s.get_part("e").unwrap().aabb();
-    assert!((bb.min.z - 2.0).abs() < 1e-9 && (bb.max.z - 5.0).abs() < 1e-9, "bbox={bb:?}");
+    assert!(
+        (bb.min.z - 2.0).abs() < 1e-9 && (bb.max.z - 5.0).abs() < 1e-9,
+        "bbox={bb:?}"
+    );
 
     // Parser syntax errors use readable token descriptions, not internal enum names.
     let err = pipe_err("a = box(1, 1");
-    assert!(err.contains("expected ')'") && err.contains("end of input"), "err={err}");
+    assert!(
+        err.contains("expected ')'") && err.contains("end of input"),
+        "err={err}"
+    );
 }
 
 #[test]
@@ -674,7 +947,11 @@ fn pipe_nesting_limit_names_the_depth_a_script_can_write() {
         if let Err(e) = eval_script(&mut s, Dialect::Pipe, &nested(deep)) {
             panic!("{deep} levels of {open} should evaluate: {e}");
         }
-        assert!(pipe_err(&nested(deep + 1)).contains("nesting exceeds limit"), "{open} x {}", deep + 1);
+        assert!(
+            pipe_err(&nested(deep + 1)).contains("nesting exceeds limit"),
+            "{open} x {}",
+            deep + 1
+        );
     }
 }
 
@@ -685,9 +962,18 @@ fn pipe_rejects_non_finite_numbers_where_they_are_written() {
     // in vertices later, as an opaque `NaN=8` invariant failure.
     for (src, needle) in [
         ("x = 1e999", "line 1: non-finite number '1e999'"),
-        ("p = box(1,1,1) | color(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
-        ("p = box(1,1,1) | move(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
-        ("p = box(1,1,1) | color(deg(1e308), 0, 0)", "deg: non-finite"),
+        (
+            "p = box(1,1,1) | color(1e999, 0, 0)",
+            "line 1: non-finite number '1e999'",
+        ),
+        (
+            "p = box(1,1,1) | move(1e999, 0, 0)",
+            "line 1: non-finite number '1e999'",
+        ),
+        (
+            "p = box(1,1,1) | color(deg(1e308), 0, 0)",
+            "deg: non-finite",
+        ),
     ] {
         let e = pipe_err(src);
         assert!(e.contains(needle), "{src} -> {e}");
@@ -699,12 +985,30 @@ fn pipe_rejects_non_finite_numbers_where_they_are_written() {
 fn compact_rejects_non_finite_numbers_and_shorthand_operands() {
     // `inf`, `nan` and `1e999` all parse as f64, and `1/inf` used to become a silent 0.
     for (src, needle) in [
-        ("new a box 1 1 1\nmov a inf 0 0", "line 2: non-finite number 'inf'"),
-        ("new a box 1 1 1\nmov a nan 0 0", "line 2: non-finite number 'nan'"),
-        ("new a box 1 1 1\nmov a 1e999 0 0", "line 2: non-finite number '1e999'"),
-        ("new a box 1 1 1\nmov a 1/inf 0 0", "line 2: non-finite number '1/inf'"),
-        ("new a box 1 1 1 @ 1/0 0 0", "line 1: non-finite number '1/0'"),
-        ("new a box 1 1 1 @ 0*inf 0 0", "line 1: non-finite number '0*inf'"),
+        (
+            "new a box 1 1 1\nmov a inf 0 0",
+            "line 2: non-finite number 'inf'",
+        ),
+        (
+            "new a box 1 1 1\nmov a nan 0 0",
+            "line 2: non-finite number 'nan'",
+        ),
+        (
+            "new a box 1 1 1\nmov a 1e999 0 0",
+            "line 2: non-finite number '1e999'",
+        ),
+        (
+            "new a box 1 1 1\nmov a 1/inf 0 0",
+            "line 2: non-finite number '1/inf'",
+        ),
+        (
+            "new a box 1 1 1 @ 1/0 0 0",
+            "line 1: non-finite number '1/0'",
+        ),
+        (
+            "new a box 1 1 1 @ 0*inf 0 0",
+            "line 1: non-finite number '0*inf'",
+        ),
     ] {
         let e = compact_err(src);
         assert!(e.contains(needle), "{src:?} -> {e}");
@@ -716,16 +1020,33 @@ fn compact_rejects_non_finite_numbers_and_shorthand_operands() {
 fn finite_numbers_still_parse_in_every_notation() {
     let mut s = Scene::new();
     s.strict_manifold = true;
-    eval_script(&mut s, Dialect::Pipe, "p = box(1e0, 1.5e-1, 2E+0) | move(deg(1), 0, 0)").unwrap();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "p = box(1e0, 1.5e-1, 2E+0) | move(deg(1), 0, 0)",
+    )
+    .unwrap();
     let inv = sculta_core::MeshInvariants::compute(s.get_part("p").unwrap());
-    assert!((inv.volume - 0.3).abs() < 1e-9, "1 x 0.15 x 2 box, got vol={}", inv.volume);
-    assert!((inv.bbox_min[0] - 56.795_779_5).abs() < 1e-6, "moved by deg(1), got x={}", inv.bbox_min[0]);
+    assert!(
+        (inv.volume - 0.3).abs() < 1e-9,
+        "1 x 0.15 x 2 box, got vol={}",
+        inv.volume
+    );
+    assert!(
+        (inv.bbox_min[0] - 56.795_779_5).abs() < 1e-6,
+        "moved by deg(1), got x={}",
+        inv.bbox_min[0]
+    );
 
     let mut s = Scene::new();
     s.strict_manifold = true;
     eval_script(&mut s, Dialect::Compact, "new a box 1e0 2/4 3*0.5").unwrap();
     let inv = sculta_core::MeshInvariants::compute(s.get_part("a").unwrap());
-    assert!((inv.volume - 0.75).abs() < 1e-9, "1 x 0.5 x 1.5 box, got vol={}", inv.volume);
+    assert!(
+        (inv.volume - 0.75).abs() < 1e-9,
+        "1 x 0.5 x 1.5 box, got vol={}",
+        inv.volume
+    );
 }
 
 #[test]
@@ -853,7 +1174,13 @@ fn box_errors_state_the_exclusive_dimension_minimum() {
             .unwrap_err()
             .to_string(),
     ] {
-        assert!(err.contains("box requires finite dimensions > 1e-9"), "{err}");
-        assert!(err.contains("sx=") && err.contains("sy=") && err.contains("sz="), "{err}");
+        assert!(
+            err.contains("box requires finite dimensions > 1e-9"),
+            "{err}"
+        );
+        assert!(
+            err.contains("sx=") && err.contains("sy=") && err.contains("sz="),
+            "{err}"
+        );
     }
 }

@@ -1,15 +1,16 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
-use crate::import::GlbImportWarnings;
 use crate::boolean::{
-    boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck, ToolNudge,
-    BOOLEAN_APPROXIMATE_CODE,
+    boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck,
+    ToolNudge, BOOLEAN_APPROXIMATE_CODE,
 };
 use crate::export_opts::{
-    export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions,
+    export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named,
+    ExportSettings, GlbOptions,
 };
 use crate::features::{extract_features, MeshFeatures};
+use crate::import::GlbImportWarnings;
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
@@ -25,7 +26,8 @@ use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 /// What to do about overlapping shells. Only `mirror`, `array` and `radial` take `union=`.
-const OVERLAP_HINT: &str = "Split the shells into separate parts or use union=true with mirror, array or radial.";
+const OVERLAP_HINT: &str =
+    "Split the shells into separate parts or use union=true with mirror, array or radial.";
 
 #[derive(Debug, Error)]
 pub enum SceneError {
@@ -100,7 +102,9 @@ impl CachedPart {
     }
 
     fn sealed_cavities(&self) -> usize {
-        *self.sealed_cavities.get_or_init(|| crate::boolean::count_sealed_cavities(&self.mesh))
+        *self
+            .sealed_cavities
+            .get_or_init(|| crate::boolean::count_sealed_cavities(&self.mesh))
     }
 
     fn self_ix_check(&self) -> OverlapCheck {
@@ -460,7 +464,11 @@ impl Scene {
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
         let target = Path::new(path_or_key);
         if !self.allow_fs_import {
-            if let Some(hint) = target.extension().and_then(|s| s.to_str()).and_then(crate::import::step_import_hint) {
+            if let Some(hint) = target
+                .extension()
+                .and_then(|s| s.to_str())
+                .and_then(crate::import::step_import_hint)
+            {
                 return Err(format!(
                     "filesystem import disabled in sandboxed mode. {hint}, then attach the GLB as an asset or load it with native sculta"
                 ));
@@ -573,7 +581,12 @@ impl Scene {
         yup: Option<bool>,
         keep_frames: bool,
     ) -> Result<Vec<String>, SceneError> {
-        self.import_glb_scene_with_warnings(path, yup, keep_frames, &mut GlbImportWarnings::default())
+        self.import_glb_scene_with_warnings(
+            path,
+            yup,
+            keep_frames,
+            &mut GlbImportWarnings::default(),
+        )
     }
 
     /// Place a GLB scene and report discarded texture features.
@@ -585,14 +598,17 @@ impl Scene {
         warnings: &mut GlbImportWarnings,
     ) -> Result<Vec<String>, SceneError> {
         let mut frames = crate::import::GroupFrames::new();
-        let parts = self.read_scene_parts(path, yup, keep_frames.then_some(&mut frames), warnings)
+        let parts = self
+            .read_scene_parts(path, yup, keep_frames.then_some(&mut frames), warnings)
             .map_err(SceneError::OpFailed)?;
         for (path, frame) in &mut frames {
             for t in &mut frame.translation {
                 *t /= self.unit.meters_per_unit();
             }
             if self.group_frames.get(path).is_some_and(|old| old != frame) {
-                return Err(SceneError::OpFailed(format!("conflicting group frame '{path}'")));
+                return Err(SceneError::OpFailed(format!(
+                    "conflicting group frame '{path}'"
+                )));
             }
         }
         let tx = self.begin_transaction();
@@ -845,10 +861,12 @@ impl Scene {
     /// Export `mesh` (typically from [`Scene::merged_mesh`]) to in-memory bytes by extension,
     /// using this scene's model unit.
     pub fn export_mesh_bytes(&self, mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
-        self.require_unperturbed_session().map_err(|e| e.to_string())?;
+        self.require_unperturbed_session()
+            .map_err(|e| e.to_string())?;
         let clean = ext.trim_start_matches('.');
         if clean.eq_ignore_ascii_case("gltf") {
-            let glb = crate::export_opts::export_mesh_bytes_opts(mesh, "glb", &self.glb_options(true))?;
+            let glb =
+                crate::export_opts::export_mesh_bytes_opts(mesh, "glb", &self.glb_options(true))?;
             let glb = self.mark_approximate_glb(glb)?;
             return crate::export::glb_to_gltf_bytes(&glb);
         }
@@ -976,8 +994,13 @@ impl Scene {
         {
             opts.deduplicate = false;
         }
-        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_transforms())
-            .map_err(SceneError::OpFailed)?;
+        let glb = crate::export::write_grouped_scene_glb(
+            &nodes,
+            self.unit,
+            opts,
+            &self.group_transforms(),
+        )
+        .map_err(SceneError::OpFailed)?;
         let extras: Vec<(&str, serde_json::Value)> = self
             .parts
             .iter()
@@ -1125,6 +1148,70 @@ impl Scene {
                 let merged = self.merged_scene_mesh()?;
                 crate::export::write_off_bytes(&merged).map_err(SceneError::OpFailed)
             }
+            "usda" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_usda_bytes_with_unit(&refs, self.unit, true)
+                    .map_err(SceneError::OpFailed)
+            }
+            "usdz" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_usdz_bytes_with_unit(&refs, self.unit, true)
+                    .map_err(SceneError::OpFailed)
+            }
+            "dae" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_dae_bytes_with_unit(&refs, self.unit, false)
+                    .map_err(SceneError::OpFailed)
+            }
+            "amf" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_amf_bytes_with_unit(&refs, self.unit)
+                    .map_err(SceneError::OpFailed)
+            }
+            "x3d" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_x3d_bytes(&refs, true).map_err(SceneError::OpFailed)
+            }
+            "wrl" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_scene_wrl_bytes(&refs, true).map_err(SceneError::OpFailed)
+            }
+            "vox" => {
+                let merged = self.merged_scene_mesh()?;
+                crate::export::write_vox_bytes(&merged, 32).map_err(SceneError::OpFailed)
+            }
+            "dxf" => {
+                let meshes = self.collect_scene_meshes()?;
+                let refs: Vec<(&str, &PolyMesh)> = meshes
+                    .iter()
+                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                    .collect();
+                crate::export::write_dxf_mesh_bytes(&refs).map_err(SceneError::OpFailed)
+            }
             "step" | "stp" => {
                 let meshes = self.collect_scene_meshes()?;
                 let refs: Vec<(&str, &PolyMesh)> = meshes
@@ -1143,8 +1230,8 @@ impl Scene {
                     "scene export",
                     other,
                     &[
-                        "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "step", "stp", "png",
-                        "svg",
+                        "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae",
+                        "amf", "x3d", "wrl", "vox", "dxf", "step", "stp", "png", "svg",
                     ],
                 ),
             )),
@@ -1152,7 +1239,8 @@ impl Scene {
     }
 
     /// Export all named scene parts as a multi-part scene file
-    /// (`.glb`, `.gltf`, `.blend`, `.obj`, `.3mf`, `.stl`, `.ply`, `.off`, `.step`, `.stp`, `.png`, `.svg`).
+    /// (`.glb`, `.gltf`, `.blend`, `.obj`, `.3mf`, `.stl`, `.ply`, `.off`, `.usda`, `.usdz`,
+    /// `.dae`, `.amf`, `.x3d`, `.wrl`, `.vox`, `.dxf`, `.step`, `.stp`, `.png`, `.svg`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_scene_path(&self, path: &Path) -> Result<usize, SceneError> {
         self.require_unperturbed_session()?;
@@ -1166,11 +1254,13 @@ impl Scene {
                 let bytes = self.export_scene_glb_bytes(true)?;
                 crate::export::write_blend_from_glb_bytes(&bytes, path)
                     .map_err(SceneError::OpFailed)?;
-                let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+                let len = std::fs::metadata(path)
+                    .map(|m| m.len() as usize)
+                    .unwrap_or(0);
                 Ok(len)
             }
-            "glb" | "gltf" | "obj" | "3mf" | "stl" | "ply" | "off" | "step" | "stp" | "png"
-            | "svg" => {
+            "glb" | "gltf" | "obj" | "3mf" | "stl" | "ply" | "off" | "usda" | "usdz" | "dae"
+            | "amf" | "x3d" | "wrl" | "vox" | "dxf" | "step" | "stp" | "png" | "svg" => {
                 let bytes = self.export_scene_bytes(&ext)?;
                 std::fs::write(path, &bytes).map_err(|e| SceneError::OpFailed(e.to_string()))?;
                 Ok(bytes.len())
@@ -1286,8 +1376,13 @@ impl Scene {
         // the last state restored by undo, or the starting state for a plain eval.
         let remaining = self.history.undo_stack.len();
         let popped = tx.history.undo_stack.len().saturating_sub(remaining);
-        let baseline = tx.history.undo_stack.get(remaining).unwrap_or(&tx.pre_snapshot);
-        let settings_changed = self.unit != baseline.unit || self.export_settings != baseline.export_settings;
+        let baseline = tx
+            .history
+            .undo_stack
+            .get(remaining)
+            .unwrap_or(&tx.pre_snapshot);
+        let settings_changed =
+            self.unit != baseline.unit || self.export_settings != baseline.export_settings;
         let edits = self.revision - tx.pre_revision > popped as u64
             || settings_changed
             || self.scalars != baseline.scalars;
@@ -1513,7 +1608,11 @@ impl Scene {
     /// O(1) lookup of `(self_intersection_certified, manifold_certified)` when `arc` is the exact
     /// immutable `Arc<PolyMesh>` currently stored under `name`. Avoids re-hashing unchanged parts.
     #[doc(hidden)]
-    pub fn part_certificates_for_arc(&self, name: &str, arc: &Arc<PolyMesh>) -> Option<(bool, bool)> {
+    pub fn part_certificates_for_arc(
+        &self,
+        name: &str,
+        arc: &Arc<PolyMesh>,
+    ) -> Option<(bool, bool)> {
         let cp = self.parts.get(name)?;
         Arc::ptr_eq(&cp.mesh, arc).then_some(cp.certs)
     }
@@ -1521,7 +1620,11 @@ impl Scene {
     /// The instance set that already exports a node called `name`: a one-member set is
     /// named `set`, a larger one `set_0`, `set_1`, ...
     fn instance_set_with_node<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        if self.instances.get(name).is_some_and(|members| members.len() == 1) {
+        if self
+            .instances
+            .get(name)
+            .is_some_and(|members| members.len() == 1)
+        {
             return Some(name);
         }
         let (set, index) = name.rsplit_once('_')?;
@@ -1531,7 +1634,11 @@ impl Scene {
         (members.get(index)?.name == name).then_some(set.as_str())
     }
 
-    pub fn set_part(&mut self, name: impl Into<String>, mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
+    pub fn set_part(
+        &mut self,
+        name: impl Into<String>,
+        mesh: PolyMesh,
+    ) -> Result<MeshInvariants, SceneError> {
         self.set_part_certified(name, mesh, None)
     }
 
@@ -1701,18 +1808,27 @@ impl Scene {
     }
 
     fn group_path(group: &str) -> String {
-        group.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+        group
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     /// Set the export origin of a whole group path, including future descendants.
     pub fn set_group_pivot(&mut self, group: &str, pivot: Pivot) -> Result<(), SceneError> {
         let path = Self::group_path(group);
         if path.is_empty() {
-            return Err(SceneError::OpFailed("group pivot requires a non-empty path".into()));
+            return Err(SceneError::OpFailed(
+                "group pivot requires a non-empty path".into(),
+            ));
         }
         if let Pivot::Point(p) = pivot {
             if p.iter().any(|v| !(*v as f32).is_finite()) {
-                return Err(SceneError::OpFailed("group pivot exceeds glTF coordinate range".into()));
+                return Err(SceneError::OpFailed(
+                    "group pivot exceeds glTF coordinate range".into(),
+                ));
             }
         }
         if pivot == Pivot::Origin {
@@ -1727,8 +1843,11 @@ impl Scene {
     // A rotated instance can have a tighter box than its transformed prototype AABB.
     // Visit its vertices once and share the result across all interested ancestors.
     fn group_transforms(&self) -> BTreeMap<&str, Trs> {
-        let mut frames: BTreeMap<_, _> = self.group_frames.iter()
-            .map(|(path, frame)| (path.as_str(), *frame)).collect();
+        let mut frames: BTreeMap<_, _> = self
+            .group_frames
+            .iter()
+            .map(|(path, frame)| (path.as_str(), *frame))
+            .collect();
         if self.group_pivots.is_empty() {
             return frames;
         }
@@ -1737,7 +1856,10 @@ impl Scene {
             let mut group = node.group;
             let mut placed = None;
             while let Some(path) = group {
-                if matches!(self.group_pivots.get(path), Some(Pivot::Base | Pivot::Center)) {
+                if matches!(
+                    self.group_pivots.get(path),
+                    Some(Pivot::Base | Pivot::Center)
+                ) {
                     let bb = placed.get_or_insert_with(|| {
                         let mut bb = Aabb::empty();
                         for &v in &node.mesh.verts {
@@ -1755,8 +1877,16 @@ impl Scene {
             }
         }
         for (path, pivot) in &self.group_pivots {
-            let origin = pivot.resolve_bounds(|| bounds.get(path.as_str()).copied().unwrap_or_else(Aabb::empty));
-            frames.entry(path.as_str()).or_insert(Trs::IDENTITY).translation = [origin.x, origin.y, origin.z];
+            let origin = pivot.resolve_bounds(|| {
+                bounds
+                    .get(path.as_str())
+                    .copied()
+                    .unwrap_or_else(Aabb::empty)
+            });
+            frames
+                .entry(path.as_str())
+                .or_insert(Trs::IDENTITY)
+                .translation = [origin.x, origin.y, origin.z];
         }
         frames
     }
@@ -1861,7 +1991,10 @@ impl Scene {
                      Pick another name= or rename the part"
                 )));
             }
-            if let Some(owner) = self.instance_set_with_node(node).filter(|&owner| owner != name) {
+            if let Some(owner) = self
+                .instance_set_with_node(node)
+                .filter(|&owner| owner != name)
+            {
                 return Err(SceneError::OpFailed(format!(
                     "inst '{name}' would export a node '{node}' already in instance set '{owner}'"
                 )));
@@ -2080,9 +2213,10 @@ impl Scene {
         let a_certs = self.part_certificates_for_arc(target, &a);
         let b = Arc::clone(self.get_part(other)?);
         let op = self.next_op();
-        let ((res, certs), events) =
-            with_tool_nudge_report(|| boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op))
-                .map_err(SceneError::OpFailed)?;
+        let ((res, certs), events) = with_tool_nudge_report(|| {
+            boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op)
+        })
+        .map_err(SceneError::OpFailed)?;
         let inv = self.set_reported_part(target, res, Some(certs), &events)?;
         if !keep_other && target != other {
             self.parts.remove(other);
@@ -2100,8 +2234,8 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let (res, events) =
-            with_tool_nudge_report(|| ops::extrude_faces(&m, sel, dist, dir, op)).map_err(SceneError::OpFailed)?;
+        let (res, events) = with_tool_nudge_report(|| ops::extrude_faces(&m, sel, dist, dir, op))
+            .map_err(SceneError::OpFailed)?;
         self.set_reported_part(target, res, None, &events)
     }
 
@@ -2158,7 +2292,8 @@ impl Scene {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let (res, events) =
-            with_tool_nudge_report(|| ops::shell_solid(&m, thickness, open_top, op)).map_err(SceneError::OpFailed)?;
+            with_tool_nudge_report(|| ops::shell_solid(&m, thickness, open_top, op))
+                .map_err(SceneError::OpFailed)?;
         self.set_reported_part(target, res, None, &events)
     }
 
@@ -2226,7 +2361,8 @@ impl Scene {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let (res, events) =
-            with_tool_nudge_report(|| ops::mirror_mesh(&m, axis, union_with_orig, op)).map_err(SceneError::OpFailed)?;
+            with_tool_nudge_report(|| ops::mirror_mesh(&m, axis, union_with_orig, op))
+                .map_err(SceneError::OpFailed)?;
         self.set_reported_part(target, res, None, &events)
     }
 
@@ -2255,7 +2391,15 @@ impl Scene {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let (res, events) = with_tool_nudge_report(|| {
-            ops::array_radial_ex_bounded(&m, count, 0.0, 'z', union_all, self.max_faces_per_part, op)
+            ops::array_radial_ex_bounded(
+                &m,
+                count,
+                0.0,
+                'z',
+                union_all,
+                self.max_faces_per_part,
+                op,
+            )
         })
         .map_err(SceneError::OpFailed)?;
         self.set_reported_part(target, res, None, &events)
@@ -2309,11 +2453,17 @@ impl Scene {
                 .parts
                 .get(p)
                 .ok_or_else(|| SceneError::UnknownPart(p.to_string(), self.part_list_str()))?;
-            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb")) {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+            {
                 let bytes = self.export_part_glb_bytes(Some(p))?;
                 std::fs::write(path, bytes)
                     .map_err(|e| SceneError::OpFailed(format!("create {}: {e}", path.display())))?;
-            } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gltf")) {
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
+            {
                 let glb = self.export_part_glb_bytes(Some(p))?;
                 let bytes = crate::export::glb_to_gltf_bytes(&glb).map_err(SceneError::OpFailed)?;
                 std::fs::write(path, bytes)
@@ -2338,7 +2488,11 @@ impl Scene {
     ) -> Observation {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
-        if self.boolean_approximate && !warnings.iter().any(|w| w.contains(BOOLEAN_APPROXIMATE_CODE)) {
+        if self.boolean_approximate
+            && !warnings
+                .iter()
+                .any(|w| w.contains(BOOLEAN_APPROXIMATE_CODE))
+        {
             warnings.push(format!("{BOOLEAN_APPROXIMATE_CODE}: scene history includes a Boolean with a shifted tool. Individual affected parts are unknown."));
         }
         let mut lines = vec![String::new()];

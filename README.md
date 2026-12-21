@@ -25,7 +25,7 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 - **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
 - **Spatial Constraints, Feature Queries & Deterministic Craftsmanship Lint:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), BVH-accelerated 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, deterministic `features(part)` geometric fact extraction (planes, bores/bosses, symmetry, `min`/`p01`/`med` wall thickness — cached lazily per part and available via `sculta inspect <mesh>` or MCP `inspect(part=...)`), Euler genus (`g`) diagnostics, and `sculta lint` / `--critique` / MCP `inspect({ lint: true })` (zero-ML-weight craftsmanship checks + pairwise assembly contact graph: `INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`; emits 0 extra tokens on clean builds).
 - **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with branchless SSAO-lite + depth silhouettes + L1-streaming pure-Rust Deflate compression (`~20–75 KB` PNG in ~2.8 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`sculta draw`).
-- **Universal 3D Format Converter, Import & Export:** Pure-Rust, zero-new-dependency import of `.glb`, `.gltf` (embedded data URIs & external `.bin`), `.obj` (multi-part `o`/`g`), `.stl`, `.3mf` (OPC ZIP with Store & DEFLATE decompression, `model/@unit`, components, transforms & materials), `.ply` (ASCII, binary LE/BE & colors), and `.off` (`OFF`/`COFF`/`NOFF`/`4OFF`) via `load(...)`, `sculta inspect`, or `sculta convert` / `sculta_core::convert`. Convert directly to `.glb` (PBR factors, analytic `{Plane, Cylinder, Cone, Sphere, Torus}` + structured `R × C` sweep/loft/sheet + LSCM UVs via `unwrap()`, and lossless `sculta_surfaces` / `sculta_tri_surfaces` / `quad_tris` B-Rep & quad-topology handshake for `100%` pure-quad retopology in [Hullyeah](https://github.com/wrong-nebula/hullyeah)), self-contained `.gltf`, analytic B-Rep ISO 10303-21 `.step` AP214 (lifts `PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, and `TOROIDAL_SURFACE` with exact `LINE`/`CIRCLE`/`ELLIPSE`/C¹ `B_SPLINE_CURVE` edges, verified against OpenCASCADE 8.0, with automatic watertight planar-facet fallback for deformed/imported meshes), `.3mf`, `.stl`, `.obj`, `.ply`, `.off`, `.svg`, `.png`, and export-only `.blend` (via optional local Blender bridge; see the [format matrix](docs/reference/language-and-formats.md#export-and-import-formats)) — with unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), pivot/smoothing defaults, multi-part preservation (`--merge` to combine), and topology-preserving QEM decimation (`| decimate(0.5)`). Declare your model unit with `units("mm")` (or `sculta eval --unit mm`; default metres) and `.3mf`/`.step` carry it, `.glb`/`.gltf` scale to metres (see [what survives a `.glb` round trip](docs/reference/language-and-formats.md#what-survives-a-glb-import--export-round-trip)).
+- **Universal 3D & 2D↔3D Format Converter, Import & Export:** Pure-Rust, zero-new-dependency import and conversion across **20 formats**: `.glb`, `.gltf` (embedded data URIs & external `.bin`), `.obj` (multi-part `o`/`g`), `.stl` (binary & ASCII), `.3mf` (OPC ZIP with Store & DEFLATE, `model/@unit`, components, transforms & materials), `.ply` (ASCII, binary LE/BE & colors), `.off` (`OFF`/`COFF`/`NOFF`/`4OFF`), `.usda` (OpenUSD ASCII with Xform hierarchy & `metersPerUnit`), `.usdz` (Apple AR / Quick Look 64-byte-aligned uncompressed ZIP), `.dae` (Collada 1.4/1.5), `.amf` (plain XML & ZIP), `.x3d`, `.wrl` (VRML 2.0/97), `.fbx` (pure-Rust Binary v7100–v7700+ & ASCII importer; optional Blender bridge for `.fbx` export & `.blend` import), `.vox` (MagicaVoxel v150 import & voxelizer export via `--voxel-res`), `.dxf` & `.svg` (2D profile → watertight 3D extrusion with hole nesting via `--extrude`, 3D → 2D cross-section cut paths via `--section`, plus 3D `.dxf` `3DFACE` and orthographic `.svg` blueprints), `.sculta` scripts as converter inputs, `.step`/`.stp` (analytic B-Rep AP214 export in core + STEP import/convert via `sculta-cad convert`), `.png` studio previews, and `.blend` via local Blender bridge (see the [format matrix](docs/reference/language-and-formats.md#export-and-import-formats)). Includes automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), `--ascii` STL/PLY output, pivot/smoothing defaults, multi-part preservation (`--merge` to combine), and topology-preserving QEM decimation (`| decimate(0.5)`). Declare your model unit with `units("mm")` (or `sculta eval --unit mm`; default metres) and unit-bearing formats carry it automatically (see [what survives a `.glb` round trip](docs/reference/language-and-formats.md#what-survives-a-glb-import--export-round-trip)).
 - **Optional Headless Server (`sculta-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p sculta-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `sculta` CLI, `sculta-mcp`, or `sculta` npm/WASM bundle.
 
 ---
@@ -105,8 +105,10 @@ Or invoke directly from any shell-capable agent:
 ```bash
 sculta spec                                                # ~485-token language reference
 sculta eval --strict --critique --out out.glb script.sculta # transactional eval + 0-tok clean critique
-sculta inspect part.3mf                                    # invariants + compiled CAD facts (.glb/.gltf/.obj/.stl/.3mf/.ply/.off)
-sculta convert in.3mf -o out.glb,out.step,preview.png      # universal 3D converter (units, Y/Z-up, pivot, multi-part)
+sculta inspect part.usdz                                   # invariants + compiled CAD facts (17 mesh/2D formats)
+sculta convert in.fbx -o out.glb,out.usdz,out.step,preview.png # universal 20-format converter (units, Y/Z-up, 2D↔3D, voxel)
+sculta convert logo.svg --extrude 5 -o sign.3mf            # 2D SVG/DXF → watertight 3D extrusion (with holes)
+sculta-cad convert part.step -o part.glb,part.usdz,cut.dxf --section 0 # STEP AP214 → any format or 2D cut path
 sculta lint --json script.sculta                            # Layer A geometric lint + contact graph
 sculta render --out preview.png script.sculta               # 4-view studio PNG (~2.8 ms, zero GPU)
 sculta draw --out blueprint.svg script.sculta               # dimensioned vector engineering blueprint
@@ -128,6 +130,38 @@ HTTP binary responses and the JavaScript one-shot helpers `exportMesh`,
 Request HTTP `format=json` to read the warning. In JavaScript, review the
 observation from `session.eval(code, { strict: false })` before calling
 `session.exportBytes(...)` or `session.exportSceneBytes(...)`.
+
+---
+
+## Universal 3D & 2D↔3D Converter (`sculta convert` & `sculta-cad convert`)
+
+Sculta doubles as a **pure-Rust, zero-new-dependency universal 3D & 2D↔3D converter** across **20 formats** with automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), multi-part scene & group preservation (`--merge` to combine), ASCII/binary selection (`--ascii`/`--binary`), single-pass multi-output (`-o a,b,c`), and automatic parent-directory creation.
+
+| Category | Formats | Notes |
+|---|---|---|
+| **Web, Engines & Apple AR** | `.glb`, `.gltf`, `.usda`, `.usdz`, `.x3d`, `.wrl` | PBR materials, node/Xform hierarchies, 64-byte-aligned uncompressed Apple USDZ |
+| **3D Printing & Meshes** | `.3mf`, `.stl`, `.obj`, `.ply`, `.off`, `.amf` | Multi-object OPC ZIP `.3mf`, binary/ASCII `.stl` & `.ply`, plain/ZIP `.amf` |
+| **DCC & Voxels** | `.fbx`, `.dae`, `.vox`, `.blend` | Pure-Rust Binary (v7100–7700+, zlib, `PreRotation`, materials) & ASCII `.fbx` import; Collada 1.4/1.5; full-color MagicaVoxel `.vox` (`--voxel-res 4..=128`); optional local Blender bridge (`BLENDER_BIN`) for `.blend` ↔ `.fbx` |
+| **CAD, 2D Vector & Previews** | `.step`/`.stp`, `.dxf`, `.svg`, `.png`, `.sculta` | Analytic B-Rep `.step` export + `sculta-cad convert` STEP import; 2D `.dxf` (with bulge arcs) & `.svg` (with `A`/`S`/`T` & `<g transform>`) → watertight 3D extrusion (`--extrude`); 3D → 2D cross-sections (`--section <z>`); 3D `.dxf` `3DFACE`, `.svg` blueprints & `.png` studio renders |
+
+```bash
+# Multi-output single pass (convert once to web, Apple AR, CAD, and studio PNG)
+sculta convert model.fbx -o web/model.glb,ar/model.usdz,cad/model.step,preview.png
+
+# Unit + axis conversion with ASCII STL/PLY output
+sculta convert --from-unit in --to-unit mm --from-up y --ascii part.obj part_mm.stl
+
+# 2D SVG / DXF profile -> watertight 3D solid (automatic hole nesting)
+sculta convert logo.svg --extrude 5 -o sign.3mf,sign.glb
+
+# 3D CAD STEP AP214 -> any format + 2D laser/CNC DXF cross-section at Z=0
+sculta-cad convert flange.step -o flange.glb,flange.usdz,cut_z0.dxf --section 0
+
+# Convert a Sculta-Pipe script or voxelize any mesh into full-color MagicaVoxel .vox
+sculta convert part.sculta -o part.usdz,part.vox --voxel-res 48
+```
+
+See the full [CLI reference](docs/reference/cli.md#convert) and [format matrix](docs/reference/language-and-formats.md#export-and-import-formats).
 
 ---
 

@@ -47,12 +47,7 @@ pin = cyl(4.5, 18, segs=32)
         summary.total_surfaces
     );
     assert!(
-        summary
-            .total_surfaces
-            .get("Cylinder")
-            .copied()
-            .unwrap_or(0)
-            >= 2,
+        summary.total_surfaces.get("Cylinder").copied().unwrap_or(0) >= 2,
         "expected analytic Cylinder faces in STEP, got {:?}",
         summary.total_surfaces
     );
@@ -102,7 +97,11 @@ fn nurbs_coons_patch_evaluates_and_tessellates() {
     let (mid, n) = patch.eval_point_and_normal(0.5, 0.5);
     assert!((mid.x - 5.0).abs() < 1e-6);
     assert!((mid.y - 5.0).abs() < 1e-6);
-    assert!(mid.z > 1.0, "dome midpoint should arch upward, got {}", mid.z);
+    assert!(
+        mid.z > 1.0,
+        "dome midpoint should arch upward, got {}",
+        mid.z
+    );
     assert!(n.z.abs() > 0.9, "midpoint normal should point near ±Z");
 
     let mesh = patch
@@ -232,8 +231,14 @@ plate = box(40, 40, 10) | cut(cyl(8.0, 20, segs=32))
             concave_bore,
             ..
         } => {
-            assert!((diameter - 16.0).abs() < 1e-2, "expected O16 bore, got {diameter}");
-            assert!(concave_bore, "inner hole should be classified as concave_bore");
+            assert!(
+                (diameter - 16.0).abs() < 1e-2,
+                "expected O16 bore, got {diameter}"
+            );
+            assert!(
+                concave_bore,
+                "inner hole should be classified as concave_bore"
+            );
         }
         other => panic!("expected Cylinder bore surface, got {other:?}"),
     }
@@ -566,8 +571,81 @@ fn curved_step_roundtrips_preserve_topology_and_volume() {
         assert_eq!(after.components, before.components, "{shape}");
         assert_eq!(after.genus, before.genus, "{shape}");
         let mesh = imported.scene.get_part("p").unwrap();
-        assert!(!sculta_core::boolean::has_self_intersections(mesh), "{shape}");
+        assert!(
+            !sculta_core::boolean::has_self_intersections(mesh),
+            "{shape}"
+        );
         let drift = (after.volume / before.volume - 1.0).abs();
         assert!(drift < 0.02, "{shape}: volume drift {drift}");
     }
+}
+
+#[test]
+fn cad_convert_step_to_usda_3mf_and_2d_dxf_section() {
+    let mut src = Scene::new();
+    src.strict_manifold = true;
+    eval_script(
+        &mut src,
+        Dialect::Pipe,
+        "units(\"mm\")\nflange = box(40, 30, 8) | cut(cyl(5, 20))",
+    )
+    .unwrap();
+    let before = src.get_invariants("flange").unwrap();
+    let step_bytes = src.export_scene_bytes("step").unwrap();
+
+    let dir = std::env::temp_dir().join(format!("sculta_cad_convert_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("flange.step");
+    let usda_path = dir.join("flange.usda");
+    let mf_path = dir.join("flange.3mf");
+    let dxf_path = dir.join("flange_sec.dxf");
+    std::fs::write(&step_path, &step_bytes).unwrap();
+
+    let opts = sculta_core::convert::ConvertOptions::new();
+    let rep_usda =
+        sculta_cad::convert_cad_file(&step_path, &usda_path, &opts).expect("step -> usda");
+    assert!(rep_usda.watertight);
+    let usda_bytes = std::fs::read(&usda_path).unwrap();
+    let usda_mesh = sculta_core::import::import_mesh_bytes(&usda_bytes, "usda").unwrap();
+    let usda_inv = sculta_core::invariants::MeshInvariants::compute(&usda_mesh);
+    assert!((usda_inv.volume / before.volume - 1.0).abs() < 0.02);
+
+    let rep_3mf = sculta_cad::convert_cad_file(&step_path, &mf_path, &opts).expect("step -> 3mf");
+    assert!(rep_3mf.watertight);
+    assert_eq!(rep_3mf.target_unit, "mm");
+
+    let mut sec_opts = sculta_core::convert::ConvertOptions::new();
+    sec_opts.section_z = Some(0.0);
+    let rep_dxf =
+        sculta_cad::convert_cad_file(&step_path, &dxf_path, &sec_opts).expect("step -> 2d dxf");
+    assert!(rep_dxf.watertight);
+    let dxf = std::fs::read_to_string(&dxf_path).unwrap();
+    assert!(dxf.contains("LWPOLYLINE"));
+
+    // Multi-output CLI invocation (`sculta-cad convert flange.step -o a.glb,b.usdz --json`)
+    let cli_glb = dir.join("cli.glb");
+    let cli_usdz = dir.join("cli.usdz");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sculta-cad"))
+        .args([
+            "convert",
+            step_path.to_str().unwrap(),
+            "-o",
+            &format!("{},{}", cli_glb.display(), cli_usdz.display()),
+            "--json",
+        ])
+        .output()
+        .expect("run sculta-cad convert");
+    assert!(
+        out.status.success(),
+        "sculta-cad convert failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid json output");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["outputs"].as_array().unwrap().len(), 2);
+    assert!(cli_glb.exists() && cli_usdz.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

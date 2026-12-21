@@ -190,7 +190,7 @@ fn convert_positional_multi_output_units_axes_and_inspect() {
 
     // 6. Verify invalid output format in multi-output rejects BEFORE creating earlier files
     let untouched = dir.join("should_not_exist.stl");
-    let bad_multi = format!("{},{}", untouched.display(), dir.join("bad.fbx").display());
+    let bad_multi = format!("{},{}", untouched.display(), dir.join("bad.3ds").display());
     let conv_bad = Command::new(sculta_bin())
         .args(["convert", "-o", &bad_multi, out_glb.to_str().expect("utf8")])
         .output()
@@ -200,6 +200,86 @@ fn convert_positional_multi_output_units_axes_and_inspect() {
         !untouched.exists(),
         "earlier output must not be written when a later output format is unsupported"
     );
+
+    // 7. Convert .sculta script directly to USD, USDZ, DAE, AMF, X3D, WRL, VOX, ASCII STL & 3D DXF
+    let sculta_outs = [
+        dir.join("from_script.usda"),
+        dir.join("from_script.usdz"),
+        dir.join("from_script.dae"),
+        dir.join("from_script.amf"),
+        dir.join("from_script.x3d"),
+        dir.join("from_script.wrl"),
+        dir.join("from_script.vox"),
+        dir.join("from_script.stl"),
+        dir.join("from_script.dxf"),
+    ];
+    let sculta_out_arg = sculta_outs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let conv_script = Command::new(sculta_bin())
+        .args([
+            "convert",
+            "--ascii",
+            "--voxel-res",
+            "16",
+            "--json",
+            "-o",
+            &sculta_out_arg,
+            script.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run sculta convert on .sculta script");
+    assert!(
+        conv_script.status.success(),
+        "sculta script convert failed: {}",
+        String::from_utf8_lossy(&conv_script.stderr)
+    );
+    let sv: serde_json::Value =
+        serde_json::from_slice(&conv_script.stdout).expect("parse script convert json");
+    assert_eq!(sv["ok"], true);
+    assert_eq!(sv["outputs"].as_array().expect("outputs").len(), 9);
+    let ascii_stl = std::fs::read_to_string(dir.join("from_script.stl")).expect("read ascii stl");
+    assert!(ascii_stl.starts_with("solid "));
+
+    // 8. 3D -> 2D --section DXF -> 3D --extrude GLB roundtrip via CLI
+    let sec_dxf = dir.join("slice.dxf");
+    let ext_glb = dir.join("extruded.glb");
+    let conv_sec = Command::new(sculta_bin())
+        .args([
+            "convert",
+            "--section",
+            "2.5",
+            script.to_str().expect("utf8"),
+            sec_dxf.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run section convert");
+    assert!(
+        conv_sec.status.success(),
+        "section convert failed: {}",
+        String::from_utf8_lossy(&conv_sec.stderr)
+    );
+    let conv_ext = Command::new(sculta_bin())
+        .args([
+            "convert",
+            "--extrude",
+            "10",
+            "--json",
+            sec_dxf.to_str().expect("utf8"),
+            ext_glb.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run extrude convert");
+    assert!(
+        conv_ext.status.success(),
+        "extrude convert failed: {}",
+        String::from_utf8_lossy(&conv_ext.stderr)
+    );
+    let ev: serde_json::Value =
+        serde_json::from_slice(&conv_ext.stdout).expect("parse extrude json");
+    assert_eq!(ev["watertight"], true);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

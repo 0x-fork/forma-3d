@@ -1,10 +1,11 @@
 //! `sculta convert` subcommand implementation.
 
 use sculta_core::convert::{
-    export_loaded_to_file, load_scene_from_file, ConvertError, ConvertOptions, Format, PartMode,
-    UpAxis,
+    export_loaded_to_file, load_scene_from_file, ConvertError, ConvertOptions, Encoding, Format,
+    LoadedConversion, PartMode, UpAxis,
 };
-use sculta_core::{Pivot, Unit};
+use sculta_core::{Pivot, Scene, Unit};
+use sculta_lang::{eval_script_typed, Dialect};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -13,8 +14,9 @@ use crate::{option_value, write_stdout_line};
 
 pub(crate) fn run(args: &[String]) {
     let mut opts = ConvertOptions::new();
-    let mut from_fmt: Option<Format> = None;
+    let mut from_fmt_raw: Option<String> = None;
     let mut to_fmt: Option<Format> = None;
+    let mut dialect = Dialect::Pipe;
     let mut as_json = false;
     let mut out_paths: Vec<PathBuf> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
@@ -33,19 +35,16 @@ pub(crate) fn run(args: &[String]) {
             }
             "--from" => {
                 let Some(val) = option_value(args, i) else {
-                    eprintln!("ERR: --from requires a format (glb|gltf|obj|stl|3mf|ply|off)");
+                    eprintln!("ERR: --from requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend|sculta)");
                     process::exit(2);
                 };
-                from_fmt = Some(Format::from_extension(val).unwrap_or_else(|e| {
-                    eprintln!("ERR: {e}");
-                    process::exit(2);
-                }));
+                from_fmt_raw = Some(val.trim().trim_start_matches('.').to_ascii_lowercase());
                 i += 2;
             }
             "--to" => {
                 let Some(val) = option_value(args, i) else {
                     eprintln!(
-                        "ERR: --to requires a format (glb|gltf|obj|stl|3mf|ply|off|step|svg|png|blend)"
+                        "ERR: --to requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|vox|dxf|step|svg|png|blend|fbx)"
                     );
                     process::exit(2);
                 };
@@ -53,6 +52,17 @@ pub(crate) fn run(args: &[String]) {
                     eprintln!("ERR: {e}");
                     process::exit(2);
                 }));
+                i += 2;
+            }
+            "--dialect" | "-d" => {
+                let Some(val) = option_value(args, i) else {
+                    eprintln!("ERR: --dialect requires value (pipe|compact)");
+                    process::exit(2);
+                };
+                dialect = Dialect::parse_name(val).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
                 i += 2;
             }
             "--from-unit" => {
@@ -102,6 +112,54 @@ pub(crate) fn run(args: &[String]) {
             "--merge" => {
                 opts.parts = PartMode::Merge;
                 i += 1;
+            }
+            "--ascii" => {
+                opts.encoding = Encoding::Ascii;
+                i += 1;
+            }
+            "--binary" => {
+                opts.encoding = Encoding::Binary;
+                i += 1;
+            }
+            "--extrude" => {
+                let depth = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|d| d.is_finite() && d.abs() > 1e-9);
+                let Some(depth) = depth else {
+                    eprintln!("ERR: --extrude requires a non-zero finite thickness (e.g. 5.0)");
+                    process::exit(2);
+                };
+                opts.extrude_depth = depth;
+                i += 2;
+            }
+            "--section" => {
+                let z = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|z| z.is_finite());
+                let Some(z) = z else {
+                    eprintln!("ERR: --section requires a finite Z elevation (e.g. 0.0)");
+                    process::exit(2);
+                };
+                opts.section_z = Some(z);
+                i += 2;
+            }
+            "--voxel-res" => {
+                let Some(val) = option_value(args, i) else {
+                    eprintln!("ERR: --voxel-res requires an integer in 4..=128");
+                    process::exit(2);
+                };
+                let res = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| (4..=128).contains(&n));
+                let Some(res) = res else {
+                    eprintln!("ERR: invalid --voxel-res '{val}': expected integer in 4..=128");
+                    process::exit(2);
+                };
+                opts.voxel_res = res;
+                i += 2;
             }
             "--pivot" => {
                 let Some(val) = option_value(args, i) else {
@@ -210,6 +268,25 @@ pub(crate) fn run(args: &[String]) {
         process::exit(2);
     }
 
+    let is_sculta_input = match from_fmt_raw.as_deref() {
+        Some("sculta") => true,
+        Some(_) => false,
+        None => input_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sculta")),
+    };
+    let from_fmt: Option<Format> = if is_sculta_input {
+        None
+    } else {
+        from_fmt_raw.as_ref().map(|raw| {
+            Format::from_extension(raw).unwrap_or_else(|e| {
+                eprintln!("ERR: {e}");
+                process::exit(2);
+            })
+        })
+    };
+
     let fail_runtime = |err: ConvertError| -> ! {
         let msg = err.to_string();
         if as_json {
@@ -237,9 +314,31 @@ pub(crate) fn run(args: &[String]) {
     }
 
     let t0 = Instant::now();
-    let loaded = match load_scene_from_file(&input_path, from_fmt, &opts) {
-        Ok(l) => l,
-        Err(e) => fail_runtime(e),
+    let loaded = if is_sculta_input {
+        let src = match std::fs::read_to_string(&input_path) {
+            Ok(s) => s,
+            Err(source) => fail_runtime(ConvertError::Io {
+                path: input_path.display().to_string(),
+                source,
+            }),
+        };
+        let mut scene = Scene::new();
+        scene.strict_manifold = false;
+        if let Some(u) = opts.from_unit {
+            scene.unit = u;
+        }
+        if let Err(e) = eval_script_typed(&mut scene, dialect, &src) {
+            fail_runtime(ConvertError::Import(e.to_string()));
+        }
+        match LoadedConversion::from_scene(scene, "sculta", &opts) {
+            Ok(l) => l,
+            Err(e) => fail_runtime(e),
+        }
+    } else {
+        match load_scene_from_file(&input_path, from_fmt, &opts) {
+            Ok(l) => l,
+            Err(e) => fail_runtime(e),
+        }
     };
 
     let mut reports = Vec::with_capacity(resolved_outputs.len());

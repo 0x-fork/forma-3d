@@ -588,9 +588,143 @@ pub(crate) fn read_zip_entries(
     Ok(entries)
 }
 
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+/// Decompress a zlib-wrapped (RFC 1950) DEFLATE stream, enforcing `max_output` and Adler-32 integrity.
+pub(crate) fn inflate_zlib(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err("zlib stream too short".into());
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 {
+        return Err(format!(
+            "unsupported zlib compression method {}",
+            cmf & 0x0F
+        ));
+    }
+    if ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
+        return Err("invalid zlib header checksum".into());
+    }
+    let has_dict = (flg & 0x20) != 0;
+    let start = if has_dict { 6 } else { 2 };
+    if data.len() < start + 4 {
+        return Err("truncated zlib stream".into());
+    }
+    let out = inflate_raw(&data[start..data.len() - 4], max_output)?;
+    let expected = u32::from_be_bytes([
+        data[data.len() - 4],
+        data[data.len() - 3],
+        data[data.len() - 2],
+        data[data.len() - 1],
+    ]);
+    let actual = adler32(&out);
+    if actual != expected {
+        return Err(format!(
+            "zlib Adler-32 mismatch (expected 0x{expected:08X}, got 0x{actual:08X})"
+        ));
+    }
+    Ok(out)
+}
+
+/// Write an uncompressed (Stored, method 0) ZIP archive where each file's data payload starts
+/// on an `align`-byte boundary (e.g. `align = 64` for Apple USDZ compliance).
+pub(crate) fn write_zip_aligned_stored(entries: &[(&str, &[u8])], align: usize) -> Vec<u8> {
+    let est: usize = entries
+        .iter()
+        .map(|(n, d)| n.len() * 2 + d.len() + 128)
+        .sum();
+    let mut zip = Vec::with_capacity(est + 64);
+    let mut central = Vec::with_capacity(entries.len() * 64);
+
+    for &(name, data) in entries {
+        let off = zip.len() as u32;
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        let nb = name.as_bytes();
+
+        // Compute optional local extra-field padding so data payload starts on `align` boundary.
+        let mut extra_len = 0usize;
+        if align > 1 {
+            let unaligned = zip.len() + 30 + nb.len();
+            let rem = unaligned % align;
+            if rem != 0 {
+                let needed = align - rem;
+                // ZIP extra field uses 4-byte header (id=0x1986 for USDZ, size=needed-4);
+                // if needed < 4, pad an extra `align` bytes so the extra record is well-formed.
+                extra_len = if needed >= 4 { needed } else { needed + align };
+            }
+        }
+
+        zip.extend_from_slice(&ZIP_LOCAL_SIG.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(extra_len as u16).to_le_bytes());
+        zip.extend_from_slice(nb);
+        if extra_len >= 4 {
+            // USDZ alignment extra field header (0x1986) + payload length + zero padding.
+            zip.extend_from_slice(&0x1986u16.to_le_bytes());
+            zip.extend_from_slice(&((extra_len - 4) as u16).to_le_bytes());
+            zip.resize(zip.len() + extra_len - 4, 0);
+        }
+        zip.extend_from_slice(data);
+
+        central.extend_from_slice(&ZIP_CENTRAL_SIG.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&off.to_le_bytes());
+        central.extend_from_slice(nb);
+    }
+
+    let cd_off = zip.len() as u32;
+    let cd_len = central.len() as u32;
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&cd_len.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{base64_decode, base64_encode, crc32, inflate_raw, read_zip_entries};
+    use super::{
+        adler32, base64_decode, base64_encode, crc32, inflate_raw, inflate_zlib, read_zip_entries,
+        write_zip_aligned_stored,
+    };
 
     #[test]
     fn base64_round_trip_various_lengths() {
@@ -745,5 +879,45 @@ mod tests {
         assert_eq!(parsed[0].1, raw_a);
         assert_eq!(parsed[1].0, "dir/b.txt");
         assert_eq!(parsed[1].1, raw_b);
+    }
+
+    #[test]
+    fn inflate_zlib_verifies_header_and_adler32_and_aligned_zip_handles_all_remainders() {
+        // Valid RFC 1950 zlib stream wrapping fixed-Huffman "hello"
+        let mut z = vec![0x78u8, 0x9C];
+        z.extend_from_slice(&[0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00]);
+        z.extend_from_slice(&adler32(b"hello").to_be_bytes());
+        assert_eq!(inflate_zlib(&z, 64).expect("valid zlib"), b"hello");
+
+        // Corrupted Adler-32 trailer must fail cleanly
+        let mut bad = z.clone();
+        *bad.last_mut().unwrap() ^= 0xFF;
+        assert!(inflate_zlib(&bad, 64).is_err());
+
+        // Test 64-byte aligned ZIP across filename lengths covering every remainder 0..64
+        for name_len in 1usize..=68 {
+            let name = "a".repeat(name_len);
+            let payload = b"usdz-test-payload";
+            let zip = write_zip_aligned_stored(&[(&name, payload), ("second.usda", b"ok")], 64);
+            // Verify first entry's payload offset is 64-byte aligned
+            let nl = u16::from_le_bytes([zip[26], zip[27]]) as usize;
+            let el = u16::from_le_bytes([zip[28], zip[29]]) as usize;
+            assert_eq!((30 + nl + el) % 64, 0, "name_len={name_len}");
+            // Verify second entry's payload offset is also 64-byte aligned
+            let off2 = 30 + nl + el + payload.len();
+            assert_eq!(&zip[off2..off2 + 4], b"PK\x03\x04");
+            let nl2 = u16::from_le_bytes([zip[off2 + 26], zip[off2 + 27]]) as usize;
+            let el2 = u16::from_le_bytes([zip[off2 + 28], zip[off2 + 29]]) as usize;
+            assert_eq!(
+                (off2 + 30 + nl2 + el2) % 64,
+                0,
+                "entry2 name_len={name_len}"
+            );
+            // And verify our ZIP reader extracts both entries cleanly with CRC-32 check
+            let entries = read_zip_entries(&zip, 4096).expect("read aligned zip");
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].1, payload);
+            assert_eq!(entries[1].1, b"ok");
+        }
     }
 }

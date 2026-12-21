@@ -1,15 +1,20 @@
 //! Universal 3D format converter for Sculta.
 //!
-//! Converts 3D meshes and multi-part scenes across pure-Rust import formats
-//! (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`) and export formats
-//! (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.step`/`.stp`, `.svg`, `.png`,
-//! and `.blend` on native builds via the optional Blender bridge), with full unit scaling,
-//! Y-up/Z-up axis conversion, glTF pivot/smoothing defaults, and multi-part scene preservation.
+//! Converts 3D meshes, voxel volumes, 2D CAD profiles, and multi-part scenes across pure-Rust
+//! import formats (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.usda`, `.usdz`,
+//! `.dae`, `.amf`, `.x3d`, `.wrl`, `.fbx`, `.vox`, `.dxf`, `.svg`, plus `.blend` on native via
+//! Blender bridge) and export formats (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`,
+//! `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.vox`, `.dxf`, `.step`/`.stp`, `.svg`,
+//! `.png`, plus `.blend` and `.fbx` on native via Blender bridge), with full unit scaling,
+//! Y-up/Z-up axis conversion, ASCII/binary encoding selection, 2D extrude / 3D cross-section
+//! slicing, glTF pivot/smoothing defaults, and multi-part scene preservation.
 
 use crate::export_opts::ExportSettings;
 use crate::import::{
-    read_3mf_parts, read_glb_geometry, read_gltf_geometry, read_obj_bytes, read_obj_parts,
-    read_off_bytes, read_ply_bytes, read_stl_bytes, step_import_hint, GlbImportWarnings,
+    read_3mf_parts, read_amf_parts, read_dae_parts, read_dxf_extruded, read_fbx_parts,
+    read_glb_geometry, read_gltf_geometry, read_obj_bytes, read_obj_parts, read_off_bytes,
+    read_ply_bytes, read_stl_bytes, read_svg_extruded, read_usda_parts, read_usdz_parts,
+    read_vox_parts, read_wrl_parts, read_x3d_parts, step_import_hint, GlbImportWarnings,
 };
 use crate::instancing::GlbSceneOptions;
 use crate::invariants::MeshInvariants;
@@ -22,7 +27,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
-/// Supported 3D mesh, CAD, blueprint, and preview formats.
+/// Supported 3D mesh, CAD, voxel, 2D vector, blueprint, and preview formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -35,6 +40,15 @@ pub enum Format {
     ThreeMf,
     Ply,
     Off,
+    Usda,
+    Usdz,
+    Dae,
+    Amf,
+    X3d,
+    Wrl,
+    Fbx,
+    Vox,
+    Dxf,
     Step,
     Svg,
     Png,
@@ -42,9 +56,28 @@ pub enum Format {
 }
 
 impl Format {
-    /// Extensions accepted as converter inputs.
-    pub const IMPORT_EXTENSIONS: &'static [&'static str] =
-        &["glb", "gltf", "obj", "stl", "3mf", "ply", "off"];
+    /// Extensions accepted as converter inputs on this build target.
+    pub const IMPORT_EXTENSIONS: &'static [&'static str] = &[
+        "glb",
+        "gltf",
+        "obj",
+        "stl",
+        "3mf",
+        "ply",
+        "off",
+        "usda",
+        "usdz",
+        "dae",
+        "amf",
+        "x3d",
+        "wrl",
+        "fbx",
+        "vox",
+        "dxf",
+        "svg",
+        #[cfg(not(target_arch = "wasm32"))]
+        "blend",
+    ];
 
     /// Extensions accepted as converter outputs on this build target.
     pub const EXPORT_EXTENSIONS: &'static [&'static str] = &[
@@ -55,12 +88,22 @@ impl Format {
         "3mf",
         "ply",
         "off",
+        "usda",
+        "usdz",
+        "dae",
+        "amf",
+        "x3d",
+        "wrl",
+        "vox",
+        "dxf",
         "step",
         "stp",
         "svg",
         "png",
         #[cfg(not(target_arch = "wasm32"))]
         "blend",
+        #[cfg(not(target_arch = "wasm32"))]
+        "fbx",
     ];
 
     /// Parse a format from a file extension (with or without leading `.`, case-insensitive).
@@ -77,6 +120,15 @@ impl Format {
             "3mf" => Ok(Self::ThreeMf),
             "ply" => Ok(Self::Ply),
             "off" => Ok(Self::Off),
+            "usda" => Ok(Self::Usda),
+            "usdz" => Ok(Self::Usdz),
+            "dae" => Ok(Self::Dae),
+            "amf" => Ok(Self::Amf),
+            "x3d" => Ok(Self::X3d),
+            "wrl" | "vrml" => Ok(Self::Wrl),
+            "fbx" => Ok(Self::Fbx),
+            "vox" => Ok(Self::Vox),
+            "dxf" => Ok(Self::Dxf),
             "step" | "stp" => Ok(Self::Step),
             "svg" => Ok(Self::Svg),
             "png" => Ok(Self::Png),
@@ -109,6 +161,15 @@ impl Format {
             Self::ThreeMf => "3mf",
             Self::Ply => "ply",
             Self::Off => "off",
+            Self::Usda => "usda",
+            Self::Usdz => "usdz",
+            Self::Dae => "dae",
+            Self::Amf => "amf",
+            Self::X3d => "x3d",
+            Self::Wrl => "wrl",
+            Self::Fbx => "fbx",
+            Self::Vox => "vox",
+            Self::Dxf => "dxf",
             Self::Step => "step",
             Self::Svg => "svg",
             Self::Png => "png",
@@ -116,13 +177,33 @@ impl Format {
         }
     }
 
-    /// Whether this format can be read as a converter input.
+    /// Whether this format can be read as a converter input on the current target.
     #[must_use]
     pub const fn can_import(self) -> bool {
-        matches!(
-            self,
-            Self::Glb | Self::Gltf | Self::Obj | Self::Stl | Self::ThreeMf | Self::Ply | Self::Off
-        )
+        match self {
+            Self::Glb
+            | Self::Gltf
+            | Self::Obj
+            | Self::Stl
+            | Self::ThreeMf
+            | Self::Ply
+            | Self::Off
+            | Self::Usda
+            | Self::Usdz
+            | Self::Dae
+            | Self::Amf
+            | Self::X3d
+            | Self::Wrl
+            | Self::Fbx
+            | Self::Vox
+            | Self::Dxf
+            | Self::Svg => true,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Blend => true,
+            #[cfg(target_arch = "wasm32")]
+            Self::Blend => false,
+            Self::Step | Self::Png => false,
+        }
     }
 
     /// Whether this format can be written as a converter output on the current target.
@@ -130,7 +211,7 @@ impl Format {
     pub const fn can_export(self) -> bool {
         match self {
             #[cfg(target_arch = "wasm32")]
-            Self::Blend => false,
+            Self::Blend | Self::Fbx => false,
             _ => true,
         }
     }
@@ -138,7 +219,17 @@ impl Format {
     /// Whether this format's specification uses Y-up coordinates by default.
     #[must_use]
     pub const fn is_yup_by_default(self) -> bool {
-        matches!(self, Self::Glb | Self::Gltf | Self::Blend)
+        matches!(
+            self,
+            Self::Glb
+                | Self::Gltf
+                | Self::Blend
+                | Self::Usda
+                | Self::Usdz
+                | Self::X3d
+                | Self::Wrl
+                | Self::Fbx
+        )
     }
 
     /// Whether this format preserves named multi-part assemblies on export.
@@ -150,10 +241,18 @@ impl Format {
                 | Self::Gltf
                 | Self::Obj
                 | Self::ThreeMf
+                | Self::Usda
+                | Self::Usdz
+                | Self::Dae
+                | Self::Amf
+                | Self::X3d
+                | Self::Wrl
+                | Self::Dxf
                 | Self::Step
                 | Self::Svg
                 | Self::Png
                 | Self::Blend
+                | Self::Fbx
         )
     }
 }
@@ -176,7 +275,7 @@ impl FromStr for Format {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpAxis {
-    /// Follow the format's native convention (Y-up for glTF/GLB/Blend, Z-up for CAD/mesh formats).
+    /// Follow the format's native convention (Y-up for glTF/GLB/USD/X3D/VRML/FBX/Blend, Z-up for CAD/mesh formats).
     #[default]
     Auto,
     /// Right-handed Y-up coordinates.
@@ -242,7 +341,7 @@ impl FromStr for UpAxis {
     }
 }
 
-/// How multi-part inputs (`.glb`, `.gltf`, `.3mf`, `.obj`) are handled during conversion.
+/// How multi-part inputs are handled during conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PartMode {
@@ -253,11 +352,23 @@ pub enum PartMode {
     Merge,
 }
 
+/// Output wire encoding for formats that have both binary and ASCII variants (`.stl`, `.ply`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encoding {
+    /// Format default (binary for `.stl` and `.ply`).
+    #[default]
+    Auto,
+    /// Compact binary encoding.
+    Binary,
+    /// Human-readable ASCII encoding (`.stl`, `.ply`).
+    Ascii,
+}
+
 /// Configuration for universal 3D format conversion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvertOptions {
-    /// Override source length unit (otherwise inferred from `.glb`/`.gltf` metres, `.3mf` XML unit,
-    /// or assumed to match `to_unit` / metres for unitless formats).
+    /// Override source length unit (otherwise inferred from unit-bearing formats or assumed to match `to_unit`).
     pub from_unit: Option<Unit>,
     /// Target length unit for output coordinates and unit metadata.
     pub to_unit: Option<Unit>,
@@ -267,7 +378,15 @@ pub struct ConvertOptions {
     pub to_up: UpAxis,
     /// Whether to preserve separate named parts or merge them into one mesh.
     pub parts: PartMode,
-    /// Pivot and auto-smoothing settings applied to glTF/GLB/Blend exports.
+    /// Output encoding for `.stl` and `.ply` (`Binary` by default, or `Ascii`).
+    pub encoding: Encoding,
+    /// Extrusion thickness along Z when importing 2D `.dxf` or `.svg` profiles (default `1.0`).
+    pub extrude_depth: f64,
+    /// Optional elevation `Z` for 3D → 2D cross-section slicing when exporting `.dxf` or `.svg`.
+    pub section_z: Option<f64>,
+    /// Maximum voxel grid resolution along the longest axis when exporting `.vox` (default `32`, range `4..=128`).
+    pub voxel_res: usize,
+    /// Pivot and auto-smoothing settings applied to glTF/GLB/Blend/FBX exports.
     pub export_settings: ExportSettings,
     /// Image dimension in pixels when exporting to `.png` (default `512`).
     pub render_size: usize,
@@ -283,6 +402,10 @@ impl Default for ConvertOptions {
             from_up: UpAxis::Auto,
             to_up: UpAxis::Auto,
             parts: PartMode::Preserve,
+            encoding: Encoding::Auto,
+            extrude_depth: 1.0,
+            section_z: None,
+            voxel_res: 32,
             export_settings: ExportSettings::default(),
             render_size: 512,
             render_view: "quad".to_string(),
@@ -330,8 +453,12 @@ pub enum ConvertError {
         import_list: String,
         export_list: String,
     },
-    #[error("format '.{}' is export-only (supported inputs: .glb, .gltf, .obj, .stl, .3mf, .ply, .off){hint}", format.extension())]
-    FormatCannotImport { format: Format, hint: String },
+    #[error("format '.{}' is export-only (supported inputs: {import_list}){hint}", format.extension())]
+    FormatCannotImport {
+        format: Format,
+        import_list: String,
+        hint: String,
+    },
     #[error("format '.{}' cannot be exported in this build", format.extension())]
     FormatCannotExport { format: Format },
     #[error("invalid conversion option: {0}")]
@@ -353,11 +480,103 @@ pub enum ConvertError {
 /// Loaded scene along with resolved unit/axis metadata and any non-fatal import warnings.
 pub struct LoadedConversion {
     pub scene: Scene,
-    pub input_format: Format,
+    pub input_format_label: String,
     pub source_unit: Unit,
     pub target_unit: Unit,
-    pub source_up: &'static str,
+    pub source_up: String,
     pub warnings: Vec<String>,
+}
+
+impl LoadedConversion {
+    /// Wrap an already-evaluated or externally imported [`Scene`] (e.g. from `.sculta` or `sculta-cad` STEP)
+    /// so it can be normalized (unit/axis/merge/pivot/smooth) and exported through the converter.
+    ///
+    /// # Errors
+    /// Returns [`ConvertError::EmptyScene`] if `scene` has no parts or instances.
+    pub fn from_scene(
+        scene: Scene,
+        input_format_label: impl Into<String>,
+        opts: &ConvertOptions,
+    ) -> Result<Self, ConvertError> {
+        let mut parts: Vec<(String, String, PolyMesh)> = scene
+            .placed_nodes()
+            .map(|n| {
+                (
+                    n.name.to_string(),
+                    n.group.unwrap_or("").to_string(),
+                    n.world_mesh().into_owned(),
+                )
+            })
+            .collect();
+        if parts.is_empty() {
+            return Err(ConvertError::EmptyScene);
+        }
+        if opts.from_up == UpAxis::YUp {
+            for (_, _, m) in &mut parts {
+                transform_mesh_verts(m, yup_to_zup);
+            }
+        }
+        let source_unit = opts.from_unit.unwrap_or(scene.unit);
+        let target_unit = opts.to_unit.unwrap_or(source_unit);
+        let scale = source_unit.meters_per_unit() / target_unit.meters_per_unit();
+        if (scale - 1.0).abs() > 1e-12 {
+            let sv = Vec3::new(scale, scale, scale);
+            for (_, _, m) in &mut parts {
+                m.scale(sv);
+            }
+        }
+        if opts.parts == PartMode::Merge && parts.len() > 1 {
+            let mut iter = parts.into_iter();
+            let (first_name, _, mut merged) = iter.next().ok_or(ConvertError::EmptyScene)?;
+            for (_, _, m) in iter {
+                merged.append_mesh(&m);
+            }
+            parts = vec![(first_name, String::new(), merged)];
+        }
+
+        let mut out_scene = Scene::new();
+        out_scene.strict_manifold = false;
+        out_scene.max_faces_per_part = 0;
+        out_scene.unit = target_unit;
+        out_scene.export_settings = if opts.export_settings != ExportSettings::default() {
+            opts.export_settings
+        } else {
+            scene.export_settings
+        };
+        for (idx, (raw_name, group, mesh)) in parts.into_iter().enumerate() {
+            let base = if raw_name.trim().is_empty() {
+                format!("part_{}", idx + 1)
+            } else {
+                raw_name
+            };
+            let mut name = base.clone();
+            let mut suffix = 2usize;
+            while out_scene.get_part(&name).is_ok() {
+                name = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            out_scene
+                .set_part(name.clone(), mesh)
+                .map_err(|e| ConvertError::Import(e.to_string()))?;
+            if !group.is_empty() {
+                out_scene
+                    .set_part_group(&name, &group)
+                    .map_err(|e| ConvertError::Import(e.to_string()))?;
+            }
+        }
+
+        Ok(Self {
+            scene: out_scene,
+            input_format_label: input_format_label.into(),
+            source_unit,
+            target_unit,
+            source_up: match opts.from_up {
+                UpAxis::YUp => "y".into(),
+                UpAxis::Auto | UpAxis::ZUp => "z".into(),
+            },
+            warnings: Vec::new(),
+        })
+    }
 }
 
 fn yup_to_zup(v: Vec3) -> Vec3 {
@@ -379,10 +598,14 @@ fn ensure_can_import(format: Format) -> Result<(), ConvertError> {
         return Ok(());
     }
     let hint = match step_import_hint(format.extension()) {
-        Some(h) => format!(". {h}"),
+        Some(h) => format!(". {h} or run `sculta-cad convert`"),
         None => String::new(),
     };
-    Err(ConvertError::FormatCannotImport { format, hint })
+    Err(ConvertError::FormatCannotImport {
+        format,
+        import_list: format!(".{}", Format::IMPORT_EXTENSIONS.join(", .")),
+        hint,
+    })
 }
 
 fn ensure_can_export(format: Format) -> Result<(), ConvertError> {
@@ -390,6 +613,28 @@ fn ensure_can_export(format: Format) -> Result<(), ConvertError> {
         Ok(())
     } else {
         Err(ConvertError::FormatCannotExport { format })
+    }
+}
+
+fn apply_axis_override_if_needed(
+    parts: &mut [(String, String, PolyMesh)],
+    file_already_yup_converted: bool,
+    from_up: UpAxis,
+) {
+    // Importers that already converted Y-up -> Z-up (like USDA/DAE/FBX) need to undo that
+    // if the caller explicitly forced `--from-up z`, or apply it if `--from-up y` on a Z-up file.
+    match (file_already_yup_converted, from_up) {
+        (true, UpAxis::ZUp) => {
+            for (_, _, m) in parts {
+                transform_mesh_verts(m, zup_to_yup);
+            }
+        }
+        (false, UpAxis::YUp) => {
+            for (_, _, m) in parts {
+                transform_mesh_verts(m, yup_to_zup);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -409,6 +654,7 @@ fn load_scene_internal(
         UpAxis::YUp => Some(true),
         UpAxis::ZUp => Some(false),
     };
+    let mut detected_source_up: Option<&'static str> = None;
 
     let (mut parts, intrinsic_unit): (Vec<(String, String, PolyMesh)>, Option<Unit>) = match format
     {
@@ -467,12 +713,106 @@ fn load_scene_internal(
                 .into_iter()
                 .map(|(n, m)| (n, String::new(), m))
                 .collect();
-            if opts.from_up == UpAxis::YUp {
-                for (_, _, m) in &mut items {
-                    transform_mesh_verts(m, yup_to_zup);
-                }
-            }
+            apply_axis_override_if_needed(&mut items, false, opts.from_up);
             (items, Some(unit))
+        }
+        Format::Usda => {
+            let (unit, file_yup, named) = read_usda_parts(input).map_err(ConvertError::Import)?;
+            detected_source_up = Some(if file_yup { "y" } else { "z" });
+            let mut items: Vec<(String, String, PolyMesh)> = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            apply_axis_override_if_needed(&mut items, file_yup, opts.from_up);
+            (items, Some(unit))
+        }
+        Format::Usdz => {
+            let (unit, file_yup, named) = read_usdz_parts(input).map_err(ConvertError::Import)?;
+            detected_source_up = Some(if file_yup { "y" } else { "z" });
+            let mut items: Vec<(String, String, PolyMesh)> = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            apply_axis_override_if_needed(&mut items, file_yup, opts.from_up);
+            (items, Some(unit))
+        }
+        Format::Dae => {
+            let (unit, file_yup, named) = read_dae_parts(input).map_err(ConvertError::Import)?;
+            detected_source_up = Some(if file_yup { "y" } else { "z" });
+            let mut items: Vec<(String, String, PolyMesh)> = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            apply_axis_override_if_needed(&mut items, file_yup, opts.from_up);
+            (items, Some(unit))
+        }
+        Format::Amf => {
+            let (unit, named) = read_amf_parts(input).map_err(ConvertError::Import)?;
+            let mut items: Vec<(String, String, PolyMesh)> = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            apply_axis_override_if_needed(&mut items, false, opts.from_up);
+            (items, Some(unit))
+        }
+        Format::X3d => {
+            let conv_yup = opts.from_up.resolves_yup(Format::X3d);
+            let named = read_x3d_parts(input, conv_yup).map_err(ConvertError::Import)?;
+            let items = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            (items, None)
+        }
+        Format::Wrl => {
+            let conv_yup = opts.from_up.resolves_yup(Format::Wrl);
+            let named = read_wrl_parts(input, conv_yup).map_err(ConvertError::Import)?;
+            let items = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            (items, None)
+        }
+        Format::Fbx => {
+            let (unit, file_yup, named) = read_fbx_parts(input).map_err(ConvertError::Import)?;
+            detected_source_up = Some(if file_yup { "y" } else { "z" });
+            let mut items: Vec<(String, String, PolyMesh)> = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            apply_axis_override_if_needed(&mut items, file_yup, opts.from_up);
+            (items, Some(unit))
+        }
+        Format::Vox => {
+            let named = read_vox_parts(input).map_err(ConvertError::Import)?;
+            let mut items: Vec<(String, String, PolyMesh)> = named
+                .into_iter()
+                .map(|(n, m)| (n, String::new(), m))
+                .collect();
+            apply_axis_override_if_needed(&mut items, false, opts.from_up);
+            (items, None)
+        }
+        Format::Dxf => {
+            let mut mesh =
+                read_dxf_extruded(input, opts.extrude_depth).map_err(ConvertError::Import)?;
+            if opts.from_up == UpAxis::YUp {
+                transform_mesh_verts(&mut mesh, yup_to_zup);
+            }
+            (
+                vec![(default_part_name.to_string(), String::new(), mesh)],
+                None,
+            )
+        }
+        Format::Svg => {
+            let mut mesh =
+                read_svg_extruded(input, opts.extrude_depth).map_err(ConvertError::Import)?;
+            if opts.from_up == UpAxis::YUp {
+                transform_mesh_verts(&mut mesh, yup_to_zup);
+            }
+            (
+                vec![(default_part_name.to_string(), String::new(), mesh)],
+                None,
+            )
         }
         Format::Obj => {
             let mut items: Vec<(String, String, PolyMesh)> = if preserve {
@@ -485,11 +825,7 @@ fn load_scene_internal(
                 let mesh = read_obj_bytes(input).map_err(ConvertError::Import)?;
                 vec![(default_part_name.to_string(), String::new(), mesh)]
             };
-            if opts.from_up == UpAxis::YUp {
-                for (_, _, m) in &mut items {
-                    transform_mesh_verts(m, yup_to_zup);
-                }
-            }
+            apply_axis_override_if_needed(&mut items, false, opts.from_up);
             (items, None)
         }
         Format::Stl => {
@@ -522,11 +858,18 @@ fn load_scene_internal(
                 None,
             )
         }
-        _ => {
+        Format::Blend => {
+            return Err(ConvertError::Import(
+                ".blend import requires a filesystem path (use convert_file or load_scene_from_file)"
+                    .into(),
+            ));
+        }
+        Format::Step | Format::Png => {
             return Err(ConvertError::FormatCannotImport {
                 format,
+                import_list: format!(".{}", Format::IMPORT_EXTENSIONS.join(", .")),
                 hint: String::new(),
-            })
+            });
         }
     };
 
@@ -598,12 +941,17 @@ fn load_scene_internal(
         }
     }
 
+    let source_up = match opts.from_up {
+        UpAxis::Auto => detected_source_up.unwrap_or_else(|| opts.from_up.resolved_label(format)),
+        _ => opts.from_up.resolved_label(format),
+    };
+
     Ok(LoadedConversion {
         scene,
-        input_format: format,
+        input_format_label: format.extension().to_string(),
         source_unit,
         target_unit,
-        source_up: opts.from_up.resolved_label(format),
+        source_up: source_up.to_string(),
         warnings,
     })
 }
@@ -622,7 +970,8 @@ pub fn load_scene_from_bytes(
 
 /// Load a 3D asset from disk into a normalized Sculta [`Scene`] ready for export.
 ///
-/// Resolves external relative `.bin` buffers and textures for `.gltf` files against `input`'s parent directory.
+/// Resolves external relative `.bin` buffers and textures for `.gltf` files against `input`'s
+/// parent directory, and bridges `.blend` imports via local Blender on native builds.
 ///
 /// # Errors
 /// Returns [`ConvertError`] on I/O failure, unsupported format, or invalid input data.
@@ -636,16 +985,36 @@ pub fn load_scene_from_file(
         None => Format::from_path(input)?,
     };
     ensure_can_import(format)?;
-    let bytes = std::fs::read(input).map_err(|source| ConvertError::Io {
-        path: input.display().to_string(),
-        source,
-    })?;
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("mesh");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if format == Format::Blend {
+        let glb = crate::export::read_blend_to_glb_bytes(input).map_err(ConvertError::Import)?;
+        let mut loaded = load_scene_internal(&glb, Format::Glb, None, stem, opts)?;
+        loaded.input_format_label = "blend".to_string();
+        return Ok(loaded);
+    }
+
+    let bytes = std::fs::read(input).map_err(|source| ConvertError::Io {
+        path: input.display().to_string(),
+        source,
+    })?;
     load_scene_internal(&bytes, format, input.parent(), stem, opts)
+}
+
+fn collect_refs(scene: &Scene) -> Result<Vec<(String, PolyMesh)>, ConvertError> {
+    let items: Vec<(String, PolyMesh)> = scene
+        .placed_nodes()
+        .map(|n| (n.name.to_string(), n.world_mesh().into_owned()))
+        .collect();
+    if items.is_empty() {
+        return Err(ConvertError::EmptyScene);
+    }
+    Ok(items)
 }
 
 fn export_loaded_bytes(
@@ -676,10 +1045,120 @@ fn export_loaded_bytes(
                 .map_err(|e| ConvertError::Export(e.to_string()))?;
             crate::export::glb_to_gltf_bytes(&glb).map_err(ConvertError::Export)
         }
-        Format::Blend => Err(ConvertError::Export(
-            ".blend export requires an output file path (use convert_file or export_scene_to_file)"
-                .into(),
-        )),
+        Format::Usda => {
+            let owned = collect_refs(scene)?;
+            let refs: Vec<(&str, &PolyMesh)> =
+                owned.iter().map(|(n, m)| (n.as_str(), m)).collect();
+            crate::export::write_scene_usda_bytes_with_unit(&refs, scene.unit, export_yup)
+                .map_err(ConvertError::Export)
+        }
+        Format::Usdz => {
+            let owned = collect_refs(scene)?;
+            let refs: Vec<(&str, &PolyMesh)> =
+                owned.iter().map(|(n, m)| (n.as_str(), m)).collect();
+            crate::export::write_scene_usdz_bytes_with_unit(&refs, scene.unit, export_yup)
+                .map_err(ConvertError::Export)
+        }
+        Format::Dae => {
+            let owned = collect_refs(scene)?;
+            let refs: Vec<(&str, &PolyMesh)> =
+                owned.iter().map(|(n, m)| (n.as_str(), m)).collect();
+            crate::export::write_scene_dae_bytes_with_unit(&refs, scene.unit, export_yup)
+                .map_err(ConvertError::Export)
+        }
+        Format::X3d => {
+            let owned = collect_refs(scene)?;
+            let refs: Vec<(&str, &PolyMesh)> =
+                owned.iter().map(|(n, m)| (n.as_str(), m)).collect();
+            crate::export::write_scene_x3d_bytes(&refs, export_yup).map_err(ConvertError::Export)
+        }
+        Format::Wrl => {
+            let owned = collect_refs(scene)?;
+            let refs: Vec<(&str, &PolyMesh)> =
+                owned.iter().map(|(n, m)| (n.as_str(), m)).collect();
+            crate::export::write_scene_wrl_bytes(&refs, export_yup).map_err(ConvertError::Export)
+        }
+        Format::Blend | Format::Fbx => Err(ConvertError::Export(format!(
+            ".{} export requires an output file path via local Blender bridge (use convert_file or export_loaded_to_file)",
+            format.extension()
+        ))),
+        Format::Stl => {
+            let target_scene = if export_yup {
+                scene.map_world_vertices(zup_to_yup)
+            } else {
+                scene.clone()
+            };
+            let merged = target_scene
+                .merged_scene_mesh()
+                .map_err(|e| ConvertError::Export(e.to_string()))?;
+            if opts.encoding == Encoding::Ascii {
+                let name = target_scene.last_part_name().unwrap_or("sculta");
+                crate::export::write_stl_ascii_bytes(&merged, name).map_err(ConvertError::Export)
+            } else {
+                crate::export::write_stl_binary_bytes(&merged).map_err(ConvertError::Export)
+            }
+        }
+        Format::Ply => {
+            let target_scene = if export_yup {
+                scene.map_world_vertices(zup_to_yup)
+            } else {
+                scene.clone()
+            };
+            let merged = target_scene
+                .merged_scene_mesh()
+                .map_err(|e| ConvertError::Export(e.to_string()))?;
+            if opts.encoding == Encoding::Ascii {
+                crate::export::write_ply_ascii_bytes(&merged).map_err(ConvertError::Export)
+            } else {
+                crate::export::write_ply_bytes(&merged).map_err(ConvertError::Export)
+            }
+        }
+        Format::Vox => {
+            let target_scene = if export_yup {
+                scene.map_world_vertices(zup_to_yup)
+            } else {
+                scene.clone()
+            };
+            let merged = target_scene
+                .merged_scene_mesh()
+                .map_err(|e| ConvertError::Export(e.to_string()))?;
+            crate::export::write_vox_bytes(&merged, opts.voxel_res).map_err(ConvertError::Export)
+        }
+        Format::Dxf => {
+            if let Some(z) = opts.section_z {
+                let merged = scene
+                    .merged_scene_mesh()
+                    .map_err(|e| ConvertError::Export(e.to_string()))?;
+                crate::export::write_dxf_section_bytes(&merged, z).map_err(ConvertError::Export)
+            } else if export_yup {
+                let mapped = scene.map_world_vertices(zup_to_yup);
+                mapped
+                    .export_scene_bytes("dxf")
+                    .map_err(|e| ConvertError::Export(e.to_string()))
+            } else {
+                scene
+                    .export_scene_bytes("dxf")
+                    .map_err(|e| ConvertError::Export(e.to_string()))
+            }
+        }
+        Format::Svg => {
+            if let Some(z) = opts.section_z {
+                let merged = scene
+                    .merged_scene_mesh()
+                    .map_err(|e| ConvertError::Export(e.to_string()))?;
+                crate::export::write_svg_section_bytes(&merged, z).map_err(ConvertError::Export)
+            } else if export_yup {
+                let mut mapped = scene.map_world_vertices(zup_to_yup);
+                mapped.export_settings = scene.export_settings;
+                mapped
+                    .export_scene_bytes("svg")
+                    .map_err(|e| ConvertError::Export(e.to_string()))
+            } else {
+                scene
+                    .export_scene_bytes("svg")
+                    .map_err(|e| ConvertError::Export(e.to_string()))
+            }
+        }
         Format::Png => {
             if export_yup {
                 let mut mapped = scene.map_world_vertices(zup_to_yup);
@@ -693,13 +1172,7 @@ fn export_loaded_bytes(
                     .map_err(|e| ConvertError::Export(e.to_string()))
             }
         }
-        Format::Obj
-        | Format::Stl
-        | Format::ThreeMf
-        | Format::Ply
-        | Format::Off
-        | Format::Step
-        | Format::Svg => {
+        Format::Obj | Format::ThreeMf | Format::Off | Format::Amf | Format::Step => {
             if export_yup {
                 let mut mapped = scene.map_world_vertices(zup_to_yup);
                 mapped.export_settings = scene.export_settings;
@@ -728,11 +1201,11 @@ fn build_report(
     let inv = MeshInvariants::compute(&merged);
     let part_names = loaded.scene.part_names();
     Ok(ConvertReport {
-        input_format: loaded.input_format.extension().to_string(),
+        input_format: loaded.input_format_label.clone(),
         output_format: output_format.extension().to_string(),
         source_unit: loaded.source_unit.symbol().to_string(),
         target_unit: loaded.target_unit.symbol().to_string(),
-        source_up: loaded.source_up.to_string(),
+        source_up: loaded.source_up.clone(),
         target_up: opts.to_up.resolved_label(output_format).to_string(),
         parts: part_names.len(),
         part_names,
@@ -751,7 +1224,7 @@ fn build_report(
 /// Export a previously loaded [`LoadedConversion`] to in-memory bytes in `output_format`.
 ///
 /// # Errors
-/// Returns [`ConvertError`] if `output_format` cannot be serialized in memory (e.g. `.blend`) or fails.
+/// Returns [`ConvertError`] if `output_format` cannot be serialized in memory or fails.
 pub fn export_loaded_to_bytes(
     loaded: &LoadedConversion,
     output_format: Format,
@@ -796,8 +1269,30 @@ pub fn export_loaded_to_file(
                 .map(|m| m.len() as usize)
                 .unwrap_or(0)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Format::Fbx => {
+            let export_yup = opts.to_up.resolves_yup(Format::Fbx);
+            let glb_opts = GlbSceneOptions {
+                yup: export_yup,
+                ..Default::default()
+            };
+            let glb = loaded
+                .scene
+                .export_scene_glb_bytes_with_options(glb_opts)
+                .map_err(|e| ConvertError::Export(e.to_string()))?;
+            crate::export::write_fbx_from_glb_bytes(&glb, output).map_err(ConvertError::Export)?;
+            std::fs::metadata(output)
+                .map(|m| m.len() as usize)
+                .unwrap_or(0)
+        }
         _ => {
             let bytes = export_loaded_bytes(&loaded.scene, output_format, opts)?;
+            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|source| ConvertError::Io {
+                    path: parent.display().to_string(),
+                    source,
+                })?;
+            }
             std::fs::write(output, &bytes).map_err(|source| ConvertError::Io {
                 path: output.display().to_string(),
                 source,

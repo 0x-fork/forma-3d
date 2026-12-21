@@ -1,5 +1,7 @@
-//! Native exporters: Binary glTF 2.0 (.glb), Wavefront (.obj), Binary (.stl),
-//! 3MF (.3mf), faceted STEP (.step/.stp), and Blender (.blend via optional Blender CLI bridge).
+//! Pure-Rust exporters across 20 formats: glTF 2.0 (`.glb`/`.gltf`), Wavefront (`.obj`),
+//! binary/ASCII `.stl`, `.3mf`, binary/ASCII `.ply`, `.off`, OpenUSD (`.usda`/`.usdz`),
+//! Collada (`.dae`), `.amf`, `.x3d`, VRML 2.0 (`.wrl`), MagicaVoxel (`.vox`), 3D/2D `.dxf`/`.svg`,
+//! analytic B-Rep `.step`/`.stp`, and optional Blender CLI bridge (`.blend`/`.fbx`).
 
 use crate::analytic::ortho_ref_dir;
 use crate::math::Vec3;
@@ -135,7 +137,8 @@ impl<'a> GlbTextures<'a> {
             return;
         }
         if let Some(t) = &mat.base_color_tex {
-            obj["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": self.index(t) });
+            obj["pbrMetallicRoughness"]["baseColorTexture"] =
+                serde_json::json!({ "index": self.index(t) });
         }
         if let Some(t) = &mat.emissive_tex {
             obj["emissiveTexture"] = serde_json::json!({ "index": self.index(t) });
@@ -149,7 +152,11 @@ impl<'a> GlbTextures<'a> {
                 list.len() - 1
             })
         }
-        let image = match self.images.iter().position(|e| e.mime == t.mime && e.data == t.data) {
+        let image = match self
+            .images
+            .iter()
+            .position(|e| e.mime == t.mime && e.data == t.data)
+        {
             Some(i) => i,
             None => {
                 self.images.push(t);
@@ -189,10 +196,13 @@ impl<'a> GlbTextures<'a> {
             }
             serde_json::Value::Object(o)
         });
-        let textures = self.textures.iter().map(|&(source, sampler)| match sampler {
-            Some(sampler) => serde_json::json!({ "source": source, "sampler": sampler }),
-            None => serde_json::json!({ "source": source }),
-        });
+        let textures = self
+            .textures
+            .iter()
+            .map(|&(source, sampler)| match sampler {
+                Some(sampler) => serde_json::json!({ "source": source, "sampler": sampler }),
+                None => serde_json::json!({ "source": source }),
+            });
         [
             views.into(),
             images.into(),
@@ -1579,7 +1589,8 @@ pub(crate) fn write_grouped_scene_glb(
 
     // Keep deduplication and spatial batching in world space. Only emitted TRS is local.
     let local = |world: crate::instancing::Trs, parent: Option<&str>| {
-        parent.and_then(|path| frames.get(path))
+        parent
+            .and_then(|path| frames.get(path))
             .map_or(world, |frame| world.relative_to_rigid(frame))
             .to_gltf_space(opts.yup, k)
     };
@@ -1609,7 +1620,10 @@ pub(crate) fn write_grouped_scene_glb(
                 let mut node = serde_json::json!({"name": seg});
                 if !frames.is_empty() {
                     let parent = cur_path.rsplit_once('/').map(|(path, _)| path);
-                    let world = frames.get(cur_path.as_str()).copied().unwrap_or(crate::instancing::Trs::IDENTITY);
+                    let world = frames
+                        .get(cur_path.as_str())
+                        .copied()
+                        .unwrap_or(crate::instancing::Trs::IDENTITY);
                     let trs = local(world, parent);
                     if trs.translation != [0.; 3] {
                         node["translation"] = serde_json::json!(trs.translation.map(|v| v as f32));
@@ -1797,10 +1811,8 @@ pub(crate) fn write_grouped_scene_glb(
                             );
                             continue;
                         }
-                        let gtrs_list: Vec<crate::instancing::Trs> = batch
-                            .iter()
-                            .map(|&ii| local_trs(&instances[ii]))
-                            .collect();
+                        let gtrs_list: Vec<crate::instancing::Trs> =
+                            batch.iter().map(|&ii| local_trs(&instances[ii])).collect();
                         let any_rot = gtrs_list.iter().any(|t| t.has_rotation());
                         let any_scale = gtrs_list.iter().any(|t| t.has_scale());
 
@@ -2993,15 +3005,10 @@ pub fn write_step_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<
 /// and convert it in Blender or another DCC tool, so the error names that route.
 const EXPORT_ROUTES: &[(&str, &str)] = &[
     ("3ds", "glb"),
-    ("amf", "3mf"),
     ("blend", "glb"),
-    ("dae", "glb"),
     ("fbx", "glb"),
-    ("usd", "glb"),
-    ("usdz", "glb"),
-    ("vrml", "glb"),
-    ("wrl", "glb"),
-    ("x3d", "glb"),
+    ("usd", "usda"),
+    ("vrml", "wrl"),
 ];
 
 /// Build the error for an export extension this build cannot write.
@@ -3031,7 +3038,11 @@ fn closest_export_extension<'a>(ext: &str, supported: &[&'a str]) -> Option<&'a 
 }
 
 fn one_edit_apart(a: &str, b: &str) -> bool {
-    let (a, b) = if a.len() < b.len() { (b.as_bytes(), a.as_bytes()) } else { (a.as_bytes(), b.as_bytes()) };
+    let (a, b) = if a.len() < b.len() {
+        (b.as_bytes(), a.as_bytes())
+    } else {
+        (a.as_bytes(), b.as_bytes())
+    };
     if a.len() - b.len() > 1 {
         return false;
     }
@@ -3044,7 +3055,13 @@ fn one_edit_apart(a: &str, b: &str) -> bool {
 }
 
 pub use crate::formats::{
-    glb_to_gltf_bytes, write_off_bytes, write_ply_ascii_bytes, write_ply_bytes,
+    glb_to_gltf_bytes, write_amf_bytes_with_unit, write_dae_bytes_with_unit, write_dxf_mesh_bytes,
+    write_dxf_section_bytes, write_off_bytes, write_ply_ascii_bytes, write_ply_bytes,
+    write_scene_amf_bytes_with_unit, write_scene_dae_bytes_with_unit,
+    write_scene_usda_bytes_with_unit, write_scene_usdz_bytes_with_unit, write_scene_wrl_bytes,
+    write_scene_x3d_bytes, write_stl_ascii_bytes, write_svg_section_bytes,
+    write_usda_bytes_with_unit, write_usdz_bytes_with_unit, write_vox_bytes, write_wrl_bytes,
+    write_x3d_bytes,
 };
 
 /// Export a `PolyMesh` to self-contained glTF 2.0 JSON (`.gltf`) bytes with embedded base64 buffer.
@@ -3104,11 +3121,22 @@ pub fn export_mesh_bytes_with_unit(
         "3mf" => write_3mf_bytes_with_unit(mesh, unit),
         "ply" => write_ply_bytes(mesh),
         "off" => write_off_bytes(mesh),
+        "usda" => write_usda_bytes_with_unit(mesh, unit, true),
+        "usdz" => write_usdz_bytes_with_unit(mesh, unit, true),
+        "dae" => write_dae_bytes_with_unit(mesh, unit, false),
+        "amf" => write_amf_bytes_with_unit(mesh, unit),
+        "x3d" => write_x3d_bytes(mesh, true),
+        "wrl" => write_wrl_bytes(mesh, true),
+        "vox" => write_vox_bytes(mesh, 32),
+        "dxf" => write_dxf_mesh_bytes(&[("mesh", mesh)]),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
         other => Err(unsupported_export_extension(
             "export",
             other,
-            &["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "step", "stp"],
+            &[
+                "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf",
+                "x3d", "wrl", "vox", "dxf", "step", "stp",
+            ],
         )),
     }
 }
@@ -3282,14 +3310,216 @@ pub(crate) fn write_named_blend_with_unit(
     write_blend_from_glb_bytes(&glb_bytes, path)
 }
 
+/// Run a Python snippet inside headless local Blender (`BLENDER_BIN` or `blender` on `PATH`).
+#[cfg(not(target_arch = "wasm32"))]
+fn run_blender_python(py: &str, action_label: &str) -> Result<(), String> {
+    use std::process::Command;
+
+    let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
+        Ok(v) if !v.trim().is_empty() => vec![v],
+        _ => {
+            #[cfg(target_os = "macos")]
+            {
+                vec![
+                    "blender".to_string(),
+                    "/Applications/Blender.app/Contents/MacOS/Blender".to_string(),
+                ]
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                vec!["blender".to_string()]
+            }
+        }
+    };
+
+    let timeout_secs: u64 = std::env::var("BLENDER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60)
+        .clamp(5, 600);
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+
+    let mut last_not_found = false;
+    let mut result = None;
+    for bin in &candidates {
+        match Command::new(bin)
+            .args([
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python-expr",
+                py,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let start = std::time::Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            let output = child.wait_with_output().map_err(|e| {
+                                format!("failed to read Blender bridge output ({bin}): {e}")
+                            })?;
+                            result = Some((bin.as_str(), output));
+                            break;
+                        }
+                        Ok(None) => {
+                            if start.elapsed() >= timeout {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err(format!(
+                                    "Blender {action_label} timed out after {timeout_secs}s ({bin})"
+                                ));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(format!("failed waiting on Blender bridge ({bin}): {e}"));
+                        }
+                    }
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_not_found = true;
+                continue;
+            }
+            Err(e) => {
+                return Err(format!("failed to invoke Blender bridge ({bin}): {e}"));
+            }
+        }
+    }
+
+    let Some((bin, output)) = result else {
+        let tried = candidates.join(", ");
+        let hint = if last_not_found {
+            "install Blender or set BLENDER_BIN=/path/to/blender"
+        } else {
+            "set BLENDER_BIN=/path/to/blender"
+        };
+        return Err(format!(
+            "Blender executable not found for {action_label} (tried: {tried}; {hint})"
+        ));
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(format!("Blender {action_label} failed ({bin}): {detail}"));
+    }
+    Ok(())
+}
+
+/// Convert glTF 2.0 binary (`.glb`) bytes into an Autodesk `.fbx` file via local Blender CLI.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_fbx_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let abs_out = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir: {e}"))?
+            .join(out)
+    };
+    if let Some(parent) = abs_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+        }
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_glb = std::env::temp_dir().join(format!(
+        "sculta_fbx_bridge_{}_{}.glb",
+        std::process::id(),
+        seq
+    ));
+    std::fs::write(&tmp_glb, glb_bytes)
+        .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
+    let py = format!(
+        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
+         bpy.ops.import_scene.gltf(filepath={:?}); \
+         bpy.ops.export_scene.fbx(filepath={:?})",
+        tmp_glb.to_string_lossy(),
+        abs_out.to_string_lossy()
+    );
+    let res = run_blender_python(&py, ".fbx export");
+    let _ = std::fs::remove_file(&tmp_glb);
+    res
+}
+
+/// Convert an existing Blender `.blend` file into `.glb` bytes via local Blender CLI.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_blend_to_glb_bytes(blend_path: &Path) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let abs_in = if blend_path.is_absolute() {
+        blend_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir: {e}"))?
+            .join(blend_path)
+    };
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_glb = std::env::temp_dir().join(format!(
+        "sculta_blend_import_{}_{}.glb",
+        std::process::id(),
+        seq
+    ));
+    let py = format!(
+        "import bpy; bpy.ops.wm.open_mainfile(filepath={:?}); \
+         bpy.ops.export_scene.gltf(filepath={:?}, export_format='GLB')",
+        abs_in.to_string_lossy(),
+        tmp_glb.to_string_lossy()
+    );
+    let res = run_blender_python(&py, ".blend import");
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_glb);
+        return Err(e);
+    }
+    let bytes = std::fs::read(&tmp_glb)
+        .map_err(|e| format!("read Blender exported glb {}: {e}", tmp_glb.display()));
+    let _ = std::fs::remove_file(&tmp_glb);
+    bytes
+}
+
 const MESH_FILE_FORMATS: &[&str] = &[
-    "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "step", "stp",
+    "glb",
+    "gltf",
+    "obj",
+    "stl",
+    "3mf",
+    "ply",
+    "off",
+    "usda",
+    "usdz",
+    "dae",
+    "amf",
+    "x3d",
+    "wrl",
+    "vox",
+    "dxf",
+    "step",
+    "stp",
     #[cfg(not(target_arch = "wasm32"))]
     "blend",
 ];
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCENE_FILE_FORMATS: &[&str] = &[
-    "glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "step", "stp", "png", "svg",
+    "glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "usda", "usdz", "dae", "amf", "x3d",
+    "wrl", "vox", "dxf", "step", "stp", "png", "svg",
 ];
 
 /// Check a native mesh or scene file extension without opening the output path.
@@ -3308,14 +3538,15 @@ pub fn validate_export_path(path: &Path, scene: bool) -> Result<(), String> {
     }
 }
 
-/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native),
-/// treating model coordinates as metres.
+/// Export a mesh by any supported extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`,
+/// `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.vox`, `.dxf`, `.step`, `.stp`,
+/// and `.blend` on native), treating model coordinates as metres.
 pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     export_mesh_with_unit(mesh, path, Unit::Meter)
 }
 
-/// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native)
-/// for a model authored in `unit` (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
+/// Export a mesh by any supported extension for a model authored in `unit`
+/// (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
 pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
     export_mesh_with_name(mesh, path, unit, "sculta_mesh")
 }
@@ -3343,9 +3574,45 @@ pub(crate) fn export_mesh_with_name(
         "3mf" => write_3mf_with_unit(mesh, path, unit),
         "ply" => write_ply(mesh, path),
         "off" => write_off(mesh, path),
+        "usda" => {
+            let bytes = write_usda_bytes_with_unit(mesh, unit, true)?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "usdz" => {
+            let bytes = write_usdz_bytes_with_unit(mesh, unit, true)?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "dae" => {
+            let bytes = write_dae_bytes_with_unit(mesh, unit, false)?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "amf" => {
+            let bytes = write_amf_bytes_with_unit(mesh, unit)?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "x3d" => {
+            let bytes = write_x3d_bytes(mesh, true)?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "wrl" => {
+            let bytes = write_wrl_bytes(mesh, true)?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "vox" => {
+            let bytes = write_vox_bytes(mesh, 32)?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "dxf" => {
+            let bytes = write_dxf_mesh_bytes(&[(name, mesh)])?;
+            std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
         "step" | "stp" => write_step_with_unit(mesh, path, unit),
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => write_named_blend_with_unit(mesh, path, unit, name),
-        _ => Err(unsupported_export_extension("export", &ext, MESH_FILE_FORMATS)),
+        _ => Err(unsupported_export_extension(
+            "export",
+            &ext,
+            MESH_FILE_FORMATS,
+        )),
     }
 }

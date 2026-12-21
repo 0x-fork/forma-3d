@@ -166,16 +166,33 @@ fn fuzz_4000_adversarial_bytes_across_all_importers_zero_panics_zero_nans() {
         Format::ThreeMf,
         Format::Ply,
         Format::Off,
+        Format::Usda,
+        Format::Usdz,
+        Format::Dae,
+        Format::Amf,
+        Format::X3d,
+        Format::Wrl,
+        Format::Vox,
+        Format::Dxf,
+        Format::Svg,
     ];
 
-    let seeds: Vec<(Format, Vec<u8>)> = formats
+    let mut seeds: Vec<(Format, Vec<u8>)> = formats
         .iter()
         .map(|&f| {
-            let b = export_mesh_bytes_with_unit(&seed_mesh, f.extension(), Unit::Millimeter)
-                .expect("seed export");
+            let b = if f == Format::Svg {
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"0\" y=\"0\" width=\"4\" height=\"4\"/></svg>".to_vec()
+            } else {
+                export_mesh_bytes_with_unit(&seed_mesh, f.extension(), Unit::Millimeter)
+                    .expect("seed export")
+            };
             (f, b)
         })
         .collect();
+    seeds.push((
+        Format::Fbx,
+        b"Objects: { Geometry: 1, \"Geometry::t\", \"Mesh\" { Vertices: *12 { a: 0,0,0, 1,0,0, 0,1,0, 0,0,1 } PolygonVertexIndex: *12 { a: 0,2,-2, 0,1,-4, 1,2,-4, 0,3,-3 } } }".to_vec(),
+    ));
 
     // 1. 700 pure-random payloads (100 per format)
     let mut tested = 0usize;
@@ -191,10 +208,10 @@ fn fuzz_4000_adversarial_bytes_across_all_importers_zero_panics_zero_nans() {
         }
     }
 
-    // 2. 3,500 structured mutations on valid seeds (500 per format):
+    // 2. 5,100+ structured mutations on valid seeds (300 per format across all 17 import formats):
     //    truncation, bit-flips, byte overwrites, NaN/Inf injection, huge counts, splicing.
     for (idx, (fmt, seed)) in seeds.iter().enumerate() {
-        for case in 0..500 {
+        for case in 0..300 {
             let mut mutated = seed.clone();
             match case % 6 {
                 0 => {
@@ -319,8 +336,20 @@ fn fuzz_250_random_multi_hop_format_chains_preserve_geometry_and_units() {
         Format::ThreeMf,
         Format::Ply,
         Format::Off,
+        Format::Usda,
+        Format::Usdz,
+        Format::Dae,
+        Format::Amf,
+        Format::X3d,
+        Format::Wrl,
     ];
-    let terminal_formats = [Format::Step, Format::Svg, Format::Png];
+    let terminal_formats = [
+        Format::Step,
+        Format::Svg,
+        Format::Png,
+        Format::Dxf,
+        Format::Vox,
+    ];
     let units = [
         Unit::Micrometer,
         Unit::Millimeter,
@@ -407,7 +436,16 @@ fn fuzz_250_random_multi_hop_format_chains_preserve_geometry_and_units() {
 
             let mut opts = ConvertOptions::new();
             // Always supply explicit source unit for unitless formats so physical scale stays exact!
-            if !matches!(cur_fmt, Format::Glb | Format::Gltf | Format::ThreeMf) {
+            if !matches!(
+                cur_fmt,
+                Format::Glb
+                    | Format::Gltf
+                    | Format::ThreeMf
+                    | Format::Usda
+                    | Format::Usdz
+                    | Format::Dae
+                    | Format::Amf
+            ) {
                 opts.from_unit = Some(cur_unit);
             }
             opts.to_unit = Some(next_unit);
@@ -474,7 +512,16 @@ fn fuzz_250_random_multi_hop_format_chains_preserve_geometry_and_units() {
             let term = terminal_formats[(episode / 5) % terminal_formats.len()];
             let mut opts = ConvertOptions::new();
             opts.render_size = 64;
-            if !matches!(cur_fmt, Format::Glb | Format::Gltf | Format::ThreeMf) {
+            if !matches!(
+                cur_fmt,
+                Format::Glb
+                    | Format::Gltf
+                    | Format::ThreeMf
+                    | Format::Usda
+                    | Format::Usdz
+                    | Format::Dae
+                    | Format::Amf
+            ) {
                 opts.from_unit = Some(cur_unit);
             }
             let (term_bytes, _) = convert_bytes(&cur_bytes, cur_fmt, term, &opts)

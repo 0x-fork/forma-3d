@@ -1,6 +1,6 @@
 ---
 name: sculta
-description: Create, modify, inspect, render, and export watertight 3D polyhedral models in milliseconds using Sculta (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, .glb/analytic B-Rep .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
+description: Create, modify, inspect, convert, render, and export watertight 3D polyhedral models in milliseconds using Sculta (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, universal 20-format 3D/2D↔3D conversion (.glb/.gltf/.obj/.stl/.3mf/.ply/.off/.usda/.usdz/.dae/.amf/.x3d/.wrl/.fbx/.vox/.dxf/.svg/.step/.png/.blend), 4-view .png studio previews, or dimensioned .svg engineering blueprints.
 ---
 
 # Sculta — Headless 3D Modeling Skill
@@ -37,7 +37,9 @@ Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (
 sculta spec                                       # Print ~485-token core language reference
 sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
-sculta lint --json script.sculta                   # Deterministic Layer A lint + contact graph
+sculta lint --json script.sculta                  # Deterministic Layer A lint + contact graph
+sculta convert in.fbx -o out.glb,out.usdz,out.step # Universal 20-format converter (units, Y/Z-up, --extrude, --section, --voxel-res, --ascii)
+sculta-cad convert part.step -o part.glb,cut.dxf --section 0 # STEP AP214 → any format or 2D cut path
 
 # Multi-part export/render: ALWAYS pass --scene to include ALL named parts!
 # (Omitting --scene exports ONLY the last-modified part.)
